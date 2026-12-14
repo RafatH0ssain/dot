@@ -1,6 +1,12 @@
 import AppKit
 import SwiftUI
 
+extension Notification.Name {
+    /// Posted before a retained Settings window is ordered out, so live views
+    /// can discard anything private they were holding.
+    static let dotSettingsDidClose = Notification.Name("dot.settings.didClose")
+}
+
 @MainActor
 private final class OffscreenDotWindow: NSWindow {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
@@ -17,14 +23,29 @@ final class DotWindowHost: NSWindowController, NSWindowDelegate {
     private let windowTitle: String
     private let contentSize: CGSize
     private let offscreen: Bool
+    private let retainOnClose: Bool
     private let onClose: (() -> Void)?
     private var hosting: NSHostingController<AnyView>?
     private var isDismissing = false
+    private var closeNotified = false
+    #if DEBUG
+    static var debugRetainOverride: Bool?
+    static var debugSetContentSizeCount = 0
 
-    init(title: String, size: CGSize, offscreen: Bool = false, onClose: (() -> Void)? = nil) {
+    static func debugResetSetContentSizeCount() { debugSetContentSizeCount = 0 }
+    #endif
+
+    init(
+        title: String,
+        size: CGSize,
+        offscreen: Bool = false,
+        retainOnClose: Bool = false,
+        onClose: (() -> Void)? = nil
+    ) {
         self.windowTitle = title
         self.contentSize = size
         self.offscreen = offscreen
+        self.retainOnClose = retainOnClose
         self.onClose = onClose
         super.init(window: nil)
     }
@@ -33,20 +54,37 @@ final class DotWindowHost: NSWindowController, NSWindowDelegate {
         nil
     }
 
+    private var retainsWindow: Bool {
+        #if DEBUG
+        if let override = Self.debugRetainOverride { return override }
+        #endif
+        return retainOnClose
+    }
+
+    var hasContent: Bool { hosting != nil && window != nil }
+    var isRetained: Bool { retainsWindow }
+
     /// Shows the window, replacing its content if it is already open.
     func present<Content: View>(@ViewBuilder content: () -> Content) {
-        isDismissing = false
         if window == nil {
             makeWindow()
         }
         hosting?.rootView = AnyView(content())
+        // Assigning a new root view re-applies the hosting view's fitting size
+        // to the window, so restore the fixed size before showing it.
+        window?.setContentSize(contentSize)
+        #if DEBUG
+        Self.debugSetContentSizeCount += 1
+        #endif
+        reveal()
+    }
+
+    /// Shows an already built window without rebuilding its SwiftUI tree.
+    func reveal() {
+        isDismissing = false
+        closeNotified = false
         guard let window else { return }
-        // Assigning a new root view re-applies the hosting view's fitting
-        // size to the window, so the fixed size is restored before the window
-        // is shown. A window that is still reachable keeps the position the
-        // user moved it to; only an off-screen one is brought back.
-        window.setContentSize(contentSize)
-        window.alphaValue = 1
+        if window.alphaValue != 1 { window.alphaValue = 1 }
         if offscreen {
             window.setFrameOrigin(Self.offscreenOrigin)
             window.orderFrontRegardless()
@@ -59,12 +97,14 @@ final class DotWindowHost: NSWindowController, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
-    /// Fades the window out and closes it.
+    /// Fades the window out, then closes it or orders it out for a retained
+    /// host. A retained window remains off screen with its hosting controller
+    /// intact; a normal host drops both as it always has.
     func dismiss(animated: Bool = true) {
         guard let window, !isDismissing else { return }
         isDismissing = true
         guard animated else {
-            window.close()
+            hide(window)
             return
         }
         NSAnimationContext.runAnimationGroup { context in
@@ -73,17 +113,58 @@ final class DotWindowHost: NSWindowController, NSWindowDelegate {
             window.animator().alphaValue = 0
         } completionHandler: { [weak self] in
             Task { @MainActor in
-                window.close()
-                self?.isDismissing = false
+                guard let self else { return }
+                self.hide(window)
+                self.isDismissing = false
             }
         }
     }
 
+    /// The close button and Command-W reach the delegate before AppKit closes
+    /// the window. A retained host uses the same hide path as `dismiss`, so a
+    /// secret is cleared and the window is only ordered out.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        guard retainsWindow else { return true }
+        hide(sender)
+        return false
+    }
+
     func windowWillClose(_ notification: Notification) {
-        // The next `present` builds a fresh window and hosting view. Without
-        // dropping both, a reused controller would reopen the old content.
+        if retainsWindow {
+            // A direct `window.close()` bypasses `windowShouldClose`. The
+            // window stays unreleased and can be revealed again later.
+            if let window = notification.object as? NSWindow {
+                prepareForClose(window)
+            }
+            return
+        }
         hosting = nil
         window = nil
+        notifyClose()
+    }
+
+    private func hide(_ window: NSWindow) {
+        prepareForClose(window)
+        if retainsWindow {
+            window.orderOut(nil)
+        } else {
+            window.close()
+        }
+        isDismissing = false
+    }
+
+    private func prepareForClose(_ window: NSWindow) {
+        guard !closeNotified else { return }
+        window.makeFirstResponder(nil)
+        if retainsWindow {
+            NotificationCenter.default.post(name: .dotSettingsDidClose, object: self)
+        }
+        notifyClose()
+    }
+
+    private func notifyClose() {
+        guard !closeNotified else { return }
+        closeNotified = true
         onClose?()
     }
 

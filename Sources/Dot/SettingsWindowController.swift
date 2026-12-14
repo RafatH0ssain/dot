@@ -14,10 +14,14 @@ import SwiftUI
 final class SettingsWindowController {
     private var host: DotWindowHost?
     private var onClose: (() -> Void)?
+    private var pageRequest: SettingsPageRequest?
+    private var keyField: KeyField?
     private let offscreen: Bool
+    private let headless: Bool
 
-    init(offscreen: Bool = false) {
+    init(offscreen: Bool = false, headless: Bool? = nil) {
         self.offscreen = offscreen
+        self.headless = headless ?? offscreen
     }
 
     var isVisible: Bool {
@@ -39,29 +43,45 @@ final class SettingsWindowController {
         onOpenWelcome: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {},
         credentialAccess: CredentialAccessControl? = nil,
-        selectionBinding: SettingsReplaySelection? = nil
+        selectionBinding: SettingsReplaySelection? = nil,
+        keyField suppliedKeyField: KeyField? = nil
     ) {
         self.onClose = onClose
+        if keyField == nil { keyField = suppliedKeyField ?? KeyField() }
+        let request = existingPageRequest(providers: providers)
+        request.tab = tab
+        request.providers = providers
+        request.microphoneDevices = headless ? [] : MicrophoneCatalog.devices()
+        request.defaultInputUID = headless ? nil : MicrophoneCatalog.recordingDeviceUID(configured: nil)
+        request.revision += 1
         let host = existingHost()
-        host.present {
-            SettingsView(
-                store: store,
-                providers: providers,
-                tab: tab,
-                onChange: onChange,
-                onSetAPIKey: onSetAPIKey,
-                onDeleteAPIKey: onDeleteAPIKey,
-                onDeleteAllAPIKeys: onDeleteAllAPIKeys,
-                onChangeShortcut: onChangeShortcut,
-                onChangePasteShortcut: onChangePasteShortcut,
-                onChangePaletteShortcut: onChangePaletteShortcut,
-                onOpenWelcome: onOpenWelcome
-            )
-            .environment(\.settingsHeadless, offscreen)
-            .environment(\.credentialAccess, credentialAccess)
-            #if DEBUG
-            .environment(\.settingsReplaySelection, selectionBinding)
-            #endif
+        let field = keyField!
+        if host.isRetained && host.hasContent {
+            host.reveal()
+        } else {
+            host.present {
+                SettingsView(
+                    store: store,
+                    providers: providers,
+                    tab: tab,
+                    onChange: onChange,
+                    onSetAPIKey: onSetAPIKey,
+                    onDeleteAPIKey: onDeleteAPIKey,
+                    onDeleteAllAPIKeys: onDeleteAllAPIKeys,
+                    onChangeShortcut: onChangeShortcut,
+                    onChangePasteShortcut: onChangePasteShortcut,
+                    onChangePaletteShortcut: onChangePaletteShortcut,
+                    onOpenWelcome: onOpenWelcome,
+                    keyField: field
+                )
+                .environment(\.settingsHeadless, headless)
+                .environment(\.credentialAccess, credentialAccess)
+                .environment(\.settingsPageRequest, request)
+                .environment(\.settingsRetainedContent, true)
+                #if DEBUG
+                .environment(\.settingsReplaySelection, selectionBinding)
+                #endif
+            }
         }
     }
 
@@ -73,6 +93,13 @@ final class SettingsWindowController {
         host?.dismiss(animated: false)
     }
 
+    private func existingPageRequest(providers: [MenuProvider]) -> SettingsPageRequest {
+        if let pageRequest { return pageRequest }
+        let request = SettingsPageRequest(tab: 0, providers: providers)
+        pageRequest = request
+        return request
+    }
+
     private func existingHost() -> DotWindowHost {
         if let host {
             return host
@@ -81,6 +108,7 @@ final class SettingsWindowController {
             title: "Dot Settings",
             size: CGSize(width: 820, height: 600),
             offscreen: offscreen,
+            retainOnClose: true,
             onClose: { [weak self] in
                 self?.onClose?()
             }
