@@ -571,7 +571,7 @@ final class DotSelectListController {
     }
 
     /// The one window a list is drawn in.
-    private var reusedPanel: DotSelectPanel = .init()
+    private lazy var reusedPanel = DotSelectPanel()
     /// Counts the opens, so a reopened list is drawn from the top.
     private var generation = 0
     /// The close a chosen row asked for, which fires after the row has held.
@@ -1704,6 +1704,11 @@ enum DotSelectLog {
 /// leave five windows in the app's window list.
 @MainActor
 final class DotSelectPanel: NSPanel {
+    #if DEBUG
+    static var debugInitCount = 0
+
+    static func debugResetInitCount() { debugInitCount = 0 }
+    #endif
     /// The scale the card grows from when it opens.
     static let openingScale: CGFloat = 0.97
     /// How long the card takes to grow and to fade in.
@@ -1734,6 +1739,9 @@ final class DotSelectPanel: NSPanel {
     private let hosting: DotSelectHostingView<DotSelectListHost>
 
     init(shadowInset: CGFloat = DotSelectPlacement.shadowInset) {
+        #if DEBUG
+        Self.debugInitCount += 1
+        #endif
         self.shadowInset = shadowInset
         hosting = DotSelectHostingView(rootView: .empty)
         super.init(

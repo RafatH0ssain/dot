@@ -119,6 +119,7 @@ struct AssistantPage: View {
     @State private var storedKeys: Set<String>?
     @State private var storedKeysTask: Task<Void, Never>?
     @State private var keyField = ""
+    @State private var keyFieldClearRevision = 0
     @State private var connecting = false
     @State private var note: KeyNote?
     @State private var isCustomModel = false
@@ -221,6 +222,10 @@ struct AssistantPage: View {
                 }
             }
         }
+        .onReceive(NotificationCenter.default.publisher(for: .dotSettingsDidClose)) { _ in
+            keyField = ""
+            keyFieldClearRevision &+= 1
+        }
         .onReceive(NotificationCenter.default.publisher(for: .credentialAccessDidRead)) { _ in
             guard isActive, !headless, connectionPreview == nil, displayedConnection == .notChecked else { return }
             check(forced: false)
@@ -278,6 +283,7 @@ struct AssistantPage: View {
                     SettingsDivider()
                     AssistantKeyRow(
                         field: $keyField,
+                        clearRevision: keyFieldClearRevision,
                         hasStoredKey: hasKey(row.id),
                         isConnecting: connecting,
                         onConnect: { Task { @MainActor in await self.connect() } },
@@ -1951,6 +1957,7 @@ struct KeyNote {
 @MainActor
 struct AssistantKeyRow: View {
     @Binding var field: String
+    let clearRevision: Int
     let hasStoredKey: Bool
     let isConnecting: Bool
     let onConnect: () -> Void
@@ -1981,6 +1988,7 @@ struct AssistantKeyRow: View {
         ) {
             HStack(spacing: 8) {
                 SecureField(placeholder, text: $field)
+                    .id(clearRevision)
                     .modifier(DotFieldStyle(focused: isFocused))
                     .focused($isFocused)
                     .onSubmit(onConnect)
