@@ -272,6 +272,17 @@ final class AboutMarkTrackingView: NSView {
     }
 }
 
+extension Notification.Name {
+    /// Posted on the main thread by the app delegate as it terminates, before
+    /// it flushes the log.
+    ///
+    /// AppKit's own `willTerminateNotification` arrives only after the
+    /// delegate has returned, which is after the flush: a visit whose line is
+    /// written there is lost. The plate observes this one synchronously, so
+    /// its line is queued before the flush waits for the writer's queue.
+    static let dotWillTerminate = Notification.Name("dot.willTerminate")
+}
+
 /// The plate's click target and its clock: a transparent AppKit view under
 /// the lattice and the text that answers a mouse-down with a plate-local
 /// point, reports whether the plate is on screen and drives the plate's one
@@ -309,7 +320,12 @@ final class AboutPlateClickView: NSView {
     var onClick: ((CGPoint) -> Void)?
     private(set) lazy var ticker: AboutPlateTicker = {
         let ticker = AboutPlateTicker(view: self)
-        ticker.presence = { [weak self] in self?.unseenReason }
+        ticker.presence = { [weak self] in
+            // A view that is gone cannot be seen: the frame stops rather than
+            // driving a store nobody can draw.
+            guard let self else { return .detached }
+            return self.unseenReason
+        }
         return ticker
     }()
     private weak var store: AboutMotionStore?
@@ -334,7 +350,15 @@ final class AboutPlateClickView: NSView {
     func bind(_ store: AboutMotionStore?) {
         installTerminationObserver()
         guard self.store !== store else { return }
-        self.store?.setPresented(false, reason: .detached)
+        let previous = self.store
+        // A page rebuilt in the make-before-dismantle order is bound before
+        // the old one is dismantled. When the new page's ticker has already
+        // claimed the frame demand, the presentation is its to withdraw:
+        // clearing it here would stop the ticker of the visible plate.
+        if let previous,
+           previous.tickDemandOwner == nil || previous.tickDemandOwner == ticker.demandOwner {
+            previous.setPresented(false, reason: .detached)
+        }
         self.store = store
         ticker.bind(store)
         reportPresence()
@@ -356,21 +380,24 @@ final class AboutPlateClickView: NSView {
         if let screen = window?.screen {
             store?.displayHz = Double(screen.maximumFramesPerSecond)
         }
-        // A timer fallback must give way to the link of a screen the window
-        // has just gained, and a link belongs to one screen only.
-        ticker.restartForScreenIfNeeded()
         let reason = unseenReason
+        // A timer fallback must give way to the link of a screen the window
+        // has just gained, and a link belongs to one screen only. A page about
+        // to be marked unseen takes no new source: restarting it would report
+        // the timer fallback's rate and put it in the visit's line in place of
+        // the display's.
+        if reason == nil {
+            ticker.restartForScreenIfNeeded()
+        }
         store?.setPresented(reason == nil, reason: reason ?? .detached)
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         watch(window)
-        // A display link belongs to one screen: restart it in the new window.
-        if ticker.isRunning {
-            ticker.stop()
-            if store?.wantsTicks == true { ticker.start() }
-        }
+        // A display link belongs to one screen: reportPresence restarts a
+        // running ticker for the screen the new window has, and stops it when
+        // the view has left every window.
         reportPresence()
     }
 
@@ -385,11 +412,13 @@ final class AboutPlateClickView: NSView {
     }
 
     /// A visit still open when the app terminates writes its line rather than
-    /// losing the stretch.
+    /// losing the stretch. The notification is the app delegate's, posted
+    /// before it flushes the log and delivered synchronously, so the line is
+    /// on the writer's queue in time to be flushed.
     private func installTerminationObserver() {
         guard terminateObserver == nil else { return }
         terminateObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+            forName: .dotWillTerminate, object: nil, queue: nil
         ) { [weak self] _ in
             MainActor.assumeIsolated {
                 self?.store?.setPresented(false, reason: .closed)
@@ -415,13 +444,11 @@ final class AboutPlateClickView: NSView {
                 forName: name, object: window, queue: .main
             ) { [weak self] note in
                 let closing = note.name == NSWindow.willCloseNotification
-                let screenChanged = note.name == NSWindow.didChangeScreenNotification
                 MainActor.assumeIsolated {
                     if closing {
                         self?.store?.setPresented(false, reason: .closed)
                         self?.ticker.stop()
                     } else {
-                        if screenChanged { self?.ticker.restartForScreenIfNeeded() }
                         self?.reportPresence()
                     }
                 }

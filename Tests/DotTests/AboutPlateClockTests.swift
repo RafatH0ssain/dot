@@ -329,14 +329,35 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertEqual(steady.gapsOverOneAndAHalfFrames, 0, "a steady clock reported a stall")
         XCTAssertEqual(stalled.gapsOverOneAndAHalfFrames, 1, "the stalled frame was not counted")
         XCTAssertEqual(stalled.longestGapMS, 1000.0 / 120 + 32, accuracy: 1e-6)
-        XCTAssertEqual(steady.frameIntervalMS, 1000.0 / 120, accuracy: 1e-6, "the median interval is not the delivered one")
-        XCTAssertEqual(stalled.frameIntervalMS, 1000.0 / 120, accuracy: 1e-6, "one late frame moved the median interval")
+        // The median is the centre of the bin that holds it, within half a
+        // bin of the interval the clock delivered.
+        let halfBin = AboutVisitStatistics.intervalBinWidthMS / 2
+        XCTAssertEqual(steady.frameIntervalMS, 1000.0 / 120, accuracy: halfBin, "the median interval is not the delivered one")
+        XCTAssertEqual(stalled.frameIntervalMS, 1000.0 / 120, accuracy: halfBin, "one late frame moved the median interval")
         XCTAssertEqual(
             stalled.expectedFrames,
             Int((stalled.durationMS / stalled.frameIntervalMS).rounded()),
             "the expected frame count is not the interval the clock delivered"
         )
         XCTAssertLessThan(stalled.durationMS, 2_000, "the stopped time was counted as a gap")
+    }
+
+    /// A visit far longer than any list of intervals would keep still reads
+    /// its median, its longest gap and its single stall off the histogram.
+    func testALongVisitKeepsItsMedianAndItsStalls() {
+        var stats = AboutVisitStatistics(displayHz: 120)
+        var time = 0.0
+        for frame in 0..<200_000 {
+            stats.tick(at: time)
+            time += 1000.0 / 120 + (frame == 100_000 ? 32 : 0)
+        }
+        XCTAssertEqual(stats.frames, 199_999)
+        XCTAssertEqual(
+            stats.frameIntervalMS, 1000.0 / 120,
+            accuracy: AboutVisitStatistics.intervalBinWidthMS / 2,
+            "the median of a long visit is not the interval it delivered")
+        XCTAssertEqual(stats.gapsOverOneAndAHalfFrames, 1, "the one stalled frame was lost")
+        XCTAssertEqual(stats.longestGapMS, 1000.0 / 120 + 32, accuracy: 1e-6)
     }
 
     /// One log line per visit with every field, from the store's own frames.
@@ -368,7 +389,9 @@ final class AboutPlateClockTests: XCTestCase {
         if case .int(let clicks) = line["clicks"] { XCTAssertEqual(clicks, 1) } else { XCTFail("clicks") }
         if case .double(let longest) = line["longest_gap_ms"] { XCTAssertEqual(longest, 40, accuracy: 0.1) } else { XCTFail("longest") }
         if case .double(let interval) = line["frame_interval_ms"] {
-            XCTAssertEqual(interval, 1000.0 / 120, accuracy: 0.01, "the line has no median delivered interval")
+            XCTAssertEqual(
+                interval, 1000.0 / 120, accuracy: AboutVisitStatistics.intervalBinWidthMS / 2,
+                "the line has no median delivered interval")
         } else {
             XCTFail("frame_interval_ms")
         }
@@ -379,9 +402,8 @@ final class AboutPlateClockTests: XCTestCase {
         }
     }
 
-    /// Every end reason reaches the visit line, and a visit still open when
-    /// the app terminates writes its line from the plate's own view.
-    func testAVisitNamesItsEndReasonAndATerminationWritesTheOpenOne() throws {
+    /// Every end reason reaches the visit line.
+    func testAVisitNamesItsEndReason() throws {
         func fields(for reason: AboutVisitEnd) -> [String: LogValue] {
             let clock = TestClockBox()
             let store = AboutMotionStore(now: { MainActor.assumeIsolated { clock.time } }, scheduler: AboutTimerWakeScheduler())
@@ -409,9 +431,26 @@ final class AboutPlateClockTests: XCTestCase {
                 XCTFail("no end_reason for \(reason.rawValue)")
             }
         }
+    }
 
-        // The termination observer lives on the plate's own view, so it is
-        // exercised with the view in a window that is on no display.
+    /// A visit still open when the app terminates writes its line to the real
+    /// log before the app delegate flushes it. The plate's view observes the
+    /// delegate's own notification, synchronously, where AppKit's termination
+    /// notice arrives only after the flush.
+    func testATerminationWritesTheOpenVisitBeforeTheLogFlushes() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("dot-about-termination-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let previousLogURL = Log.shared.url
+        let logURL = directory.appendingPathComponent(Log.fileName)
+        XCTAssertTrue(Log.shared.openFile(at: logURL), "the test log could not be opened")
+        defer {
+            Log.shared.flush()
+            if let previousLogURL { _ = Log.shared.openFile(at: previousLogURL) }
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        // The view sits in a window that is on no display.
         let view = AboutPlateClickView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
         let window = OcclusionWindow(size: CGSize(width: 64, height: 64))
         window.contentView = view
@@ -419,8 +458,7 @@ final class AboutPlateClockTests: XCTestCase {
         defer { window.close() }
         let clock = TestClockBox()
         let store = AboutMotionStore(now: { MainActor.assumeIsolated { clock.time } }, scheduler: AboutTimerWakeScheduler())
-        var lines: [[String: LogValue]] = []
-        store.onVisitEnded = { lines.append($0) }
+        defer { store.detach() }
         view.bind(store)
         store.attach()
         store.emitRipple(at: CGPoint(x: 20, y: 20), at: clock.time)
@@ -430,14 +468,39 @@ final class AboutPlateClockTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.004))
         }
         XCTAssertGreaterThanOrEqual(store.visit.frames, 2, "the plate's ticker never delivered two frames")
-        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
-        store.detach()
-        XCTAssertEqual(lines.count, 1, "the termination wrote no line")
-        if case .string(let value)? = lines.first?["end_reason"] {
-            XCTAssertEqual(value, "closed", "the termination line has the wrong end_reason")
-        } else {
-            XCTFail("the termination line has no end_reason")
-        }
+
+        NotificationCenter.default.post(name: .dotWillTerminate, object: nil)
+        Log.shared.flush()
+        let text = try String(contentsOf: logURL, encoding: .utf8)
+        let line = try XCTUnwrap(
+            text.split(separator: "\n").first { $0.contains("\"event\":\"about.motion\"") },
+            "no about.motion line reached the log before it was flushed")
+        XCTAssertTrue(
+            line.contains("\"end_reason\":\"closed\""),
+            "the termination line named the wrong end: \(line)")
+    }
+
+    /// The app delegate posts the plate's termination notice before it flushes
+    /// the log, inside `applicationWillTerminate`.
+    func testTheAppDelegateEndsTheOpenVisitBeforeItFlushesTheLog() throws {
+        let root = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let source = try String(
+            contentsOf: root.appendingPathComponent("Sources/Dot/AppDelegate.swift"),
+            encoding: .utf8)
+        let will = try XCTUnwrap(source.range(of: "func applicationWillTerminate("))
+        let limit = source.range(of: "\n    // MARK:", range: will.upperBound..<source.endIndex)
+            .map(\.lowerBound) ?? source.endIndex
+        let body = source[will.lowerBound..<limit]
+        let post = try XCTUnwrap(
+            body.range(of: "NotificationCenter.default.post(name: .dotWillTerminate"),
+            "the app delegate never ends the open About visit")
+        let flush = try XCTUnwrap(
+            body.range(of: "Log.shared.flush()"),
+            "the app delegate never flushes the log")
+        XCTAssertLessThan(post.lowerBound, flush.lowerBound, "the termination notice is posted after the log flush")
     }
 
     /// A new ticker takes the frame demand before the old one is dismantled.
@@ -468,6 +531,42 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertTrue(ticked, "the new ticker did not deliver ticks after the old one released the demand")
         XCTAssertTrue(newTicker.isRunning, "the new ticker is not the one running")
         XCTAssertFalse(oldTicker.isRunning, "the dismantled ticker is still running")
+    }
+
+    /// A page rebuilt in the make-before-dismantle order binds its view to the
+    /// same store before SwiftUI dismantles the old one. The old view's
+    /// dismantle must leave the new page's presentation and ticker alone.
+    func testAnOldViewDismantledAfterTheNewPageKeepsThePlateTicking() throws {
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        store.attach()
+        defer { store.detach() }
+        let oldView = AboutPlateClickView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        oldView.bind(store)
+
+        let newView = AboutPlateClickView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        let window = OcclusionWindow(size: CGSize(width: 64, height: 64))
+        window.contentView = newView
+        window.orderFrontRegardless()
+        defer { window.close() }
+        newView.bind(store)
+        XCTAssertTrue(store.presented, "the new page did not present the plate")
+        store.emitRipple(at: CGPoint(x: 20, y: 20), at: AboutTimebase.now())
+        XCTAssertTrue(
+            wait(until: { newView.ticker.isRunning }, seconds: 2),
+            "the new page's ticker never started")
+
+        // Make before dismantle: the old view is dismantled after the new one
+        // has bound the same store and started its ticker.
+        oldView.bind(nil)
+        XCTAssertTrue(store.presented, "the dismantled view withdrew the new page's presentation")
+        XCTAssertTrue(newView.ticker.isRunning, "the dismantled view stopped the new page's ticker")
+        let before = store.tick
+        let end = Date().addingTimeInterval(0.3)
+        while Date() < end {
+            store.emitRipple(at: CGPoint(x: 20, y: 20), at: AboutTimebase.now())
+            pump(0.05)
+        }
+        XCTAssertGreaterThan(store.tick, before, "the plate stopped ticking after the old view was dismantled")
     }
 
     /// A ticker with nothing to drive stops on its first frame, and so does a
