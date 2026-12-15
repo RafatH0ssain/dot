@@ -19,25 +19,37 @@ import Foundation
 ///
 /// The audio thread appends while the live loop reads ranges on the main
 /// actor, so one lock guards the store's state. It is never held for the copy
-/// of a range: the samples live in one-second chunks that are published under
-/// the lock and never written again, and a reader takes the lock only to
-/// snapshot the chunk list and copy the tail that is still being appended to.
-/// Copying a long range then runs beside the audio thread instead of in front
-/// of it.
+/// of a range, and an append never allocates a chunk or copies the list of
+/// published chunks: the samples live in one-second chunks that are published
+/// under the lock and never written again, the list of them grows in reserved
+/// steps, and a reader takes the lock only to collect the chunk references its
+/// range needs, leaving the list itself uniquely held by the writer, and to
+/// copy the tail that is still being appended to. A reader therefore cannot
+/// turn the writer's next append into a copy of the list.
 final class AudioSampleStore: @unchecked Sendable {
     /// How many samples one published chunk holds: one second at 16 kHz.
     static let chunkCapacity = WAVSpec.sampleRate
 
+    /// How many chunk references the published list reserves first.
+    private static let initialChunkReserve = 16
+
     private let lock = NSLock()
-    /// The full chunks of the take, in order. A chunk in here is immutable.
+    /// The full chunks of the take, in order. A chunk in here is immutable,
+    /// and the list is only written by the thread holding the lock. Its
+    /// capacity is reserved in steps, so appending a chunk reallocates the list
+    /// only when it outgrows the step.
     private var chunks: [[Int16]] = []
     /// The samples that arrived since the last full chunk. It is the one buffer
-    /// a writer appends to in place, and its capacity is reserved up front so
-    /// an append allocates only when it fills the chunk.
+    /// a writer appends to in place; it keeps its reserved capacity across a
+    /// published chunk, so no append allocates for it, boundary or not.
     private var tail: [Int16] = []
     /// How many samples the take holds: the full chunks plus the tail.
     private var total = 0
     private var generation = 0
+    #if DEBUG
+    /// How many times the published list was grown, for the allocation test.
+    private var chunkListGrowths = 0
+    #endif
 
     init() {
         tail.reserveCapacity(Self.chunkCapacity)
@@ -108,8 +120,10 @@ final class AudioSampleStore: @unchecked Sendable {
     ///
     /// Whole chunks go straight into the published list, each a buffer of its
     /// own that is never written again. Whatever does not fill a chunk is
-    /// appended to the tail in place; the tail is replaced, and its capacity
-    /// reserved, only at a chunk boundary.
+    /// appended to the tail in place. At a chunk boundary the tail is copied
+    /// into the list and emptied in place: its buffer is the one the next
+    /// second of audio is appended to, so the only allocation is the copy that
+    /// is published.
     private func appendLocked(_ chunk: [Int16]) {
         let capacity = Self.chunkCapacity
         var index = chunk.startIndex
@@ -119,19 +133,54 @@ final class AudioSampleStore: @unchecked Sendable {
             tail.append(contentsOf: chunk[index..<(index + take)])
             index += take
             if tail.count == capacity {
-                chunks.append(tail)
-                tail = []
-                tail.reserveCapacity(capacity)
+                publishTailLocked()
             }
         }
         while end - index >= capacity {
-            chunks.append(Array(chunk[index..<(index + capacity)]))
+            publish(Self.copied(chunk[index..<(index + capacity)]))
             index += capacity
         }
         if index < end {
             tail.append(contentsOf: chunk[index..<end])
         }
         total += chunk.count
+    }
+
+    /// Publishes the full tail. The caller holds the lock.
+    ///
+    /// The list takes a copy of the tail's samples into a buffer of its own
+    /// and the tail keeps its buffer, emptied in place. Only the published
+    /// copy is ever shared with a reader, so the next append into the tail
+    /// cannot be turned into a copy by one.
+    private func publishTailLocked() {
+        publish(Self.copied(tail[...]))
+        tail.removeAll(keepingCapacity: true)
+    }
+
+    /// A copy of a slice that never shares the slice's buffer.
+    ///
+    /// `Array(slice)` can hand back the slice's own buffer when the slice is a
+    /// whole array: a published chunk that shared a caller's buffer would
+    /// change if the caller reused its array, and a reader that shared the
+    /// tail or the list would make the writer copy it on the next append,
+    /// under the lock. Copying through the buffer pointer always allocates.
+    private static func copied<Element>(_ slice: ArraySlice<Element>) -> [Element] {
+        slice.withUnsafeBufferPointer { Array($0) }
+    }
+
+    /// Adds one whole chunk to the published list. The caller holds the lock.
+    ///
+    /// The list reserves room in steps, doubling from a first step of
+    /// ``initialChunkReserve``, so a chunk boundary reallocates it once every
+    /// step of chunks rather than once per chunk.
+    private func publish(_ chunk: [Int16]) {
+        if chunks.count == chunks.capacity {
+            #if DEBUG
+            chunkListGrowths += 1
+            #endif
+            chunks.reserveCapacity(max(Self.initialChunkReserve, chunks.count * 2))
+        }
+        chunks.append(chunk)
     }
 
     /// Every sample collected so far.
@@ -147,10 +196,13 @@ final class AudioSampleStore: @unchecked Sendable {
     /// audio thread gets a shorter range instead of a crash. Only the range is
     /// copied: the live loop asks for one chunk, not for the whole take.
     ///
-    /// The lock is held only to read the count, snapshot the published chunk
-    /// list and copy the part of the range that lies in the tail, which is at
-    /// most one chunk. The published chunks are immutable, so the rest of the
-    /// copy runs outside the lock.
+    /// The lock is held only to read the count, collect the published chunks
+    /// the range needs and copy the part of the range that lies in the tail,
+    /// which is at most one chunk. The collected chunk references are the
+    /// reader's own array: the published list itself stays uniquely held by
+    /// the writer, so a chunk boundary arriving during the copy does not make
+    /// the writer copy the list. The published chunks are immutable, so the
+    /// copy of the range runs outside the lock.
     func samples(in range: Range<Int>) -> [Int16] {
         lock.lock()
         let arrived = total
@@ -160,28 +212,82 @@ final class AudioSampleStore: @unchecked Sendable {
             lock.unlock()
             return []
         }
-        let published = chunks
-        let publishedCount = published.count * Self.chunkCapacity
+        let capacity = Self.chunkCapacity
+        let publishedCount = chunks.count * capacity
+        let chunksEnd = min(upper, publishedCount)
+        let firstChunk = lower / capacity
+        let needed: [[Int16]]
+        if chunksEnd > lower {
+            let lastChunk = (chunksEnd - 1) / capacity
+            needed = Self.copied(chunks[firstChunk...lastChunk])
+        } else {
+            needed = []
+        }
         let tailStart = max(lower, publishedCount)
         let tailPart: [Int16] = upper > tailStart
-            ? Array(tail[(tailStart - publishedCount)..<(upper - publishedCount)])
+            ? Self.copied(tail[(tailStart - publishedCount)..<(upper - publishedCount)])
             : []
+        #if DEBUG
+        let afterSnapshot = debugAfterSnapshot
+        #endif
         lock.unlock()
+        #if DEBUG
+        afterSnapshot?()
+        #endif
 
         var result: [Int16] = []
         result.reserveCapacity(upper - lower)
         var cursor = lower
-        let chunksEnd = min(upper, publishedCount)
+        var chunkIndex = firstChunk
         while cursor < chunksEnd {
-            let chunkIndex = cursor / Self.chunkCapacity
-            let offset = cursor % Self.chunkCapacity
-            let take = min(Self.chunkCapacity - offset, chunksEnd - cursor)
-            result.append(contentsOf: published[chunkIndex][offset..<(offset + take)])
+            let offset = cursor - chunkIndex * capacity
+            let take = min(capacity - offset, chunksEnd - cursor)
+            let chunk = needed[chunkIndex - firstChunk]
+            result.append(contentsOf: chunk[offset..<(offset + take)])
             cursor += take
+            chunkIndex += 1
         }
         result.append(contentsOf: tailPart)
         return result
     }
+
+    #if DEBUG
+    /// Where the store's own buffers sit, for the allocation test.
+    ///
+    /// The address of an array's buffer changes when the array reallocates,
+    /// including the copy on write that a shared reference forces. A test can
+    /// therefore read the addresses around an append to see whether anything
+    /// but a deliberate growth step touched either buffer.
+    ///
+    /// - Returns: the address of the published list's buffer and how many
+    ///   chunk references it holds and can hold, and the address of the tail's
+    ///   buffer and its capacity.
+    func debugBufferLayout() -> (
+        chunks: UInt, chunksCount: Int, chunksCapacity: Int, tail: UInt, tailCapacity: Int
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        let chunksAddress = chunks.withUnsafeBufferPointer { buffer in
+            buffer.baseAddress.map { UInt(bitPattern: $0) } ?? 0
+        }
+        let tailAddress = tail.withUnsafeBufferPointer { buffer in
+            buffer.baseAddress.map { UInt(bitPattern: $0) } ?? 0
+        }
+        return (chunksAddress, chunks.count, chunks.capacity, tailAddress, tail.capacity)
+    }
+
+    /// How many times the published list has been grown.
+    var debugChunkListGrowths: Int {
+        lock.lock()
+        defer { lock.unlock() }
+        return chunkListGrowths
+    }
+
+    /// A hook the reading thread runs after it has released the lock and
+    /// before it copies the range, so a test can hold that read in flight
+    /// while the writer appends. Nothing in the app sets it.
+    var debugAfterSnapshot: (@Sendable () -> Void)?
+    #endif
 }
 
 extension AudioSampleStore: AppleLiveSampleSource {
