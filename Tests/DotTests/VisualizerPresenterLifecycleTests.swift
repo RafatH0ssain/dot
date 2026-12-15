@@ -600,10 +600,10 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
 
     /// The take is the thread's only once the frame that took it over is
     /// published: the card is never told the thread is showing without a
-    /// publication to take back. A thread asked to stop between handing its
-    /// frame to the display and publishing it never showed the take, so the
-    /// card goes on from its own meter instead of waiting for a hand-back
-    /// that will never come.
+    /// publication to take back. A thread asked to stop between delivering
+    /// its frame and publishing it never showed the take, so the card goes on
+    /// from its own meter instead of waiting for a hand-back that will never
+    /// come.
     func testTheCardIsNotToldTheThreadIsShowingBeforeItsFrameIsPublished() throws {
         let collector = DeliveredFrameCollector()
         let presents = PresentationGate(open: true)
@@ -623,9 +623,9 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
             hud.hide()
         }
         hud.debugStopRenderLoop()
-        // The thread has handed its frame to the display and is stopped
+        // The thread has delivered its frame to the test and is stopped
         // before publishing it.
-        XCTAssertTrue(hold.waitUntilHeld(seconds: 2), "the thread never handed a frame to the display")
+        XCTAssertTrue(hold.waitUntilHeld(seconds: 2), "the thread never delivered a frame")
         hud.debugTick(now: CACurrentMediaTime())
         let reading = presenter.reading()
         XCTAssertNil(reading.publication, "a publication was written before the thread was held")

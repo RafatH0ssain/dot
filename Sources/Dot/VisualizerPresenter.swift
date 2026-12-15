@@ -242,9 +242,9 @@ struct VisualizerWorkerOptions: Sendable {
     /// On the timer and manual clocks, whether a delivered frame counts as on
     /// screen. Read once per frame.
     var reportsPresentation: @Sendable () -> Bool
-    /// Called on the visualizer's thread once a frame has been handed to the
-    /// display or the test's delivery and before it is published; `nil` in the
-    /// app.
+    /// Called on the visualizer's thread once a frame has been handed off,
+    /// presented on the display link or handed to the test's delivery on the
+    /// other clocks, and before it is published; `nil` in the app.
     var frameDelivered: (@Sendable () -> Void)?
     var makeDevice: @Sendable () -> (any MTLDevice)?
 }
@@ -791,9 +791,10 @@ final class VisualizerPresenter {
         var delivery: (@Sendable (VisualizerDeliveredFrame) -> Void)?
         /// Whether the timer clock counts a delivered frame as presented.
         var reportsPresentation: @Sendable () -> Bool = { false }
-        /// Called on the visualizer's thread once a frame has been handed to
-        /// the display or the test's delivery and before it is published. A
-        /// test uses it to step in between the two; the app leaves it `nil`.
+        /// Called on the visualizer's thread once a frame has been handed off,
+        /// presented on the display link or handed to the test's delivery on
+        /// the other clocks, and before it is published. A test uses it to step
+        /// in between the two; the app leaves it `nil`.
         var frameDelivered: (@Sendable () -> Void)?
         var makeDevice: @Sendable () -> (any MTLDevice)? = { MTLCreateSystemDefaultDevice() }
     }
