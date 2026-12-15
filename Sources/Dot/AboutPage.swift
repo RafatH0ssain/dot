@@ -309,11 +309,12 @@ final class AboutPlateClickView: NSView {
     var onClick: ((CGPoint) -> Void)?
     private(set) lazy var ticker: AboutPlateTicker = {
         let ticker = AboutPlateTicker(view: self)
-        ticker.presence = { [weak self] in self?.isPresented ?? false }
+        ticker.presence = { [weak self] in self?.unseenReason }
         return ticker
     }()
     private weak var store: AboutMotionStore?
     private var observers: [NSObjectProtocol] = []
+    private var terminateObserver: NSObjectProtocol?
     private weak var observedWindow: NSWindow?
 
     override var acceptsFirstResponder: Bool { false }
@@ -331,24 +332,35 @@ final class AboutPlateClickView: NSView {
     override func isAccessibilityElement() -> Bool { false }
 
     func bind(_ store: AboutMotionStore?) {
+        installTerminationObserver()
         guard self.store !== store else { return }
-        self.store?.setPresented(false)
+        self.store?.setPresented(false, reason: .detached)
         self.store = store
         ticker.bind(store)
         reportPresence()
     }
 
-    /// Whether the plate can be seen right now.
-    var isPresented: Bool {
-        guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else { return false }
-        return window.occlusionState.contains(.visible)
+    /// Why the plate cannot be seen right now, or `nil` while it can. The
+    /// order matters: a miniaturized window is still visible to AppKit, and a
+    /// hidden page's window is still visible on screen.
+    private var unseenReason: AboutVisitEnd? {
+        guard let window else { return .detached }
+        if window.isMiniaturized { return .miniaturized }
+        if !window.isVisible { return .orderedOut }
+        if isHiddenOrHasHiddenAncestor { return .hidden }
+        if !window.occlusionState.contains(.visible) { return .occluded }
+        return nil
     }
 
     func reportPresence() {
         if let screen = window?.screen {
             store?.displayHz = Double(screen.maximumFramesPerSecond)
         }
-        store?.setPresented(isPresented)
+        // A timer fallback must give way to the link of a screen the window
+        // has just gained, and a link belongs to one screen only.
+        ticker.restartForScreenIfNeeded()
+        let reason = unseenReason
+        store?.setPresented(reason == nil, reason: reason ?? .detached)
     }
 
     override func viewDidMoveToWindow() {
@@ -372,6 +384,20 @@ final class AboutPlateClickView: NSView {
         reportPresence()
     }
 
+    /// A visit still open when the app terminates writes its line rather than
+    /// losing the stretch.
+    private func installTerminationObserver() {
+        guard terminateObserver == nil else { return }
+        terminateObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.willTerminateNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                self?.store?.setPresented(false, reason: .closed)
+                self?.ticker.stop()
+            }
+        }
+    }
+
     private func watch(_ window: NSWindow?) {
         guard observedWindow !== window else { return }
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
@@ -389,10 +415,13 @@ final class AboutPlateClickView: NSView {
                 forName: name, object: window, queue: .main
             ) { [weak self] note in
                 let closing = note.name == NSWindow.willCloseNotification
+                let screenChanged = note.name == NSWindow.didChangeScreenNotification
                 MainActor.assumeIsolated {
                     if closing {
-                        self?.store?.setPresented(false)
+                        self?.store?.setPresented(false, reason: .closed)
+                        self?.ticker.stop()
                     } else {
+                        if screenChanged { self?.ticker.restartForScreenIfNeeded() }
                         self?.reportPresence()
                     }
                 }
@@ -402,6 +431,7 @@ final class AboutPlateClickView: NSView {
 
     isolated deinit {
         for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        if let terminateObserver { NotificationCenter.default.removeObserver(terminateObserver) }
     }
 }
 
