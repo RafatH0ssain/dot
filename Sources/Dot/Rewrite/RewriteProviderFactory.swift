@@ -90,14 +90,14 @@ struct AssistantRewriteProviderFactory: RewriteProviderFactory {
             // A rewrite is a user action, so the key is asked for actively: an
             // unbound key binds to the service's own address without a question
             // and a key bound elsewhere asks once. Not Now sends nothing and
-            // goes back to the offer.
-            let endpoint = try AssistantProviderCatalogue.requestBaseURL(settings: chat)
-            guard let endpoint else {
-                throw ProviderError.unavailable("Add the address of the \(row.name) endpoint.")
-            }
+            // goes back to the offer. The addresses are read from the request
+            // targets ``makeProvider`` below is built from, so the origins the
+            // alert names are the origins the rewrite can reach: the model's
+            // route and the models request address the page's check sends.
+            let endpoints = try AssistantProviderCatalogue.requestEndpoints(settings: chat)
             let decision = await CredentialEndpointFlow.authorize(
                 providerID: providerID,
-                endpoint: endpoint,
+                endpoints: endpoints,
                 purpose: .active,
                 control: endpointControl,
                 credentials: credentials,

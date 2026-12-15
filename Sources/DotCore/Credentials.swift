@@ -468,6 +468,48 @@ public final class CredentialBundleStore: @unchecked Sendable {
         try saveLocked(updated)
     }
 
+    /// Binds the key of `providerID` to one stored origin set, off the calling thread.
+    ///
+    /// The binding is published in memory under the transaction gate before
+    /// the Keychain write starts, so a decision taken while the write is in
+    /// flight sees it, and the write itself runs on a detached task and is
+    /// awaited: a caller that sends after this returns sends only once the
+    /// binding is durable. A failed write puts the previous in-memory map back
+    /// and throws, so a person's Continue never leaves a binding the Keychain
+    /// does not hold.
+    ///
+    /// - Parameters:
+    ///   - origin: the stored spelling, the origins joined by commas.
+    ///   - providerID: the provider whose key is bound.
+    /// - Throws: ``CredentialError`` when the Keychain refuses the write or the
+    ///   provider id is refused.
+    public func setEndpointOriginAsync(_ origin: String, for providerID: String) async throws {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            throw CredentialError.invalidProviderID
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try self.setEndpointOriginPublished(origin, for: providerID)
+        }.value
+    }
+
+    /// The body of ``setEndpointOriginAsync(_:for:)``, on the detached task.
+    private func setEndpointOriginPublished(_ origin: String, for providerID: String) throws {
+        transaction.lock()
+        defer { transaction.unlock() }
+        try ensureLoadedLocked(allowRetry: true)
+        let previous = snapshot().keys
+        var updated = previous ?? [:]
+        updated[CredentialEndpointBinding.reservedKey(for: providerID)] = origin
+        publish(updated)
+        do {
+            try saveLocked(updated)
+        } catch {
+            if let previous { publish(previous) }
+            throw error
+        }
+    }
+
     /// Binds the key of `providerID` in memory at once and writes the bundle
     /// on a detached task.
     ///
@@ -511,14 +553,23 @@ public final class CredentialBundleStore: @unchecked Sendable {
     ///
     /// Runs on the detached task ``setEndpointOriginSoon(_:for:)`` starts, so
     /// the Keychain call stays off the calling thread. The map is read again
-    /// under the transaction gate, and a key removed meanwhile cancels the
-    /// write so a deleted key cannot leave a binding behind.
-    private func persistEndpointOriginSoon(_ origin: String, for providerID: String) {
+    /// under the transaction gate, and the write happens only while the slot
+    /// still holds the value this bind published: a newer bind, a key saved
+    /// with another binding, or a key deleted and saved again meanwhile all
+    /// leave the slot different or gone, and the newer state stands. A key
+    /// removed meanwhile cancels the write, so a deleted key cannot leave a
+    /// binding behind.
+    ///
+    /// Internal so a test can hold a newer write open and run this stale write
+    /// against it directly.
+    func persistEndpointOriginSoon(_ origin: String, for providerID: String) {
         transaction.lock()
         defer { transaction.unlock() }
         var latest = snapshot().keys ?? [:]
+        let slot = CredentialEndpointBinding.reservedKey(for: providerID)
         guard latest[providerID] != nil else { return }
-        latest[CredentialEndpointBinding.reservedKey(for: providerID)] = origin
+        guard latest[slot] == origin else { return }
+        latest[slot] = origin
         do {
             try saveLocked(latest)
         } catch {
@@ -951,29 +1002,51 @@ public enum CredentialStore {
         try await bundle.writeAsync(secret, providerID: providerID)
     }
 
-    /// Writes a key and the origin it is bound to, in one Keychain write.
+    /// Writes a key and the origins it is bound to, in one Keychain write.
     ///
     /// Saving a key in Settings is an explicit act with the address on screen.
+    /// A provider whose requests reach more than one origin (the assistant's
+    /// chat route and its models request) binds the whole set, so one save
+    /// covers every address the key can go to.
     ///
     /// - Parameters:
     ///   - secret: the key.
     ///   - providerID: the provider the key belongs to.
-    ///   - endpoint: the address the provider sends to now. Its origin is
-    ///     stored beside the key.
+    ///   - endpoints: every address the provider's requests can contact now.
     public static func write(
         _ secret: String,
         providerID: String,
-        endpoint: URL
+        endpoints: [URL]
     ) async throws {
-        guard let origin = EndpointOriginSet(
-            urls: endpointsBound(by: providerID, endpoint: endpoint)
-        )?.description else {
+        guard let origin = EndpointOriginSet(urls: endpoints)?.description else {
             try await write(secret, providerID: providerID)
             return
         }
         try await Task.detached(priority: .userInitiated) {
             try CredentialStore.bundle.write(secret, providerID: providerID, endpointOrigin: origin)
         }.value
+    }
+
+    /// Writes a key and the origins the one address stands for, in one
+    /// Keychain write.
+    ///
+    /// The one-address form of ``write(_:providerID:endpoints:)`` for callers
+    /// that name one address; an Azure address brings the token origin with it.
+    ///
+    /// - Parameters:
+    ///   - secret: the key.
+    ///   - providerID: the provider the key belongs to.
+    ///   - endpoint: the address the provider sends to now.
+    public static func write(
+        _ secret: String,
+        providerID: String,
+        endpoint: URL
+    ) async throws {
+        try await write(
+            secret,
+            providerID: providerID,
+            endpoints: endpointsBound(by: providerID, endpoint: endpoint)
+        )
     }
 
     /// Every address a provider's requests can contact when its key is saved

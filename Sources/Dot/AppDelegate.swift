@@ -4008,15 +4008,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ])
                 }
             },
-            onSetAPIKey: { [weak self] secret, providerID, endpoint in
+            onSetAPIKey: { [weak self] secret, providerID, endpoints in
                 guard let self else { return "Dot is not running." }
                 do {
                     let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-                    // The page that holds the key knows the address it will be
-                    // used at: the key is bound to that origin in the same
+                    // The page that holds the key knows every address it will be
+                    // used at: the key is bound to those origins in the same
                     // Keychain write.
-                    if let endpoint {
-                        try await CredentialStore.write(trimmed, providerID: providerID, endpoint: endpoint)
+                    if let endpoints, !endpoints.isEmpty {
+                        try await CredentialStore.write(
+                            trimmed,
+                            providerID: providerID,
+                            endpoints: endpoints
+                        )
                     } else {
                         try await CredentialStore.write(trimmed, providerID: providerID)
                     }

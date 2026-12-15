@@ -34,7 +34,7 @@ final class SettingsWindowController {
         providers: [MenuProvider],
         tab: Int = 0,
         onChange: @escaping () -> Void,
-        onSetAPIKey: @escaping (String, String, URL?) async -> String?,
+        onSetAPIKey: @escaping (String, String, [URL]?) async -> String?,
         onDeleteAPIKey: @escaping (String) async -> String? = { _ in nil },
         onDeleteAllAPIKeys: @escaping () async -> String? = { nil },
         onChangeShortcut: @escaping () -> Void,

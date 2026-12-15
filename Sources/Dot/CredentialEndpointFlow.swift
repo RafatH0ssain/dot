@@ -402,7 +402,7 @@ enum CredentialEndpointFlow {
         )
         let allowed = await control.ask(question)
         guard allowed,
-              CredentialEndpointBinding.bind(
+              await CredentialEndpointBinding.bindAsync(
                   providerID: providerID,
                   endpoints: endpoints,
                   bundle: bundle

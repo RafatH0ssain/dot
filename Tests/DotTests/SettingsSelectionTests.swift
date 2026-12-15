@@ -28,7 +28,7 @@ final class SettingsSelectionTests: XCTestCase {
 
         init(
             config: DotConfig,
-            setKey: @escaping (String, String, URL?) async -> String? = { _, _, _ in nil },
+            setKey: @escaping (String, String, [URL]?) async -> String? = { _, _, _ in nil },
             cache: CredentialCache = .shared,
             checkCache: any CredentialCheckCaching = CredentialCheckCache(),
             runsChecks: Bool = false,

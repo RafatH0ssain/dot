@@ -10,12 +10,25 @@ private final class FlowKeychain: @unchecked Sendable {
     private let lock = NSLock()
     private var data: Data?
     private var generic: Data?
+    /// Lets a test hold an update open, to see what the caller reads while
+    /// the Keychain write is still in flight.
+    var updateStarted: DispatchSemaphore?
+    var allowUpdate: DispatchSemaphore?
+    private(set) var updateWasOnMainThread: Bool?
+
+    /// Whether an update handler has been entered, readable from the main
+    /// actor while the handler waits on the gate.
+    var updateBegan: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return updateWasOnMainThread != nil
+    }
 
     func context() -> CredentialKeychainContext {
         CredentialKeychainContext(
             copyHandler: { [self] query in copy(query) },
             addHandler: { [self] query in apply(query) },
-            updateHandler: { [self] _, attributes in apply(attributes) },
+            updateHandler: { [self] _, attributes in update(attributes) },
             deleteHandler: { [self] _ in
                 lock.lock()
                 defer { lock.unlock() }
@@ -25,6 +38,15 @@ private final class FlowKeychain: @unchecked Sendable {
                 return errSecSuccess
             }
         )
+    }
+
+    private func update(_ attributes: [String: Any]) -> OSStatus {
+        lock.lock()
+        updateWasOnMainThread = Thread.isMainThread
+        lock.unlock()
+        updateStarted?.signal()
+        allowUpdate?.wait()
+        return apply(attributes)
     }
 
     func seed(_ map: [String: String]) {
@@ -244,6 +266,63 @@ final class CredentialEndpointNoticeTests: XCTestCase {
         XCTAssertEqual(asked, 0)
     }
 
+    /// Continue on a pending alert writes the new binding off the main actor.
+    /// The binding is published in memory before the Keychain write starts,
+    /// the Keychain still holds the old one while the write is held open, and
+    /// the request that answered Continue goes on only after the write lands.
+    func testContinueWritesTheBindingOffMainAndPublishesItBeforeTheWriteFinishes() async throws {
+        let flow = makeFlow(bound: "https://api.openai.com:443", endpoint: "https://other.example/v1/audio")
+        let gate = DispatchSemaphore(value: 0)
+        flow.keychain.allowUpdate = gate
+        defer { gate.signal() }
+        let probe = CredentialEndpointProbe()
+
+        let continuing = Task { @MainActor in
+            await CredentialEndpointFlow.authorize(
+                providerID: provider,
+                endpoint: flow.url,
+                purpose: .active,
+                control: probe.control,
+                credentials: flow.cache,
+                bundle: flow.store
+            )
+        }
+        let asked = await poll { probe.askCount == 1 }
+        XCTAssertTrue(asked, "the flow did not ask")
+        probe.answer(true)
+
+        let held = await poll { flow.keychain.updateBegan }
+        XCTAssertTrue(held, "Continue never reached the Keychain write")
+        XCTAssertEqual(
+            flow.keychain.updateWasOnMainThread,
+            false,
+            "Continue wrote the binding on the main actor"
+        )
+        XCTAssertEqual(
+            flow.store.inMemoryEndpointOrigin(for: provider),
+            "https://other.example:443",
+            "the binding the person continued to was not published while its write was in flight"
+        )
+        XCTAssertEqual(
+            flow.keychain.stored()?["endpoint-origin:\(provider)"],
+            "https://api.openai.com:443",
+            "the write finished before the gate was opened"
+        )
+
+        gate.signal()
+        let result = await AnswerDeadline.wait(for: continuing)
+        XCTAssertEqual(
+            try XCTUnwrap(result, "Continue's flow never returned"),
+            .allowed(key),
+            "Continue did not allow the request after its write"
+        )
+        XCTAssertEqual(try flow.store.endpointOrigin(for: provider), "https://other.example:443")
+        XCTAssertEqual(
+            flow.keychain.stored()?["endpoint-origin:\(provider)"],
+            "https://other.example:443"
+        )
+    }
+
     // MARK: - A raw stored value never reaches the alert
 
     /// A stored binding that is not an origin is treated as no binding: the
@@ -431,6 +510,20 @@ final class CredentialEndpointNoticeTests: XCTestCase {
     }
 
     // MARK: - Helpers
+
+    /// Answers whether `condition` holds before the deadline, yielding to the
+    /// main actor between checks so a held write or a pending ask can proceed.
+    private func poll(
+        within seconds: TimeInterval = 3,
+        _ condition: @MainActor () -> Bool
+    ) async -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while Date() < deadline {
+            if condition() { return true }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return condition()
+    }
 
     private func question(new: String) -> CredentialEndpointQuestion? {
         guard let newOrigins = EndpointOriginSet(string: new) else { return nil }

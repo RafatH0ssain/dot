@@ -163,6 +163,34 @@ public enum AssistantModelCatalog {
         )
     }
 
+    /// The address a model list request is sent to.
+    ///
+    /// The one function ``makeRequest(settings:apiKey:)`` builds its request
+    /// from, query included, so a caller that asks whether a stored key may
+    /// be sent for a check or a model list asks about the address the request
+    /// reaches. That address is the typed one, the row's list address or the
+    /// row's default; a discovered model route moves a chat request, not the
+    /// list, so the two can name different origins.
+    ///
+    /// - Parameter settings: the chat settings.
+    /// - Returns: the request address.
+    /// - Throws: ``ProviderError/unavailable(_:)`` when no address is known,
+    ///   ``EndpointPolicy/Rejection`` when the address is refused.
+    public static func requestURL(settings: AssistantSettings) throws -> URL {
+        let settings = settings.sanitized()
+        let row = AssistantProviderCatalogue.row(for: settings.resolvedProviderID)
+        guard let catalogueURL = try url(settings: settings, row: row) else {
+            throw ProviderError.unavailable("Add the address of the \(row.name) endpoint.")
+        }
+        let requestURL = url(
+            byAdding: row.queryItems
+                + AssistantProviderCatalogue.legacyAzureQuery(row: row, baseURL: catalogueURL),
+            to: catalogueURL
+        )
+        if let rejection = EndpointPolicy.validate(requestURL) { throw rejection }
+        return requestURL
+    }
+
     /// The request a list is read with, which is also the request the
     /// connection check sends.
     ///
@@ -175,15 +203,7 @@ public enum AssistantModelCatalog {
     public static func makeRequest(settings: AssistantSettings, apiKey: String?) throws -> URLRequest {
         let settings = settings.sanitized()
         let row = AssistantProviderCatalogue.row(for: settings.resolvedProviderID)
-        guard let catalogueURL = try url(settings: settings, row: row) else {
-            throw ProviderError.unavailable("Add the address of the \(row.name) endpoint.")
-        }
-        let requestURL = url(
-            byAdding: row.queryItems
-                + AssistantProviderCatalogue.legacyAzureQuery(row: row, baseURL: catalogueURL),
-            to: catalogueURL
-        )
-        if let rejection = EndpointPolicy.validate(requestURL) { throw rejection }
+        let requestURL = try requestURL(settings: settings)
         var request = URLRequest(url: requestURL)
         request.httpMethod = "GET"
         request.setValue("application/json", forHTTPHeaderField: "Accept")

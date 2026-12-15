@@ -80,7 +80,17 @@ public struct EndpointOrigin: Hashable, Sendable, CustomStringConvertible {
     }
 
     /// The host as a person reads it in a sentence.
-    public var displayHost: String { host }
+    ///
+    /// The port is named only when it is not the scheme's own: a key bound to
+    /// `https://api.openai.com:443` and one bound to
+    /// `https://api.openai.com:8443` are different origins, and an alert that
+    /// printed only the host would say the address did not change.
+    public var displayHost: String {
+        let schemeDefault = scheme == EndpointPolicy.secureScheme ? 443 : 80
+        guard port != schemeDefault else { return host }
+        let renderedHost = host.contains(":") ? "[\(host)]" : host
+        return "\(renderedHost):\(port)"
+    }
 
     /// Whether a host is written in ASCII only.
     ///
@@ -163,7 +173,16 @@ public struct EndpointOriginSet: Hashable, Sendable, CustomStringConvertible {
     }
 
     /// The hosts as a person reads them, one per origin, in stored order.
-    public var hosts: [String] { origins.map(\.displayHost) }
+    ///
+    /// Two origins can reach one host over two schemes, and one host name is
+    /// named once in a sentence.
+    public var hosts: [String] {
+        var seen = Set<String>()
+        return origins.compactMap { origin in
+            let name = origin.displayHost
+            return seen.insert(name).inserted ? name : nil
+        }
+    }
 
     /// Whether the set names one origin.
     public func contains(_ origin: EndpointOrigin) -> Bool {
@@ -249,7 +268,7 @@ public enum CredentialEndpointBinding {
     /// The key is the one the credential cache has already resolved: this
     /// call never decrypts the Keychain item, so it cannot put a system
     /// prompt on screen by itself. A caller that needs the decrypt awaits
-    /// ``CredentialCache/resolved(for:)`` or ``CredentialCache/resolveFound(_:)``
+    /// ``CredentialCache/resolved(for:)`` or the cache's async resolution read
     /// off the main actor first. The bundle is read from memory when the key
     /// read loaded it, which is the same read that produced the key.
     ///
@@ -367,6 +386,41 @@ public enum CredentialEndpointBinding {
         }
         guard let set = EndpointOriginSet(urls: endpoints) else { return false }
         return (try? bundle.setEndpointOrigin(set.description, for: providerID)) != nil
+    }
+
+    /// Binds the key of `providerID` to the origins of `endpoints`, off the
+    /// calling thread.
+    ///
+    /// The form of ``bind(providerID:endpoints:bundle:)`` for a caller on an
+    /// actor that answers a person's Continue: the binding is published in
+    /// memory before the Keychain write starts and the write is awaited, so
+    /// the request that follows the call sees the new binding and is sent only
+    /// after it is durable.
+    ///
+    /// - Parameters:
+    ///   - providerID: the provider whose key is being bound.
+    ///   - endpoints: every address the request can be sent to.
+    ///   - bundle: the Keychain item that holds the bindings.
+    /// - Returns: whether the binding was written. A failed write leaves the
+    ///   previous binding in place and the caller sends nothing.
+    @discardableResult
+    public static func bindAsync(
+        providerID: String,
+        endpoints: [URL],
+        bundle: CredentialBundleStore = .shared
+    ) async -> Bool {
+        guard isValidProviderID(providerID) else {
+            logInvalidProviderID()
+            return false
+        }
+        guard let set = EndpointOriginSet(urls: endpoints) else { return false }
+        do {
+            try await bundle.setEndpointOriginAsync(set.description, for: providerID)
+            return true
+        } catch {
+            Log.shared.warn("credential.binding.write_failed")
+            return false
+        }
     }
 
     /// Binds the key of `providerID` to the origin of `endpoint`.

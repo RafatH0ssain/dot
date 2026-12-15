@@ -11,37 +11,78 @@ import XCTest
 /// would send a key bound to another address without asking, so this scan
 /// fails when any source outside the credential layer names them.
 final class CredentialEndpointSourceScanTests: XCTestCase {
-    /// The files that may name the raw accessors: the binding decision and the
-    /// cache that stores the keys. Every other source asks the binding.
-    private let allowed: Set<String> = [
+    /// The files that may name the storage accessors: the binding decision and
+    /// the stores that own them. Every other source asks the binding.
+    private let storageReaders: Set<String> = [
         "Sources/DotCore/CredentialEndpointBinding.swift",
         "Sources/DotCore/CredentialCache.swift",
         "Sources/DotCore/Credentials.swift",
     ]
 
-    /// The raw key accessors, as a reader of the source sees them.
-    private let accessors: [(name: String, pattern: String)] = [
-        (
-            "the cache's decrypting key accessor",
-            #"\b(credentials|credentialCache|cache|bundle|store)\.key\(for:"#
-        ),
-        ("the cache's resolved key accessor", #"\.resolvedKey\(for:"#),
-        ("the cache's async resolved read", #"\.resolved\(for:"#),
-        ("the shared cache's decrypting key accessor", #"\bCredentialCache\.shared\.key\(for:"#),
-        ("the bundle store's decrypting key accessor", #"\bCredentialStore\.bundle\.key\(for:"#),
-        ("the bundle store's read-only entry point", #"CredentialStore\.read\("#),
-        ("the assistant credential wrappers", #"AssistantCredentials\.(key|cachedKey|resolvedKey)\("#),
+    /// The files that may call `resolveFound`: the cache that owns it and the
+    /// consumers that resolve the stored key before they ask the binding or
+    /// the access gate in the same file. Any other file fails the scan.
+    private let resolutionReaders: Set<String> = [
+        "Sources/DotCore/CredentialCache.swift",
+        "Sources/Dot/SpeechEngineStatus.swift",
+        "Sources/Dot/Rewrite/RewriteProviderFactory.swift",
+        "Sources/Dot/AppDelegate.swift",
+        "Sources/Dot/Settings/AssistantPage.swift",
     ]
+
+    /// One call shape the scan refuses outside the files allowed to name it.
+    private struct Rule {
+        let name: String
+        let pattern: String
+        let allowed: Set<String>
+    }
+
+    /// The accessors, as a reader of the source sees them.
+    ///
+    /// The key accessor and `resolveFound` patterns match any receiver: a
+    /// consumer that stored the cache in a local under another name would
+    /// still reach the stored key, so the scan cannot rely on the receiver's
+    /// spelling. `Self.key(for:)` is the one exception, the palette's keyboard
+    /// key lookup, which names no stored key.
+    private var rules: [Rule] {
+        [
+            Rule(
+                name: "the storage's decrypting key accessor",
+                pattern: #"(?<!Self)\.key\(for:"#,
+                allowed: storageReaders
+            ),
+            Rule(
+                name: "the cache's resolved key accessor",
+                pattern: #"\.resolvedKey\(for:"#,
+                allowed: storageReaders
+            ),
+            Rule(
+                name: "the cache's async resolved read",
+                pattern: #"\.resolved\(for:"#,
+                allowed: storageReaders
+            ),
+            Rule(
+                name: "the bundle store's read-only entry point",
+                pattern: #"CredentialStore\.read\("#,
+                allowed: storageReaders
+            ),
+            Rule(
+                name: "the cache's resolution read",
+                pattern: #"resolveFound\("#,
+                allowed: resolutionReaders
+            ),
+        ]
+    }
 
     private func scanViolations(relative: String, text: String) throws -> [String] {
         var violations: [String] = []
         let lines = text.components(separatedBy: .newlines)
-        for (name, pattern) in accessors {
-            let regex = try NSRegularExpression(pattern: pattern)
+        for rule in rules where !rule.allowed.contains(relative) {
+            let regex = try NSRegularExpression(pattern: rule.pattern)
             for (index, line) in lines.enumerated() {
                 let range = NSRange(line.startIndex..., in: line)
                 if regex.firstMatch(in: line, range: range) != nil {
-                    violations.append("\(relative):\(index + 1): \(name)")
+                    violations.append("\(relative):\(index + 1): \(rule.name)")
                 }
             }
         }
@@ -76,7 +117,6 @@ final class CredentialEndpointSourceScanTests: XCTestCase {
         var scanned = 0
         for file in files {
             let relative = "Sources/" + String(file.path.dropFirst(root.path.count + 1))
-            guard !allowed.contains(relative) else { continue }
             scanned += 1
             let text = try String(contentsOf: file, encoding: .utf8)
             violations.append(contentsOf: try scanViolations(relative: relative, text: text))
@@ -90,12 +130,18 @@ final class CredentialEndpointSourceScanTests: XCTestCase {
     }
 
     /// The scan reports a planted unguarded read through every shape a consumer
-    /// could write, and passes a read that goes through the binding.
+    /// could write, aliases included, and passes a read that goes through the
+    /// binding or the palette's keyboard key lookup.
     func testTheScanFindsAPlantedUnguardedRead() throws {
         let planted = [
             "let cacheKey = CredentialCache.shared.key(for: providerID)",
             "let bundledKey = CredentialStore.bundle.key(for: providerID)",
             "let localKey = credentialCache.key(for: providerID)",
+            "let reader = credentialCache",
+            "let aliasKey = reader.key(for: providerID)",
+            "let source = CredentialCache.shared",
+            "let found = await source.resolveFound(providerID)",
+            "guard let key = Self.key(for: event) else { return false }",
         ].joined(separator: "\n")
         let found = try scanViolations(relative: "Sources/Dot/Planted.swift", text: planted)
         let reportedLines = Set(
@@ -103,7 +149,7 @@ final class CredentialEndpointSourceScanTests: XCTestCase {
         )
         XCTAssertEqual(
             reportedLines,
-            ["1", "2", "3"],
+            ["1", "2", "3", "5", "7"],
             "the scan missed a planted raw read:\n" + found.joined(separator: "\n")
         )
 
@@ -122,6 +168,22 @@ final class CredentialEndpointSourceScanTests: XCTestCase {
         XCTAssertTrue(
             try scanViolations(relative: "Sources/Dot/Guarded.swift", text: guarded).isEmpty,
             "the scan flagged a read that goes through the binding"
+        )
+    }
+
+    /// The allow lists are per rule: a consumer allowed to resolve the cached
+    /// key is still refused the decrypting accessor, and the cache that owns
+    /// `resolveFound` is not refused for defining and calling it.
+    func testEachFileIsAllowedOnlyTheAccessorsItOwns() throws {
+        let rawRead = "let key = CredentialCache.shared.key(for: providerID)"
+        XCTAssertFalse(
+            try scanViolations(relative: "Sources/Dot/AppDelegate.swift", text: rawRead).isEmpty,
+            "a consumer in the resolution allow list reached the decrypting accessor"
+        )
+        let owner = "let found = await cache.resolveFound(providerID)"
+        XCTAssertTrue(
+            try scanViolations(relative: "Sources/DotCore/CredentialCache.swift", text: owner).isEmpty,
+            "the cache that owns resolveFound failed the scan for calling it"
         )
     }
 

@@ -115,9 +115,9 @@ struct SettingsView: View {
     private let onChange: () -> Void
     /// Stores an API key. Returns an error message, or `nil` on success.
     ///
-    /// The third argument is the address the provider's requests go to now, so
-    /// the key is bound to it in the same Keychain write.
-    private let onSetAPIKey: (String, String, URL?) async -> String?
+    /// The third argument is every address the provider's requests go to now,
+    /// so the key is bound to all of them in the same Keychain write.
+    private let onSetAPIKey: (String, String, [URL]?) async -> String?
     /// Deletes an API key for a provider. Returns an error message, or `nil` on success.
     private let onDeleteAPIKey: (String) async -> String?
     /// Deletes all API keys for all providers from Keychain.
@@ -239,7 +239,7 @@ struct SettingsView: View {
         providers: [MenuProvider],
         tab: Int = 0,
         onChange: @escaping () -> Void,
-        onSetAPIKey: @escaping (String, String, URL?) async -> String?,
+        onSetAPIKey: @escaping (String, String, [URL]?) async -> String?,
         onDeleteAPIKey: @escaping (String) async -> String? = { _ in nil },
         onDeleteAllAPIKeys: @escaping () async -> String? = { nil },
         onChangeShortcut: @escaping () -> Void,
@@ -1141,13 +1141,17 @@ struct SettingsView: View {
         defer { connectingPrimary = false }
 
         if preset.key != .none, !trimmed.isEmpty {
-            // The key is bound to the address the row connects to, in the same
-            // Keychain write. The row is applied to a copy first, so a refused
-            // key still leaves the configuration untouched.
+            // The key is bound to every address the row connects to, in the
+            // same Keychain write. The row is applied to a copy first, so a
+            // refused key still leaves the configuration untouched.
             var trial = config
             preset.apply(to: &trial)
-            let endpoint = ProviderRegistry.requestEndpoint(for: preset.providerID, config: trial)
-            if let message = await onSetAPIKey(trimmed, preset.providerID, endpoint) {
+            let endpoints = ProviderRegistry.requestEndpoints(for: preset.providerID, config: trial)
+            if let message = await onSetAPIKey(
+                trimmed,
+                preset.providerID,
+                endpoints.isEmpty ? nil : endpoints
+            ) {
                 credentials.markNotSaved(message)
                 focusedField = .apiKey
                 return
@@ -4053,7 +4057,7 @@ private struct SettingsCachedTab<Content: View>: NSViewRepresentable {
 private struct AssistantPageTab: View {
     @Binding var config: DotConfig
     let onChange: () -> Void
-    let onSetKey: (String, String, URL?) async -> String?
+    let onSetKey: (String, String, [URL]?) async -> String?
     let onDeleteKey: (String) async -> String?
     let pageSelection: SettingsPageSelection
     let credentialEndpoint: CredentialEndpointControl?

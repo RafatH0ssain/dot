@@ -381,6 +381,36 @@ public enum AssistantProviderCatalogue {
     ]
 }
 
+/// The address and wire shape one chat request is built from.
+///
+/// The next chat request's address is decided in one place,
+/// ``AssistantProviderCatalogue/requestTarget(settings:)``, and both the
+/// provider factory and a caller that asks whether a stored key may be sent
+/// read that value. The origin a person is asked about is therefore the origin
+/// the request reaches.
+public struct AssistantRequestTarget: Sendable {
+    /// The address the request is posted to, before the path and query.
+    public let baseURL: URL
+    /// The wire shape the request speaks.
+    public let style: AssistantAPIStyle
+    /// The path relative to ``baseURL``.
+    public let path: String
+    /// The query items the request carries.
+    public let queryItems: [URLQueryItem]
+
+    public init(
+        baseURL: URL,
+        style: AssistantAPIStyle,
+        path: String,
+        queryItems: [URLQueryItem]
+    ) {
+        self.baseURL = baseURL
+        self.style = style
+        self.path = path
+        self.queryItems = queryItems
+    }
+}
+
 extension AssistantProviderCatalogue {
     /// How the catalogue reads an id.
     ///
@@ -416,26 +446,86 @@ extension AssistantProviderCatalogue {
         return row.defaultBaseURL
     }
 
-    /// The address the next request of a chat provider is sent to.
+    /// The address and shape the next chat request is built from.
     ///
     /// The route a discovered model names is used when it is one the row
-    /// trusts, exactly as ``makeProvider(settings:apiKey:session:temperature:forRewrite:)``
-    /// uses it; otherwise the typed address or the row's own. A caller that
-    /// decides whether a stored key may be sent asks this question, so the
-    /// origin it names is the address the request really goes to.
+    /// trusts; otherwise the typed address or the row's own. The path follows
+    /// the shape of whichever of the two was chosen, and the query items are
+    /// the row's own plus the version a legacy Azure deployment needs.
+    /// ``makeProvider(settings:apiKey:session:temperature:forRewrite:)`` builds
+    /// its provider from this value and a caller that decides whether a stored
+    /// key may be sent asks the same question, so the two cannot disagree.
+    ///
+    /// - Parameter settings: the chat settings, which name the service, any
+    ///   typed address and the discovered model.
+    /// - Returns: the target, with the address, shape, path and query.
+    /// - Throws: ``ProviderError/unavailable(_:)`` when no address is known,
+    ///   ``EndpointPolicy/Rejection`` when the address is refused.
+    public static func requestTarget(settings: AssistantSettings) throws -> AssistantRequestTarget {
+        let settings = settings.sanitized()
+        let row = row(for: settings.resolvedProviderID)
+        if let route = discoveredRoute(settings: settings, discovered: settings.discoveredModel) {
+            // A route came from the service, but it is still posted to over the
+            // same rule as a typed address: TLS unless it is this Mac.
+            if let rejection = EndpointPolicy.validate(route.baseURL) { throw rejection }
+            return AssistantRequestTarget(
+                baseURL: route.baseURL,
+                style: route.style,
+                path: path(for: route.style),
+                queryItems: row.queryItems + legacyAzureQuery(row: row, baseURL: route.baseURL)
+            )
+        }
+        guard let resolved = try resolvedBaseURL(settings: settings, row: row) else {
+            throw ProviderError.unavailable("Add the address of the \(row.name) endpoint.")
+        }
+        return AssistantRequestTarget(
+            baseURL: resolved,
+            style: settings.apiStyle ?? row.style,
+            path: row.path,
+            queryItems: row.queryItems + legacyAzureQuery(row: row, baseURL: resolved)
+        )
+    }
+
+    /// The address the next request of a chat provider is sent to.
+    ///
+    /// Reads ``requestTarget(settings:)``, the same value
+    /// ``makeProvider(settings:apiKey:session:temperature:forRewrite:)`` builds
+    /// the provider from. A binding decision uses ``requestEndpoints(settings:)``
+    /// instead, which also names the models request address.
     ///
     /// - Parameter settings: the chat settings, which name the service, any
     ///   typed address and the discovered model.
     /// - Returns: the address, or `nil` when none is known.
     /// - Throws: ``EndpointPolicy/Rejection`` when the address is refused.
     public static func requestBaseURL(settings: AssistantSettings) throws -> URL? {
-        let settings = settings.sanitized()
-        if let route = discoveredRoute(settings: settings, discovered: settings.discoveredModel) {
-            if let rejection = EndpointPolicy.validate(route.baseURL) { throw rejection }
-            return route.baseURL
+        do {
+            return try requestTarget(settings: settings).baseURL
+        } catch ProviderError.unavailable {
+            return nil
         }
-        let row = row(for: settings.resolvedProviderID)
-        return try resolvedBaseURL(settings: settings, row: row)
+    }
+
+    /// Every address the assistant's key may be sent to for these settings.
+    ///
+    /// One key serves two requests. A chat request is posted to the base of
+    /// ``requestTarget(settings:)``: a trusted discovered route, a typed
+    /// address or the row's own. The check and the model list post to
+    /// ``AssistantModelCatalog/requestURL(settings:)``: the typed address, the
+    /// row's list address or its default. The two can name different origins,
+    /// a discovered route on another host the row ships (Xiaomi's subscription
+    /// plan) or on a non-default port. The binding decision and a key save ask
+    /// this question, so the alert names every origin the key can go to and
+    /// the binding covers them all.
+    ///
+    /// - Parameter settings: the chat settings, which name the service, any
+    ///   typed address and the discovered model.
+    /// - Returns: the chat address and the models request address.
+    /// - Throws: ``ProviderError/unavailable(_:)`` when either address is
+    ///   unknown, ``EndpointPolicy/Rejection`` when either is refused.
+    public static func requestEndpoints(settings: AssistantSettings) throws -> [URL] {
+        let chat = try requestTarget(settings: settings).baseURL
+        let models = try AssistantModelCatalog.requestURL(settings: settings)
+        return [chat, models]
     }
 
     /// The model id a provider is asked for.
@@ -704,21 +794,8 @@ extension AssistantProviderCatalogue {
             throw ProviderError.missingCredential("Add a key for \(row.name) to use AI rewrite.")
         }
         let discovered = settings.discoveredModel
-        let route = discoveredRoute(settings: settings, discovered: discovered)
-        let baseURL: URL
-        if let route {
-            // A route came from the service, but it is still posted to over the
-            // same rule as a typed address: TLS unless it is this Mac.
-            if let rejection = EndpointPolicy.validate(route.baseURL) { throw rejection }
-            baseURL = route.baseURL
-        } else {
-            guard let resolved = try resolvedBaseURL(settings: settings, row: row) else {
-                throw ProviderError.unavailable("Add the address of the \(row.name) endpoint.")
-            }
-            baseURL = resolved
-        }
-        let style = route?.style ?? settings.apiStyle ?? row.style
-        let path = route == nil ? row.path : path(for: style)
+        let target = try requestTarget(settings: settings)
+        let style = target.style
         // A model that published "no temperature" rejects the member outright,
         // so it is left out rather than sent and refused.
         let sampling = discovered?.supportsTemperature == false ? nil : temperature ?? settings.temperature
@@ -740,9 +817,9 @@ extension AssistantProviderCatalogue {
         switch style {
         case .openAICompatible:
             return OpenAIChatProvider(
-                baseURL: baseURL,
-                path: path,
-                queryItems: row.queryItems + legacyAzureQuery(row: row, baseURL: baseURL),
+                baseURL: target.baseURL,
+                path: target.path,
+                queryItems: target.queryItems,
                 apiKey: key,
                 authStyle: row.authStyle,
                 extraHeaders: row.extraHeaders,
@@ -754,8 +831,8 @@ extension AssistantProviderCatalogue {
             )
         case .anthropic:
             return AnthropicChatProvider(
-                baseURL: baseURL,
-                path: path,
+                baseURL: target.baseURL,
+                path: target.path,
                 apiKey: key,
                 extraHeaders: row.extraHeaders,
                 sessionHeader: row.sessionHeader,

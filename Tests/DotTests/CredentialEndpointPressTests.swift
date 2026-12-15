@@ -1,4 +1,5 @@
 import AppKit
+import AVFoundation
 import DotCore
 import SwiftUI
 import XCTest
@@ -33,6 +34,48 @@ final class CredentialEndpointPressTests: XCTestCase {
 
     private final class NeverPresenter: CredentialAccessPresenting {
         func present() -> Bool { false }
+    }
+
+    /// A capture engine that opens and stops without touching a microphone, so
+    /// a test can watch a take being stopped or cancelled.
+    private final class StopStubEngine: CaptureEngine, @unchecked Sendable {
+        private let lock = NSLock()
+        private var starts = 0
+        private var stops = 0
+
+        func selectInputDevice(uid: String) throws {}
+        func inputFormat(forBus bus: AVAudioNodeBus) -> AVAudioFormat {
+            AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: 48_000, channels: 1, interleaved: false)!
+        }
+        func installTap(onBus bus: AVAudioNodeBus, bufferSize: AVAudioFrameCount, format: AVAudioFormat?, block: @escaping (AVAudioPCMBuffer, AVAudioTime) -> Void) {}
+        func removeTap(onBus bus: AVAudioNodeBus) {}
+        func prepare() {}
+        func start() {
+            lock.lock()
+            starts += 1
+            lock.unlock()
+        }
+        func stop() {
+            lock.lock()
+            stops += 1
+            lock.unlock()
+        }
+        func reset() {}
+        var isRunning: Bool { false }
+        func currentDeviceUID() -> String? { nil }
+        var configurationIdentity: AnyObject? { self }
+
+        var startCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return starts
+        }
+
+        var stopCount: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return stops
+        }
     }
 
     /// A check cache that answers nothing, so every check sends its request.
@@ -153,6 +196,129 @@ final class CredentialEndpointPressTests: XCTestCase {
         )
     }
 
+    @MainActor
+    private struct RecordingHarness {
+        let root: URL
+        let hud: HUD
+        let delegate: AppDelegate
+        let engine: StopStubEngine
+        let cache: CredentialCache
+        let bundle: CredentialBundleStore
+        let probe: CredentialEndpointProbe
+        let catalog: CatalogCache
+        let previousCatalog: CatalogCache
+
+        func cleanUp() {
+            hud.hide()
+            MicrophoneCatalog.cache = previousCatalog
+            try? FileManager.default.removeItem(at: root)
+        }
+    }
+
+    /// A press harness whose take runs on a stub engine, in toggle mode, with a
+    /// stored OpenAI key bound to api.openai.com and no alert pending yet.
+    private func makeRecordingHarness() throws -> RecordingHarness {
+        let root = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("dot-endpoint-stop-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        let marker = AccessSignatureStore(directory: root, now: { Date(timeIntervalSince1970: 1_800_000_000) })
+        let (_, bundle) = boundBundle("https://api.openai.com:443")
+        let cache = seededCache()
+        let probe = CredentialEndpointProbe()
+        let running = signature
+        let providerID = provider
+        let environment = CredentialAccessEnvironment(
+            gate: CredentialAccessGate(),
+            storedProviderIDs: { _ in [providerID] },
+            runningSignature: { running },
+            marker: marker,
+            presenter: NeverPresenter(),
+            focus: CredentialAccessFocus(remember: {}, activate: {}, restore: {}),
+            observation: { CredentialAccessJournal.shared.observation(for: $0) },
+            credentials: cache,
+            launchProbe: CredentialProbe(hasKey: { _ in true }, readKey: { _ in nil })
+        )
+        let engine = StopStubEngine()
+        let recorder = Recorder(environment: Recorder.Environment(
+            makeEngine: { engine },
+            isAuthorized: { true },
+            deliver: { MainThreadTick.run($0) }
+        ))
+        let hud = HUD(offscreen: true)
+        var config = DotConfig.default
+        config.provider = ProviderIdentifier.apple
+        config.recordingMode = .toggle
+        let delegate = AppDelegate(
+            hud: hud,
+            recorder: recorder,
+            historyURL: root.appendingPathComponent("history.json"),
+            access: environment,
+            endpoints: CredentialEndpointEnvironment(control: probe.control, bundle: bundle),
+            readsStoredConfiguration: false,
+            configuration: config
+        )
+        let previousCatalog = MicrophoneCatalog.cache
+        let catalog = CatalogCache(discovery: {
+            CatalogCache.Snapshot(
+                devices: [MicrophoneDevice(uid: "device", name: "Desk mic")],
+                defaultInputUID: "device"
+            )
+        })
+        MicrophoneCatalog.cache = catalog
+        return RecordingHarness(
+            root: root,
+            hud: hud,
+            delegate: delegate,
+            engine: engine,
+            cache: cache,
+            bundle: bundle,
+            probe: probe,
+            catalog: catalog,
+            previousCatalog: previousCatalog
+        )
+    }
+
+    /// Presses once and waits for the stub engine to open and the card to show
+    /// a recording.
+    private func startTake(_ harness: RecordingHarness) async {
+        let loaded = await waitUntil { harness.catalog.snapshot().isLoaded }
+        XCTAssertTrue(loaded, "the microphone catalog never loaded")
+        harness.delegate.microphoneAccess = AppDelegate.MicrophoneAccess(
+            status: { .authorized },
+            request: { true }
+        )
+        harness.delegate.recordPressed(from: .keyboard)
+        let started = await waitUntil {
+            harness.engine.startCount > 0 && harness.delegate.state == .recording
+        }
+        XCTAssertTrue(started, "the press did not start a take")
+    }
+
+    /// Starts a confirmation from another surface (a Check, a model list, a
+    /// rewrite) and waits until its alert is pending.
+    private func askEndpointAlert(
+        _ harness: RecordingHarness,
+        endpoint: String = "https://other.example/v1/audio"
+    ) async -> Task<CredentialEndpointBinding.Authorization, Never> {
+        let url = URL(string: endpoint)!
+        let probe = harness.probe
+        let providerID = provider
+        let task = Task { @MainActor in
+            await CredentialEndpointFlow.authorize(
+                providerID: providerID,
+                endpoint: url,
+                purpose: .active,
+                control: probe.control,
+                credentials: harness.cache,
+                bundle: harness.bundle
+            )
+        }
+        let asked = await waitUntil { probe.askCount == 1 }
+        XCTAssertTrue(asked, "no endpoint alert was asked")
+        XCTAssertTrue(probe.control.hasPendingQuestion, "the endpoint alert did not stay pending")
+        return task
+    }
+
     /// A press is the active use that asks before a stored key bound to another
     /// address goes to the address the configuration now names. Continue binds
     /// the new origin, the rebuilt provider carries the key, and the request to
@@ -172,7 +338,11 @@ final class CredentialEndpointPressTests: XCTestCase {
         XCTAssertTrue(asked, "the press sent the key to the new address without asking")
         XCTAssertEqual(harness.asked.values.first?.providerID, provider)
         XCTAssertEqual(harness.asked.values.first?.oldHosts, ["api.openai.com"])
-        XCTAssertEqual(harness.asked.values.first?.newHosts, ["127.0.0.1"])
+        XCTAssertEqual(
+            harness.asked.values.first?.newHosts,
+            ["127.0.0.1:\(server.port)"],
+            "a custom port is named: the alert has to distinguish it from the scheme's own"
+        )
         XCTAssertTrue(server.requests.isEmpty, "a request went out before the person answered")
 
         let answered = await waitUntil { harness.delegate.debugEndpointAnswers == 1 }
@@ -285,7 +455,7 @@ final class CredentialEndpointPressTests: XCTestCase {
         XCTAssertTrue(askedOnce, "the Check the person pressed did not ask")
         XCTAssertEqual(asked.values.first?.providerID, provider)
         XCTAssertEqual(asked.values.first?.oldHosts, ["api.openai.com"])
-        XCTAssertEqual(asked.values.first?.newHosts, ["127.0.0.1"])
+        XCTAssertEqual(asked.values.first?.newHosts, ["127.0.0.1:\(server.port)"])
 
         let sent = await waitUntil {
             server.requests.contains { $0.header("Authorization") == "Bearer \(self.key)" }
@@ -527,6 +697,65 @@ final class CredentialEndpointPressTests: XCTestCase {
         XCTAssertTrue(
             text.contains("credential.endpoint.busy"),
             "a press while the alert was up was not logged"
+        )
+    }
+
+    // MARK: - Stop and cancel while an endpoint alert waits
+
+    /// A take that is already recording still stops on the record key while an
+    /// endpoint alert from another surface is on screen: the busy guards cover
+    /// the start paths only.
+    func testAStopPressDuringAPendingEndpointAlertStopsTheTake() async throws {
+        let harness = try makeRecordingHarness()
+        defer { harness.cleanUp() }
+        await startTake(harness)
+        let pending = await askEndpointAlert(harness)
+
+        harness.delegate.recordPressed(from: .keyboard)
+        let stopped = await waitUntil { harness.engine.stopCount > 0 }
+        XCTAssertTrue(stopped, "a stop press during an endpoint alert did not stop the take")
+        XCTAssertFalse(
+            harness.delegate.state == .recording,
+            "the take stayed on the recording card during an endpoint alert"
+        )
+        XCTAssertEqual(harness.probe.askCount, 1, "the stop press stacked a second alert")
+        XCTAssertTrue(
+            harness.probe.control.hasPendingQuestion,
+            "the stop press answered or dismissed the endpoint alert"
+        )
+        harness.probe.answer(false)
+        let answer = await AnswerDeadline.wait(for: pending)
+        XCTAssertEqual(
+            try XCTUnwrap(answer, "the pending alert could not be answered after the stop"),
+            .notChecked
+        )
+    }
+
+    /// Escape's cancel path still cancels a take while an endpoint alert from
+    /// another surface is on screen, and the alert stays up for its own answer.
+    func testACancelDuringAPendingEndpointAlertCancelsTheTake() async throws {
+        let harness = try makeRecordingHarness()
+        defer { harness.cleanUp() }
+        await startTake(harness)
+        let pending = await askEndpointAlert(harness)
+
+        harness.delegate.cancelRecordingForTesting()
+        XCTAssertFalse(
+            harness.delegate.state == .recording,
+            "the take kept recording when it was cancelled during an endpoint alert"
+        )
+        let released = await waitUntil { harness.engine.stopCount > 0 }
+        XCTAssertTrue(released, "the recorder was not released by the cancel")
+        XCTAssertEqual(harness.probe.askCount, 1, "the cancel stacked a second alert")
+        XCTAssertTrue(
+            harness.probe.control.hasPendingQuestion,
+            "the cancel answered or dismissed the endpoint alert"
+        )
+        harness.probe.answer(false)
+        let answer = await AnswerDeadline.wait(for: pending)
+        XCTAssertEqual(
+            try XCTUnwrap(answer, "the pending alert could not be answered after the cancel"),
+            .notChecked
         )
     }
 

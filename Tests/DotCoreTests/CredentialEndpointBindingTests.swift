@@ -132,6 +132,23 @@ final class CredentialEndpointBindingTests: XCTestCase {
         XCTAssertEqual(EndpointOrigin(string: "https://api.openai.com:443")?.description, "https://api.openai.com:443")
     }
 
+    /// A sentence names the host, and the port when it is not the scheme's
+    /// own: two origins on one host can differ by port alone.
+    func testAnOriginNamesANonDefaultPortAsAPersonReadsIt() {
+        XCTAssertEqual(EndpointOrigin(url: url("https://api.openai.com/v1"))?.displayHost, "api.openai.com")
+        XCTAssertEqual(EndpointOrigin(url: url("https://api.openai.com:8443/v1"))?.displayHost, "api.openai.com:8443")
+        XCTAssertEqual(EndpointOrigin(url: url("http://127.0.0.1/v1"))?.displayHost, "127.0.0.1")
+        XCTAssertEqual(EndpointOrigin(url: url("http://127.0.0.1:8765/v1"))?.displayHost, "127.0.0.1:8765")
+        XCTAssertEqual(EndpointOrigin(url: url("http://[::1]:8080/v1"))?.displayHost, "[::1]:8080")
+        XCTAssertEqual(
+            EndpointOriginSet(urls: [
+                url("https://api.openai.com/v1"),
+                url("https://api.openai.com:8443/v1"),
+            ])?.hosts,
+            ["api.openai.com", "api.openai.com:8443"]
+        )
+    }
+
     func testAnAddressWithNoHostOrAnUnspokenSchemeIsNotAnOrigin() {
         XCTAssertNil(EndpointOrigin(url: url("file:///etc/passwd")))
         XCTAssertNil(EndpointOrigin(url: url("ftp://example.com/file")))
@@ -636,6 +653,179 @@ final class CredentialEndpointBindingTests: XCTestCase {
             keychain.decoded()?["endpoint-origin:\(provider)"],
             "https://api.openai.com:443",
             "the detached write never reached the bundle"
+        )
+    }
+
+    /// A detached silent write that runs after a newer explicit write must not
+    /// overwrite it: the newer binding was made later and is the one a person
+    /// or a Check chose.
+    func testAStaleSilentBindDoesNotOverwriteANewerBinding() throws {
+        let keychain = BindingKeychain()
+        keychain.seed([provider: key])
+        let store = makeStore(keychain)
+        XCTAssertNil(try store.endpointOrigin(for: provider))
+        let started = DispatchSemaphore(value: 0)
+        let allow = DispatchSemaphore(value: 0)
+        keychain.updateStarted = started
+        keychain.allowUpdate = allow
+        defer { allow.signal() }
+        let newer = "https://newer.example:443"
+        let stale = "https://api.openai.com:443"
+        let finished = DispatchSemaphore(value: 0)
+        let providerID = provider
+        let newerThread = Thread {
+            _ = try? store.setEndpointOrigin(newer, for: providerID)
+            finished.signal()
+        }
+        newerThread.start()
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success, "the newer write never started")
+        let staleThread = Thread {
+            store.persistEndpointOriginSoon(stale, for: providerID)
+            finished.signal()
+        }
+        staleThread.start()
+        Thread.sleep(forTimeInterval: 0.05)
+        // Let the newer write finish. The extra signal is for a stale write
+        // that wrongly reaches the Keychain: it is let through too, so it
+        // fails the assertions below instead of waiting behind the gate for
+        // good.
+        allow.signal()
+        allow.signal()
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success, "the newer write never finished")
+        XCTAssertEqual(finished.wait(timeout: .now() + 2), .success, "the stale write never finished")
+        XCTAssertEqual(
+            try store.endpointOrigin(for: provider),
+            newer,
+            "a stale silent bind overwrote a newer binding"
+        )
+        XCTAssertEqual(
+            keychain.decoded()?["endpoint-origin:\(provider)"],
+            newer,
+            "a stale silent bind rewrote the Keychain over a newer binding"
+        )
+    }
+
+    /// A key deleted and saved again with no binding must not inherit the
+    /// binding of the silent write that was published before the delete.
+    func testAStaleSilentBindDoesNotReturnAfterADeleteAndResave() throws {
+        let keychain = BindingKeychain()
+        keychain.seed([provider: key, "endpoint-origin:\(provider)": "https://api.openai.com:443"])
+        let store = makeStore(keychain)
+        XCTAssertEqual(try store.endpointOrigin(for: provider), "https://api.openai.com:443")
+        try store.delete(providerID: provider)
+        try store.write("a-new-key", providerID: provider)
+        store.persistEndpointOriginSoon("https://api.openai.com:443", for: provider)
+        XCTAssertNil(
+            try store.endpointOrigin(for: provider),
+            "a stale silent bind attached an origin to the key saved after a delete"
+        )
+        XCTAssertNil(keychain.decoded()?["endpoint-origin:\(provider)"])
+    }
+
+    /// Continue writes the binding off the calling actor and publishes it in
+    /// memory first, so the request that follows sees it while the Keychain
+    /// call is still in flight.
+    func testSetEndpointOriginAsyncPublishesFirstAndWritesOffMain() async throws {
+        let keychain = BindingKeychain()
+        keychain.seed([provider: key])
+        let store = makeStore(keychain)
+        XCTAssertNil(try store.endpointOrigin(for: provider))
+        let started = DispatchSemaphore(value: 0)
+        let allow = DispatchSemaphore(value: 0)
+        keychain.updateStarted = started
+        keychain.allowUpdate = allow
+        defer { allow.signal() }
+        let origin = "https://other.example:443"
+        let providerID = provider
+        let writing = Task.detached {
+            try await store.setEndpointOriginAsync(origin, for: providerID)
+        }
+        XCTAssertEqual(started.wait(timeout: .now() + 2), .success, "the bind never reached the Keychain")
+        XCTAssertEqual(
+            keychain.updateWasOnMainThread,
+            false,
+            "the binding was written on the main thread"
+        )
+        XCTAssertEqual(
+            store.inMemoryEndpointOrigin(for: provider),
+            origin,
+            "the binding is not visible before the Keychain write finishes"
+        )
+        XCTAssertNil(
+            keychain.decoded()?["endpoint-origin:\(provider)"],
+            "the binding reached the Keychain while its write was held open"
+        )
+        allow.signal()
+        try await writing.value
+        XCTAssertEqual(try store.endpointOrigin(for: provider), origin)
+        XCTAssertEqual(keychain.decoded()?["endpoint-origin:\(provider)"], origin)
+    }
+
+    /// The async bind covers every origin it is given and reports a refused id.
+    func testBindAsyncBindsEveryOriginItIsGiven() async throws {
+        let keychain = BindingKeychain()
+        keychain.seed([provider: key])
+        let store = makeStore(keychain)
+        let endpoints = [
+            url("https://api.openai.com/v1/models"),
+            url("https://api.openai.com:8443/v1"),
+        ]
+        let bound = await CredentialEndpointBinding.bindAsync(
+            providerID: provider,
+            endpoints: endpoints,
+            bundle: store
+        )
+        XCTAssertTrue(bound)
+        XCTAssertEqual(
+            try store.endpointOrigin(for: provider),
+            "https://api.openai.com:443,https://api.openai.com:8443"
+        )
+        let refused = await CredentialEndpointBinding.bindAsync(
+            providerID: "endpoint-origin:\(provider)",
+            endpoints: endpoints,
+            bundle: store
+        )
+        XCTAssertFalse(refused, "a reserved id was bound")
+    }
+
+    /// Saving a key for a routed assistant model binds the models request's
+    /// origin and the chat route's, so neither a Check nor a rewrite asks
+    /// about an origin the key already went to.
+    func testSavingAnAssistantKeyBindsEveryOriginTheRequestCanReach() throws {
+        let assistantID = "xiaomi"
+        var chat = AssistantSettings(providerID: assistantID, model: "mimo-v2.6-flash")
+        chat.discoveredModel = DiscoveredModel(
+            id: "mimo-v2.6-flash",
+            name: nil,
+            reasoning: nil,
+            route: ModelAPIRoute(
+                style: .openAICompatible,
+                baseURL: url("https://token-plan-cn.xiaomimimo.com/v1")
+            ),
+            supportsTemperature: nil
+        )
+        let endpoints = try AssistantProviderCatalogue.requestEndpoints(settings: chat)
+        let set = try XCTUnwrap(EndpointOriginSet(urls: endpoints))
+        XCTAssertEqual(
+            set.description,
+            "https://api.xiaomimimo.com:443,https://token-plan-cn.xiaomimimo.com:443"
+        )
+        let keychain = BindingKeychain()
+        keychain.seed([:])
+        let store = makeStore(keychain)
+        try store.write(key, providerID: assistantID, endpointOrigin: set.description)
+        XCTAssertEqual(try store.endpointOrigin(for: assistantID), set.description)
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store(key, for: assistantID)
+        XCTAssertEqual(
+            CredentialEndpointBinding.authorize(
+                providerID: assistantID,
+                endpoints: endpoints,
+                purpose: .passive,
+                credentials: cache,
+                bundle: store
+            ),
+            .allowed(key)
         )
     }
 

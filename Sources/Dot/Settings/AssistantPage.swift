@@ -94,9 +94,9 @@ struct AssistantPage: View {
     let onChange: () -> Void
     /// Stores a key. Returns an error message, or `nil` on success.
     ///
-    /// The third argument is the address the assistant's requests go to now,
-    /// so the key is bound to it in the same Keychain write.
-    let onSetKey: (String, String, URL?) async -> String?
+    /// The third argument is every address the assistant's requests can go to
+    /// now, so the key is bound to all of them in the same Keychain write.
+    let onSetKey: (String, String, [URL]?) async -> String?
     /// Deletes a key. Returns an error message, or `nil` on success.
     let onDeleteKey: (String) async -> String?
     /// Whether this tab is currently visible in Settings.
@@ -111,6 +111,10 @@ struct AssistantPage: View {
     var checkObserver: (@Sendable () -> Void)? = nil
     var connectionBinding: Binding<AssistantConnectionState>? = nil
     var modelFetch: (@Sendable (AssistantSettings, String?) async -> (models: [DiscoveredModel], succeeded: Bool, complete: Bool))? = nil
+    /// Asks the service whether it answers. A caller that supplies one can see
+    /// which key the check was handed and keep the check off the network; the
+    /// live page asks the service itself.
+    var connectionVerify: (@Sendable (AssistantSettings, String?) async -> AssistantConnectionResult)? = nil
 
     @Environment(\.assistantKeyedProviders) private var keyedProviders
     @Environment(\.assistantConnectionPreview) private var connectionPreview
@@ -1637,11 +1641,16 @@ struct AssistantPage: View {
                 ? await authorizedKey(for: serviceID, settings: settings, purpose: purpose)
                 : nil
             guard !Task.isCancelled else { return }
-            let result = await AssistantConnectionVerifier.verify(
-                settings: settings,
-                apiKey: key,
-                session: AssistantConnectionVerifier.sharedSession
-            )
+            let result: AssistantConnectionResult
+            if let connectionVerify {
+                result = await connectionVerify(settings, key)
+            } else {
+                result = await AssistantConnectionVerifier.verify(
+                    settings: settings,
+                    apiKey: key,
+                    session: AssistantConnectionVerifier.sharedSession
+                )
+            }
             guard !Task.isCancelled else { return }
             await cache.store(result, for: service, at: Date())
             switch result {
@@ -1712,8 +1721,8 @@ struct AssistantPage: View {
         )
         var effective = config.assistant.chat
         if let moved { effective.baseURL = moved.baseURL?.absoluteString }
-        let endpoint = try? AssistantProviderCatalogue.requestBaseURL(settings: effective)
-        if let message = await onSetKey(secret, service.id, endpoint) {
+        let endpoints = Self.saveEndpoints(for: effective)
+        if let message = await onSetKey(secret, service.id, endpoints) {
             note = KeyNote(detail: message, tone: .bad)
             focusedField = .apiKey
             return
@@ -1840,8 +1849,25 @@ struct AssistantPage: View {
         performLoadModels()
     }
 
+    /// Every address a key saved on this page is bound to.
+    ///
+    /// The chat request's address and the models request's, so one save covers
+    /// both and a later check or rewrite does not ask about an origin the key
+    /// was already allowed for.
+    ///
+    /// - Parameter chat: the chat settings the key is saved for.
+    /// - Returns: the addresses, or `nil` when no request address is known.
+    static func saveEndpoints(for chat: AssistantSettings) -> [URL]? {
+        try? AssistantProviderCatalogue.requestEndpoints(settings: chat)
+    }
+
     /// The stored key of an assistant provider, when the binding allows it for
-    /// the address the settings name.
+    /// every address the assistant's requests can reach.
+    ///
+    /// The addresses are ``AssistantProviderCatalogue/requestEndpoints(settings:)``:
+    /// the chat request's base and the models request the check and the model
+    /// list send. The two can name different origins, so the binding decision
+    /// names both and the alert names both hosts.
     ///
     /// A passive request (the page appearing, the model list, the automatic
     /// check) never binds and never sends a key that is unbound or bound
@@ -1850,7 +1876,7 @@ struct AssistantPage: View {
     ///
     /// - Parameters:
     ///   - providerID: the assistant provider id.
-    ///   - settings: the chat settings, which name the address.
+    ///   - settings: the chat settings, which name the addresses.
     ///   - purpose: whether the person asked for this request.
     /// - Returns: the key, or `nil` when none may be sent.
     private func authorizedKey(
@@ -1859,14 +1885,16 @@ struct AssistantPage: View {
         purpose: CredentialEndpointBinding.Purpose
     ) async -> String? {
         // The read is the caller's and happens off the actor; the binding
-        // decides afterwards whether the key may go to this address.
+        // decides afterwards whether the key may go to these addresses.
         _ = await credentialCache.resolveFound(providerID)
-        guard let endpoint = try? AssistantProviderCatalogue.requestBaseURL(settings: settings) else {
+        guard let endpoints = try? AssistantProviderCatalogue.requestEndpoints(settings: settings),
+              !endpoints.isEmpty
+        else {
             return nil
         }
         let decision = await CredentialEndpointFlow.authorize(
             providerID: providerID,
-            endpoint: endpoint,
+            endpoints: endpoints,
             purpose: purpose,
             control: purpose == .active ? credentialEndpoint : nil,
             credentials: credentialCache,
