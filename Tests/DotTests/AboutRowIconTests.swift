@@ -1189,6 +1189,42 @@ final class AboutRowIconTests: XCTestCase {
         }
     }
 
+    /// The leaf's body is what the shared tick rebuilds every frame of a
+    /// story: the slot and its overlay for the moving frame, and the parts
+    /// view of that frame's pose. Its cost per tick does not grow with the
+    /// number of ticks the story has run: a hundred and twenty ticks of the
+    /// story allocate exactly twelve times what ten ticks do, so nothing the
+    /// leaf builds per tick is kept or accumulates as the story plays.
+    func testTheLeafsBodyCostsTheSamePerTickHoweverLongTheStoryHasRun() throws {
+        guard MainThreadAllocations.isAvailable else { return XCTFail("malloc_logger is not available") }
+        for icon in AboutRowIcon.allCases {
+            let (store, state, scheduler, now, row) = try store(for: icon)
+            store.enterIcon(row)
+            scheduler.time += Timeline.dwell
+            scheduler.fireAll()
+            XCTAssertTrue(state.drawingParts, "\(icon.symbol) did not start its story")
+            let start = scheduler.time
+            let leaf = AboutRowIconLeaf(icon: icon, state: state, store: store, now: now)
+            func tick(_ index: Int) {
+                scheduler.time = start + Double(index) * 1_000.0 / 120
+                _ = leaf.body
+                _ = AboutRowIconLeaf.parts(icon, pose: state.timeline.pose(at: scheduler.time))
+            }
+            // The first ticks pay the Swift runtime's one-off cost of the
+            // generic view types and closures the body builds.
+            for index in 0..<8 { tick(index) }
+            let ten = MainThreadAllocations.count { for index in 0..<10 { tick(index) } }
+            let long = MainThreadAllocations.count { for index in 0..<120 { tick(index) } }
+            print("ICON-ALLOC-TICK \(icon.symbol) 10 ticks \(ten.allocations) allocations \(ten.frees) frees, "
+                + "120 ticks \(long.allocations) allocations \(long.frees) frees")
+            XCTAssertEqual(
+                long.allocations * 10, ten.allocations * 120,
+                "\(icon.symbol) body allocates \(long.allocations) over 120 ticks against \(ten.allocations) over 10")
+            XCTAssertEqual(ten.allocations, ten.frees, "\(icon.symbol) body kept an allocation past its tick")
+            XCTAssertEqual(long.allocations, long.frees, "\(icon.symbol) body kept an allocation past its ticks")
+        }
+    }
+
     /// A frame of the play, drawn into the leaf's canvas, costs at most
     /// 0.3 ms at the 95th percentile in an optimized build on this Mac: the
     /// pose, the paths and the drawing calls, timed inside the canvas's own
