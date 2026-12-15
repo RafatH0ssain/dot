@@ -249,6 +249,21 @@ extension HTTPTransport {
             task?.cancel()
         }
 
+        /// The stream follows the same redirect rule as ``HTTPTransport/send(_:session:limit:)``:
+        /// a chat request carries the provider's key too, and a 3xx to another
+        /// address must not take it there. Refusing the redirect makes the 3xx
+        /// response the answer the decoder reads, which then reports the
+        /// service's refusal.
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(HTTPTransport.permittedRedirect(task: task, request: request))
+        }
+
         func urlSession(
             _ session: URLSession,
             dataTask: URLSessionDataTask,
