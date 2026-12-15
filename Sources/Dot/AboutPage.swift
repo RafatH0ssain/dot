@@ -2091,16 +2091,18 @@ private struct AboutMatrixLeaf: View {
             // packet are clipped out of the disc's ellipse, taken from the
             // same pose the companion leaf draws. The plate and its text are
             // below the blend and still invert inside the dot.
-            var plate = context
+            //
+            // The porcelain disc is drawn only when no clip is in force, so
+            // the leaf draws straight into its own context rather than a copy.
             if input.companion != nil, !input.reduceMotion {
-                plate.clip(
+                context.clip(
                     to: AboutMatrixLeaf.outside(pose, size: size),
                     style: FillStyle(eoFill: true, antialiased: true)
                 )
             }
-            drawGrazingSheen(&plate, size: size, input: input)
-            drawDots(&plate, input: input, size: size, buckets: buckets, pose: pose)
-            drawPacket(&plate, size: size, opacity: AboutMotion.Matrix.packetOpacity(input))
+            drawGrazingSheen(&context, size: size, input: input)
+            drawDots(&context, input: input, size: size, buckets: buckets, pose: pose)
+            drawPacket(&context, size: size, opacity: AboutMotion.Matrix.packetOpacity(input))
             // Parked, the porcelain disc is part of the plate. Once it has
             // left, the companion leaf draws it over the white dot instead.
             if input.reduceMotion || input.companion == nil {
@@ -2123,11 +2125,24 @@ private struct AboutMatrixLeaf: View {
 
     /// The plate's rectangle with the disc's ellipse cut out of it, as an
     /// even-odd path: the matrix leaf draws only outside the disc while the
-    /// dot is away, with the clip's own antialiased edge.
+    /// dot is away, with the clip's own antialiased edge. The path is built in
+    /// one allocation from the cached plate shape, the ellipse added in place.
     private static func outside(_ pose: AboutCompanionPose, size: CGSize) -> Path {
-        var path = plateRect(size)
-        path.addPath(Path(pose.cgPath))
-        return path
+        let plate = plateRect(size)
+        let halfMajor = pose.majorAxis / 2
+        let halfMinor = pose.minorAxis / 2
+        let ellipse = CGRect(
+            x: -halfMajor,
+            y: -halfMinor,
+            width: halfMajor * 2,
+            height: halfMinor * 2
+        )
+        let transform = CGAffineTransform(translationX: pose.centre.x, y: pose.centre.y)
+            .rotated(by: pose.angle)
+        return Path { path in
+            path.addPath(plate)
+            path.addEllipse(in: ellipse, transform: transform)
+        }
     }
 
     /// The away dot's ellipse as a cheap test for a lattice dot that lies
