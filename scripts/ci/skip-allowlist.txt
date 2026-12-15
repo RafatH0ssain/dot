@@ -3,9 +3,16 @@
 
 DotCoreTests.AppleSpeechProviderTests/testATranscriptionOfASineEitherAnswersOrSaysThereWasNoSpeech
 DotCoreTests.PromptEvalTests/testThePromptEvalMeasuresTheContentEachStyleAdds
+DotTests.AboutLiquidRenderTests/testRenderTheLiquidStudy
+# The row icons' parts are fitted to the macOS 27 SF Symbols glyphs, which
+# the hosted macOS 26 runners draw differently; the fit reference skips there.
+DotTests.AboutRowIconTests/testTheAssembledPartsCoverTheSymbol
 DotTests.AbsoluteLevelRenderTests/testTheFiveStylesAtThreeLoudnesses
 DotTests.AbsoluteLevelRenderTests/testTheMatrixFrames
 DotTests.AppleSpeechLiveE2ETests/testRealSpeechUpdatesThePreviewBeforeTheOneShotFinalText
+# Timing tests that skip themselves on a host whose one-minute load is eight or
+# more, so a busy machine cannot fail them; they run and assert on a quiet one.
+DotTests.AudioSampleStoreTests/testAReaderCopyingSixtySecondsDoesNotStallTheWriter
 DotTests.DictationScriptTests/testEvidencePlotAndCSV
 DotTests.DotSelectCaptureTests/testTheListAsDrawn
 DotTests.DotSelectCaptureTests/testTheProviderListOpensOnItsLastRow
@@ -50,7 +57,13 @@ DotTests.MatrixFramePacingProbeTests/testMatrixDrawCostOver600Frames
 DotTests.MatrixFramePacingProbeTests/testRenderCostControls
 DotTests.MatrixFramePacingProbeTests/testStateStripForShadowChange
 DotTests.MatrixFramePacingProbeTests/testVisualizerFrameStrip
+# Measured at 2 px per point (WindowCapture.requireRetinaBacking / the window
+# server's capture ratio). Hosted runners have a 1x display, so these always skip
+# there; they run and pass on a Retina Mac (local full suite, install gate).
+DotTests.MatrixInkBoundsTests/testLitDotsStayInsideTheirCircles
 DotTests.MatrixRenderTests/testRealSpeechThroughTheProductionPath
+# Retina-only, measured at 2 px per point.
+DotTests.MatrixRenderTests/testTheHighlightStartsAboveHalfHeatAndStaysInsideTheDot
 DotTests.MatrixRenderTests/testTheMatrixDotsStaySeparateAndShine
 DotTests.MatrixRenderTests/testTheOtherVisualisersBeforeAndAfterNormalisation
 DotTests.MatrixRenderTests/testTheRealTakesAtTheCompactSize
@@ -67,6 +80,8 @@ DotTests.MatrixStabilityTests/testTheFlickerFacts
 DotTests.MatrixStabilityTests/testTileAndIslandDrawTheSameFrames
 DotTests.MenuRefreshCostTests/testTheGlyphWriteAgainstTheFullRebuild
 DotTests.SettingsPageReplayProbeTests/testOpenVisitRevisitCloseReopenReplay
+# Timing test; skips itself on a host whose one-minute load is eight or more.
+DotTests.StopResponseTailTests/testTheMainActorAnswersWhileTheTailTrimRuns
 DotTests.StretchScrollTests/testEvidenceRenders
 DotTests.StretchScrollTests/testTheRowReadsOverTheGlass
 DotTests.StylePillRenderTests/testWriteTheStylesRowSheet
@@ -82,20 +97,6 @@ DotTests.UIPreviewTests/testTheTourDrawsADifferentFrameAtADifferentMoment
 DotTests.UIPreviewTests/testWelcomeAndAboutRenderToPNGs
 DotTests.VisualizerLiftTests/testBlackCardFrames
 DotTests.VisualizerLiftTests/testTheCardOverTheWave
-DotTests.VisualizerRedesignTests/testEvidenceRenders
-
-# Measured at 2 px per point (WindowCapture.requireRetinaBacking / the window
-# server's capture ratio). Hosted runners have a 1x display, so these always skip
-# there; they run and pass on a Retina Mac (local full suite, install gate).
-DotTests.MatrixInkBoundsTests/testLitDotsStayInsideTheirCircles
-DotTests.MatrixRenderTests/testTheHighlightStartsAboveHalfHeatAndStaysInsideTheDot
-DotTests.WaveInkTests/testContrastThresholds
-DotTests.WaveInkTests/testRenderedBlackSpeechIsTheStop
-
-# The row icons' parts are fitted to the macOS 27 SF Symbols glyphs, which
-# the hosted macOS 26 runners draw differently; the fit reference skips there.
-DotTests.AboutRowIconTests/testTheAssembledPartsCoverTheSymbol
-
 # Need a Metal device (Core Animation's CARenderer composites, or a CAMetalLayer's
 # drawable size). They skip on a runner without a usable one (presenterTestDevice).
 DotTests.VisualizerPresenterCompositeTests/testABlockedMainThreadNeverShowsTheIslandsLastFrame
@@ -103,9 +104,7 @@ DotTests.VisualizerPresenterCompositeTests/testTheDrawingSublayerCompositesLikeT
 DotTests.VisualizerPresenterCompositeTests/testTheLayersSwitchAtTheFirstCommitAndBackOnAPause
 DotTests.VisualizerPresenterCompositeTests/testThePresentedLayerCompositesLikeTheLiveLayer
 DotTests.VisualizerPresenterResizeTests/testTheMainThreadNeverRewritesTheDrawableSize
-DotTests.AboutLiquidRenderTests/testRenderTheLiquidStudy
-
-# Timing tests that skip themselves on a host whose one-minute load is eight or
-# more, so a busy machine cannot fail them; they run and assert on a quiet one.
-DotTests.AudioSampleStoreTests/testAReaderCopyingSixtySecondsDoesNotStallTheWriter
-DotTests.StopResponseTailTests/testTheMainActorAnswersWhileTheTailTrimRuns
+DotTests.VisualizerRedesignTests/testEvidenceRenders
+# Retina-only, measured at 2 px per point.
+DotTests.WaveInkTests/testContrastThresholds
+DotTests.WaveInkTests/testRenderedBlackSpeechIsTheStop
