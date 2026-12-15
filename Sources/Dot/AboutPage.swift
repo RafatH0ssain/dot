@@ -1,5 +1,6 @@
 import AppKit
 import DotCore
+import os
 import SwiftUI
 
 // MARK: - This build
@@ -104,13 +105,12 @@ enum AboutControlFill {
 struct AboutMarkPointerRegion: NSViewRepresentable {
     let enabled: Bool
     let onMove: (CGPoint?) -> Void
-    var onClick: (CGPoint) -> Void = { _ in }
     /// Reports the plate's size before each point, so the disc's corner is
     /// measured on the plate the point belongs to.
     var onSize: (CGSize) -> Void = { _ in }
 
     func makeCoordinator() -> Coordinator {
-        Coordinator(onMove: onMove, onClick: onClick, onSize: onSize)
+        Coordinator(onMove: onMove, onSize: onSize)
     }
 
     func makeNSView(context: Context) -> AboutMarkTrackingView {
@@ -121,7 +121,6 @@ struct AboutMarkPointerRegion: NSViewRepresentable {
 
     func updateNSView(_ nsView: AboutMarkTrackingView, context: Context) {
         context.coordinator.onMove = onMove
-        context.coordinator.onClick = onClick
         context.coordinator.onSize = onSize
         context.coordinator.setEnabled(enabled, in: nsView)
     }
@@ -133,10 +132,8 @@ struct AboutMarkPointerRegion: NSViewRepresentable {
     @MainActor
     final class Coordinator {
         var onMove: (CGPoint?) -> Void
-        var onClick: (CGPoint) -> Void
         var onSize: (CGSize) -> Void
         private var area: NSTrackingArea?
-        private var clickMonitor: Any?
         /// The owner's identity, not a weak window. AppKit can hand back a
         /// window that is already deallocating while a teardown transaction
         /// flushes; forming a weak reference to it aborts the process.
@@ -146,11 +143,9 @@ struct AboutMarkPointerRegion: NSViewRepresentable {
 
         init(
             onMove: @escaping (CGPoint?) -> Void,
-            onClick: @escaping (CGPoint) -> Void = { _ in },
             onSize: @escaping (CGSize) -> Void = { _ in }
         ) {
             self.onMove = onMove
-            self.onClick = onClick
             self.onSize = onSize
         }
 
@@ -161,7 +156,6 @@ struct AboutMarkPointerRegion: NSViewRepresentable {
             }
             self.view = view
             view.onMove = { [weak self] point in self?.onMove(point) }
-            view.onClick = { [weak self] point in self?.onClick(point) }
             view.onSize = { [weak self] size in self?.onSize(size) }
             view.onWindowChange = { [weak self] window in self?.watch(window) }
             if view.bounds.width > 0, view.bounds.height > 0 { onSize(view.bounds.size) }
@@ -184,16 +178,6 @@ struct AboutMarkPointerRegion: NSViewRepresentable {
                 )
                 self.area = area
                 view.addTrackingArea(area)
-            }
-            if clickMonitor == nil {
-                clickMonitor = NSEvent.addLocalMonitorForEvents(matching: .leftMouseDown) { [weak view] event in
-                    let location = event.locationInWindow
-                    let eventWindow = event.windowNumber
-                    MainActor.assumeIsolated {
-                        view?.handleLocalClick(locationInWindow: location, windowNumber: eventWindow)
-                    }
-                    return event
-                }
             }
         }
 
@@ -236,10 +220,7 @@ struct AboutMarkPointerRegion: NSViewRepresentable {
         private func remove(from view: AboutMarkTrackingView) {
             if let area { view.removeTrackingArea(area) }
             area = nil
-            if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
-            clickMonitor = nil
             view.onMove = nil
-            view.onClick = nil
             view.onSize = nil
             view.onWindowChange = nil
         }
@@ -251,7 +232,6 @@ struct AboutMarkPointerRegion: NSViewRepresentable {
 /// click with an action of its own.
 final class AboutMarkTrackingView: NSView {
     var onMove: ((CGPoint?) -> Void)?
-    var onClick: ((CGPoint) -> Void)?
     /// The view's size, reported before each point and after each resize.
     var onSize: ((CGSize) -> Void)?
     var onWindowChange: ((NSWindow?) -> Void)?
@@ -279,17 +259,6 @@ final class AboutMarkTrackingView: NSView {
     override func mouseMoved(with event: NSEvent) { report(event) }
     override func mouseExited(with event: NSEvent) { onMove?(nil) }
 
-    func handleLocalClick(locationInWindow: NSPoint, windowNumber: Int) {
-        guard isActiveProvider(), isKeyWindowProvider(),
-              let window, window.windowNumber == windowNumber,
-              bounds.width > 0, bounds.height > 0
-        else { return }
-        let point = convert(locationInWindow, from: nil)
-        guard bounds.contains(point) else { return }
-        onSize?(bounds.size)
-        onClick?(CGPoint(x: point.x, y: bounds.height - point.y))
-    }
-
     private func report(_ event: NSEvent) {
         guard isActiveProvider(), isKeyWindowProvider() else {
             onMove?(nil)
@@ -300,6 +269,139 @@ final class AboutMarkTrackingView: NSView {
         onSize?(bounds.size)
         // AppKit's view origin is the bottom-left; the plate's is the top-left.
         onMove?(CGPoint(x: point.x, y: bounds.height - point.y))
+    }
+}
+
+/// The plate's click target and its clock: a transparent AppKit view under
+/// the lattice and the text that answers a mouse-down with a plate-local
+/// point, reports whether the plate is on screen and drives the plate's one
+/// shared tick.
+struct AboutPlateClickSurface: NSViewRepresentable {
+    var store: AboutMotionStore?
+    var onClick: (CGPoint) -> Void
+
+    func makeNSView(context: Context) -> AboutPlateClickView {
+        let view = AboutPlateClickView()
+        view.onClick = onClick
+        view.bind(store)
+        return view
+    }
+
+    func updateNSView(_ nsView: AboutPlateClickView, context: Context) {
+        nsView.onClick = onClick
+        nsView.bind(store)
+    }
+
+    static func dismantleNSView(_ nsView: AboutPlateClickView, coordinator: ()) {
+        nsView.onClick = nil
+        nsView.bind(nil)
+    }
+}
+
+/// Takes the plate's mouse-downs. It takes the first click into an inactive
+/// window, never lets the press start a window drag, draws nothing and never
+/// becomes first responder, so keyboard focus stays where it was.
+///
+/// It also owns the plate's ticker. The plate counts as presented only while
+/// this view is in a window that is visible and not occluded and neither the
+/// view nor an ancestor is hidden; otherwise the clock stops completely.
+final class AboutPlateClickView: NSView {
+    var onClick: ((CGPoint) -> Void)?
+    private(set) lazy var ticker: AboutPlateTicker = {
+        let ticker = AboutPlateTicker(view: self)
+        ticker.presence = { [weak self] in self?.isPresented ?? false }
+        return ticker
+    }()
+    private weak var store: AboutMotionStore?
+    private var observers: [NSObjectProtocol] = []
+    private weak var observedWindow: NSWindow?
+
+    override var acceptsFirstResponder: Bool { false }
+    override var mouseDownCanMoveWindow: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func mouseDown(with event: NSEvent) {
+        guard bounds.width > 0, bounds.height > 0 else { return }
+        let point = convert(event.locationInWindow, from: nil)
+        guard bounds.contains(point) else { return }
+        // AppKit's view origin is the bottom-left; the plate's is the top-left.
+        onClick?(CGPoint(x: point.x, y: isFlipped ? point.y : bounds.height - point.y))
+    }
+
+    override func isAccessibilityElement() -> Bool { false }
+
+    func bind(_ store: AboutMotionStore?) {
+        guard self.store !== store else { return }
+        self.store?.setPresented(false)
+        self.store = store
+        ticker.bind(store)
+        reportPresence()
+    }
+
+    /// Whether the plate can be seen right now.
+    var isPresented: Bool {
+        guard let window, window.isVisible, !isHiddenOrHasHiddenAncestor else { return false }
+        return window.occlusionState.contains(.visible)
+    }
+
+    func reportPresence() {
+        if let screen = window?.screen {
+            store?.displayHz = Double(screen.maximumFramesPerSecond)
+        }
+        store?.setPresented(isPresented)
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        watch(window)
+        // A display link belongs to one screen: restart it in the new window.
+        if ticker.isRunning {
+            ticker.stop()
+            if store?.wantsTicks == true { ticker.start() }
+        }
+        reportPresence()
+    }
+
+    override func viewDidHide() {
+        super.viewDidHide()
+        reportPresence()
+    }
+
+    override func viewDidUnhide() {
+        super.viewDidUnhide()
+        reportPresence()
+    }
+
+    private func watch(_ window: NSWindow?) {
+        guard observedWindow !== window else { return }
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
+        observers.removeAll()
+        observedWindow = window
+        guard let window else { return }
+        for name in [
+            NSWindow.didChangeOcclusionStateNotification,
+            NSWindow.willCloseNotification,
+            NSWindow.didMiniaturizeNotification,
+            NSWindow.didDeminiaturizeNotification,
+            NSWindow.didChangeScreenNotification,
+        ] {
+            observers.append(NotificationCenter.default.addObserver(
+                forName: name, object: window, queue: .main
+            ) { [weak self] note in
+                let closing = note.name == NSWindow.willCloseNotification
+                MainActor.assumeIsolated {
+                    if closing {
+                        self?.store?.setPresented(false)
+                    } else {
+                        self?.reportPresence()
+                    }
+                }
+            })
+        }
+    }
+
+    isolated deinit {
+        for observer in observers { NotificationCenter.default.removeObserver(observer) }
     }
 }
 
@@ -738,12 +840,15 @@ struct AboutPage: View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: DotTheme.cardCorner, style: .continuous)
                 .fill(AboutDialInk.plate)
+            plateClickSurface
             matrixLayer(context: context)
+                .allowsHitTesting(false)
             VStack(spacing: 0) {
                 upperBand(context: context)
                 Rectangle()
                     .fill(AboutDialInk.rule)
                     .frame(height: 1)
+                    .allowsHitTesting(false)
                     .aboutFrame("rule")
                 colophon(context: context)
             }
@@ -757,15 +862,31 @@ struct AboutPage: View {
         )
         .overlay {
             companionLayer(context: context)
+                .allowsHitTesting(false)
         }
         .overlay(
             RoundedRectangle(cornerRadius: DotTheme.cardCorner, style: .continuous)
                 .strokeBorder(AboutDialInk.edge, lineWidth: 1)
+                .allowsHitTesting(false)
         )
         .overlay {
             platePointerRegion
         }
         .aboutFrame("plate")
+    }
+
+    /// The plate's own click target, beneath the lattice and the text.
+    ///
+    /// It is a real AppKit view, so a mouse-down on the plate reaches it
+    /// through ordinary hit testing: the first click into an inactive window
+    /// counts, the window does not start a background drag, and the result
+    /// does not depend on which window is key. Everything drawn above it
+    /// that is not a control lets hits through; the update control, the copy
+    /// button and the selectable version keep their own clicks.
+    private var plateClickSurface: some View {
+        AboutPlateClickSurface(store: store, onClick: { point in handlePlateClick(point) })
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .accessibilityHidden(true)
     }
 
     /// A pointer region over the whole plate.
@@ -776,7 +897,6 @@ struct AboutPage: View {
         AboutMarkPointerRegion(
             enabled: !reducesMotion,
             onMove: { point in handlePointer(point) },
-            onClick: { point in handlePlateClick(point) },
             onSize: { size in store?.plateSize = size }
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -869,6 +989,7 @@ struct AboutPage: View {
                     .tracking(-0.4)
                     .foregroundStyle(AboutDialInk.value)
                     .accessibilityAddTraits(.isHeader)
+                    .allowsHitTesting(false)
                     .aboutContentEntrance(context, group: .title, name: "title")
                     .aboutMotionFrame("title")
                     .aboutFrame("title")
@@ -877,6 +998,7 @@ struct AboutPage: View {
                     .font(DotType.font(12, .medium))
                     .foregroundStyle(AboutDialInk.status)
                     .fixedSize(horizontal: true, vertical: true)
+                    .allowsHitTesting(false)
                     .aboutContentEntrance(context, group: .title, name: "tagline")
                     .aboutMotionFrame("tagline")
                     .aboutFrame("tagline")
@@ -950,6 +1072,7 @@ struct AboutPage: View {
                             .multilineTextAlignment(.center)
                     }
                     .accessibilityHidden(true)
+                    .allowsHitTesting(false)
                     .fixedSize(horizontal: false, vertical: true)
                     .aboutMotionFrame("status")
                     .aboutFrame("status")
@@ -994,6 +1117,7 @@ struct AboutPage: View {
                 Text("Version")
                     .font(DotType.font(11, .medium))
                     .foregroundStyle(AboutDialInk.status)
+                    .allowsHitTesting(false)
                     .aboutContentEntrance(context, group: .colophon, name: "versionLabel")
                     .aboutMotionFrame("versionLabel")
                     .aboutFrame("versionLabel")
@@ -1017,12 +1141,14 @@ struct AboutPage: View {
             Rectangle()
                 .fill(AboutDialInk.rule)
                 .frame(width: 1)
+                .allowsHitTesting(false)
                 .aboutFrame("separator")
 
             VStack(alignment: .leading, spacing: 3) {
                 Text("macOS")
                     .font(DotType.font(11, .medium))
                     .foregroundStyle(AboutDialInk.status)
+                    .allowsHitTesting(false)
                     .aboutContentEntrance(context, group: .colophon, name: "systemLabel")
                     .aboutMotionFrame("systemLabel")
                     .aboutFrame("systemLabel")
@@ -1030,6 +1156,7 @@ struct AboutPage: View {
                     .font(DotType.tabularFont(12, .medium))
                     .foregroundStyle(AboutDialInk.value)
                     .fixedSize(horizontal: false, vertical: true)
+                    .allowsHitTesting(false)
                     .aboutContentEntrance(context, group: .colophon, name: "systemValue")
                     .aboutMotionFrame("systemValue")
                     .aboutFrame("systemValue")
@@ -1432,12 +1559,12 @@ struct AboutPage: View {
             } else if isStaticPreview {
                 rim(head: 35, trail: 110)
             } else if let store {
-                TimelineView(.animation) { _ in
-                    let elapsed = store.checkingElapsed(at: now()) ?? 0
-                    let head = (elapsed / 1000 * Self.degreesPerSecond)
-                        .truncatingRemainder(dividingBy: 360)
-                    rim(head: head, trail: 110)
-                }
+                // The plate's shared tick advances the rim with the lattice.
+                let _ = store.tick
+                let elapsed = store.checkingElapsed(at: now()) ?? 0
+                let head = (elapsed / 1000 * Self.degreesPerSecond)
+                    .truncatingRemainder(dividingBy: 360)
+                rim(head: head, trail: 110)
             } else {
                 rim(head: 0, trail: 110)
             }
@@ -1637,7 +1764,6 @@ struct AboutPage: View {
     }
 
     private func handlePlateClick(_ point: CGPoint) {
-        guard !reducesMotion else { return }
         if let control = motionFrames["control"], control.insetBy(dx: -4, dy: -4).contains(point) {
             return
         }
@@ -1662,7 +1788,20 @@ struct AboutPage: View {
     /// frame stamps its epoch, so that frame is t = 0 and paints the start
     /// pose by construction.
     private func windowChanged(_ window: ObjectIdentifier?) {
-        guard windowIdentity != window else { return }
+        guard windowIdentity != window else {
+            // SwiftUI can dismantle the window bridge and build a new one in
+            // the same update, as the Settings page host does when it swaps
+            // its root view. The page keeps its identity and its store, but
+            // the dismantle detached the store and cleared the probe without
+            // writing the page's state, so the rebuilt bridge's report of the
+            // window this page already names is its chance to attach again.
+            if window != nil, let store {
+                probe?.windowPresent = true
+                probe?.windowIdentity = window
+                attach(store)
+            }
+            return
+        }
         probe?.windowReports.append(window)
         let previous = windowIdentity
         windowIdentity = window
@@ -1840,7 +1979,9 @@ private struct AboutMatrixLeaf: View {
                 // The matrix alone derives the full frame at the plate's one
                 // shared entrance timestamp. The root closure never reads the
                 // pointer, update, focus or revision state for this frame, so
-                // a move cannot invalidate the whole page.
+                // a move cannot invalidate the whole page; the revision read
+                // here redraws only this leaf.
+                let _ = store.revision
                 canvas(input: store.input(at: entranceTime))
             } else if let store {
                 // Reading the revision makes a move, a result or a focus change
@@ -1864,12 +2005,11 @@ private struct AboutMatrixLeaf: View {
 
     private func running(_ store: AboutMotionStore) -> some View {
         // Reading the injected clock here subscribes a hosted test's clock
-        // object to this view; production reads the system uptime, where the
-        // TimelineView below is the tick.
+        // object to this view; in production the plate's shared tick is the
+        // frame, and every leaf draws the same snapshot of it.
         let _ = now()
-        return TimelineView(.animation) { _ in
-            canvas(input: store.input(at: now()))
-        }
+        let _ = store.tick
+        return canvas(input: store.frameInput())
     }
 
     private func canvas(input: AboutMotionInput) -> some View {
@@ -1942,8 +2082,8 @@ private struct AboutMatrixLeaf: View {
         AboutMotion.Matrix.forEachDot(input: input, plateSize: size, knockoutFrames: frames) { dot in
             let radius = max(0, dot.radius)
             guard radius > 0 else { return }
-            let energy = min(1, max(0, dot.energy))
-            let bucket = min(top, Int((energy * Double(top)).rounded()))
+            let level = min(1, max(0, dot.opacity / AboutMotion.Matrix.maxDotOpacity))
+            let bucket = min(top, Int((level * Double(top)).rounded()))
             let path: CGMutablePath
             if let existing = buckets.paths[bucket] {
                 path = existing
@@ -1960,11 +2100,11 @@ private struct AboutMatrixLeaf: View {
         }
         for bucket in 0...top {
             guard let path = buckets.paths[bucket] else { continue }
-            let energy = Double(bucket) / Double(top)
+            let level = Double(bucket) / Double(top)
             context.fill(
                 Path(path),
                 with: .color(
-                    AboutDialInk.value.opacity(AboutMotion.Matrix.dotOpacity * energy)
+                    AboutDialInk.value.opacity(AboutMotion.Matrix.maxDotOpacity * level)
                 )
             )
         }
@@ -2004,7 +2144,7 @@ private struct AboutMatrixLeaf: View {
 /// the leaf so a frame does not build a container for them. A slot holds a
 /// path only while its bucket has dots in the current frame.
 final class AboutDotBuckets {
-    static let count = 16
+    static let count = 32
     var paths = [CGMutablePath?](repeating: nil, count: AboutDotBuckets.count)
 }
 
@@ -2131,6 +2271,7 @@ private struct AboutCompanionLeaf: View {
             } else if let previewClock, let previewTime {
                 canvas(input: previewClock.input(at: previewTime))
             } else if let entranceTime, let store {
+                let _ = store.revision
                 canvas(input: store.input(at: entranceTime))
             } else if let store {
                 let _ = store.revision
@@ -2149,9 +2290,8 @@ private struct AboutCompanionLeaf: View {
 
     private func running(_ store: AboutMotionStore) -> some View {
         let _ = now()
-        return TimelineView(.animation) { _ in
-            canvas(input: store.input(at: now()))
-        }
+        let _ = store.tick
+        return canvas(input: store.frameInput())
     }
 
     /// The white dot at full strength under the porcelain face, which fades
@@ -2166,7 +2306,7 @@ private struct AboutCompanionLeaf: View {
                 let pose = AboutMotion.companionPose(input: input, plateSize: size)
                 context.fill(Path(pose.cgPath), with: .color(.white))
             }
-            .blendMode(.difference)
+            .blendMode(AboutMeasurement.companionBlend)
             Canvas { context, size in
                 guard !input.reduceMotion, input.companion != nil else { return }
                 context.clip(to: Self.plateShape(size))
@@ -2178,13 +2318,30 @@ private struct AboutCompanionLeaf: View {
 
     /// The plate's outline. The canvases clip to it themselves, so the
     /// blended view itself carries no clip modifier.
+    /// The plate's outline, built once per size: both companion canvases
+    /// clip to it on every frame.
+    private static let plateShapes = OSAllocatedUnfairLock<(size: CGSize, path: Path)?>(initialState: nil)
+
     private static func plateShape(_ size: CGSize) -> Path {
-        Path(
+        if let cached = plateShapes.withLock({ $0 }), cached.size == size { return cached.path }
+        let path = Path(
             roundedRect: CGRect(origin: .zero, size: size),
             cornerRadius: DotTheme.cardCorner,
             style: .continuous
         )
+        plateShapes.withLock { $0 = (size, path) }
+        return path
     }
+}
+
+/// Switches a measurement can flip to separate the cost of one effect.
+enum AboutMeasurement {
+    #if DEBUG
+    /// The companion dot's blend; the cost harness measures it on and off.
+    @MainActor static var companionBlend: BlendMode = .difference
+    #else
+    static let companionBlend: BlendMode = .difference
+    #endif
 }
 
 /// The gap that keeps the entrance from replaying on a quick tab round trip.
