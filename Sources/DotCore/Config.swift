@@ -664,17 +664,40 @@ public struct DotConfig: Codable, Sendable, Equatable {
         providers[providerID] ?? DotConfig.defaultProviders[providerID] ?? ProviderConfig()
     }
 
+    /// The largest configuration file Dot reads.
+    ///
+    /// A configuration is kilobytes. The ceiling is four megabytes, the same
+    /// as the largest answer the transport reads, and a file past it is
+    /// treated as unreadable rather than loaded into memory: the file is
+    /// checked by its size before a single byte of it is read.
+    public static let maximumFileBytes = 4 * 1024 * 1024
+
     /// Reads the configuration, falling back to the defaults.
     ///
     /// A broken file is never fatal: Dot logs it and starts with the defaults
-    /// so a typo cannot make the app unusable.
+    /// so a typo cannot make the app unusable. A file past
+    /// ``maximumFileBytes`` is refused the same way, and the line says how
+    /// large it was so the cause is in the log rather than guessed.
     ///
     /// Decoding is pure: it knows nothing about the Keychain and nothing about
     /// which providers can be built, so a file that names a retired provider
     /// still loads. The selected id is corrected by
     /// ``ProviderMigration/retireDeadProviders(in:probe:)`` at launch, before
     /// anything builds a provider from it.
-    public static func load(from url: URL = defaultURL()) -> DotConfig {
+    ///
+    /// - Parameters:
+    ///   - url: the file to read.
+    ///   - log: the log the refusal is written to.
+    /// - Returns: the stored configuration, or the defaults.
+    public static func load(from url: URL = defaultURL(), log: Log = .shared) -> DotConfig {
+        guard let size = fileSize(at: url) else { return .default }
+        if size > maximumFileBytes {
+            log.warn("config.too_large", [
+                "path": .string(url.path),
+                "bytes": .int(size),
+            ])
+            return .default
+        }
         guard let data = try? Data(contentsOf: url) else { return .default }
         // A file an older build wrote is still `0644`, and it names every
         // endpoint the app talks to. Reading it is the moment to restrict it.
@@ -682,12 +705,21 @@ public struct DotConfig: Codable, Sendable, Equatable {
         do {
             return try JSONDecoder().decode(DotConfig.self, from: data)
         } catch {
-            Log.shared.warn("config.unreadable", [
+            log.warn("config.unreadable", [
                 "path": .string(url.path),
                 "error": .string(error.localizedDescription),
             ])
             return .default
         }
+    }
+
+    /// The size in bytes of the file at `url`, or `nil` when there is no such
+    /// file.
+    private static func fileSize(at url: URL) -> Int? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
+              let size = attributes[.size] as? NSNumber
+        else { return nil }
+        return size.intValue
     }
 
     /// Writes the configuration.

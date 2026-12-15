@@ -55,11 +55,65 @@ public enum JSONValue: Sendable, Hashable {
         }
     }
 
+    /// The deepest bracket nesting one JSON text may have.
+    ///
+    /// The depth is checked here, before the text reaches `JSONSerialization`,
+    /// so the ceiling is Dot's own and does not rest on how much nesting the
+    /// system parser recurses through on the OS in front of it. 512 is deeper
+    /// than any tool schema or tool argument this app sends or accepts.
+    public static let maximumNestingDepth = 512
+
+    /// Whether JSON text nests brackets deeper than `limit`.
+    ///
+    /// Only `{` and `[` outside a JSON string are counted. A quote starts a
+    /// string, and a backslash inside a string skips the character after it,
+    /// so an escaped quote does not end the string and a bracket inside one is
+    /// not structure. A closing bracket never takes the count below zero, so
+    /// malformed text cannot hide a later opening bracket.
+    ///
+    /// - Parameters:
+    ///   - limit: the deepest nesting allowed.
+    ///   - text: the JSON text to read.
+    /// - Returns: `true` when the text nests deeper than `limit`.
+    static func nestingExceeds(_ limit: Int, in text: String) -> Bool {
+        var depth = 0
+        var inString = false
+        var escaped = false
+        for byte in text.utf8 {
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if byte == 0x5C {
+                    escaped = true
+                } else if byte == 0x22 {
+                    inString = false
+                }
+                continue
+            }
+            switch byte {
+            case 0x22:
+                inString = true
+            case 0x7B, 0x5B:
+                depth += 1
+                if depth > limit { return true }
+            case 0x7D, 0x5D:
+                depth = max(0, depth - 1)
+            default:
+                break
+            }
+        }
+        return false
+    }
+
     /// Reads JSON text, treating empty input as an empty object.
     ///
     /// Models send `{}`, `""` or nothing at all for a tool with no arguments,
     /// and a streamed argument string arrives empty for the same reason. An
     /// empty string is therefore the empty object, not a parse failure.
+    ///
+    /// Text that nests brackets deeper than ``maximumNestingDepth`` is refused
+    /// before it is handed to `JSONSerialization`. The refusal is the same
+    /// `nil` any invalid JSON gets.
     ///
     /// - Parameter text: the JSON text, when there is any.
     /// - Returns: the value, or `nil` when the text is not JSON.
@@ -67,6 +121,7 @@ public enum JSONValue: Sendable, Hashable {
         guard let text else { return nil }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return .object([:]) }
+        guard !nestingExceeds(maximumNestingDepth, in: trimmed) else { return nil }
         guard let data = trimmed.data(using: .utf8),
               let parsed = try? JSONSerialization.jsonObject(
                   with: data,
