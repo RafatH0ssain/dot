@@ -234,15 +234,96 @@ final class StopResponseTailTests: XCTestCase {
         }
     }
 
+    // MARK: - The uncovered tail is scanned off the main actor
+
+    /// The uncovered-speech scan as the main actor computed it before the
+    /// scan moved: the uncovered tail in 256-sample frames, the first frame
+    /// over the speech floor answering `true`.
+    private static func referenceUncoveredHasSpeech(
+        in samples: [Int16],
+        uncoveredCount: Int
+    ) -> Bool {
+        guard uncoveredCount > 0 else { return false }
+        let start = max(0, samples.count - uncoveredCount)
+        guard start < samples.count else { return false }
+        let hop = 256
+        let frames = uncoveredCount / hop
+        guard frames > 0 else { return false }
+        var maxRMS = 0.0
+        for f in 0..<frames {
+            var sumSq = 0.0
+            let fStart = start + f * hop
+            for i in fStart..<(fStart + hop) {
+                let s = Double(samples[i]) / 32768.0
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Double(hop))
+            if rms > maxRMS { maxRMS = rms }
+            if maxRMS > 0.015 { return true }
+        }
+        return false
+    }
+
+    /// The off-main scan answers exactly what the synchronous scan answered.
+    ///
+    /// The take is the burst clip and the burst clip followed by two seconds of
+    /// digital silence, scanned for tails that hold speech, tails that hold
+    /// only silence, tails shorter than one 256-sample frame and tails that
+    /// cover the whole take. The answer decides whether the stop reuses the
+    /// live candidate and how much trailing audio it tolerates, so an equal
+    /// answer is the same decision.
+    func testTheUncoveredSpeechScanMatchesTheSynchronousScan() async {
+        let clip = Self.burstClip()
+        var silenced = clip
+        silenced.append(contentsOf: Self.silence(seconds: 2))
+        var seenTrue = 0
+        var seenFalse = 0
+        for samples in [clip, silenced] {
+            var tails = [0, 1, 255, 256, 257, 1024, 16_000, 32_000, 40_000]
+            tails.append(contentsOf: [
+                samples.count / 3,
+                samples.count / 2,
+                samples.count - 257,
+                samples.count - 256,
+                samples.count - 1,
+                samples.count,
+            ])
+            for uncovered in tails where uncovered >= 0 && uncovered <= samples.count {
+                let expected = Self.referenceUncoveredHasSpeech(
+                    in: samples,
+                    uncoveredCount: uncovered
+                )
+                if expected { seenTrue += 1 } else { seenFalse += 1 }
+                let scanned = await StopTailWork.scanUncoveredSpeech(
+                    in: samples,
+                    uncoveredCount: uncovered
+                )
+                XCTAssertEqual(
+                    scanned,
+                    expected,
+                    "the off-main scan differs for tail \(uncovered) of \(samples.count) samples"
+                )
+                XCTAssertEqual(
+                    StopTailWork.uncoveredHasSpeech(in: samples, uncoveredCount: uncovered),
+                    expected,
+                    "the synchronous scan differs for tail \(uncovered) of \(samples.count) samples"
+                )
+            }
+        }
+        XCTAssertGreaterThan(seenTrue, 0, "no scanned tail held speech")
+        XCTAssertGreaterThan(seenFalse, 0, "no scanned tail was silent")
+    }
+
     // MARK: - The main actor stays free while the trim runs
 
     /// A slow trim runs off the main actor: the card's actor keeps answering
     /// while it works.
     ///
-    /// The trim is held for 300 ms through the debug hooks. The thread doing
-    /// the work records when the trim starts and signals the test; the main
-    /// actor runs the test's continuation in that window, and the test records
-    /// how long that took. If the trim ran on the main actor, as the stop's
+    /// The trim is held for 300 ms through the debug hooks, which are
+    /// task-local and bound to this test's task. The thread doing the work
+    /// records when the trim starts and signals the test; the main actor runs
+    /// the test's continuation in that window, and the test records how long
+    /// that took. If the trim ran on the main actor, as the stop's
     /// `plannedSegments` did before, the continuation could not come back
     /// until the whole trim had returned.
     func testTheMainActorAnswersWhileTheTailTrimRuns() async throws {
@@ -256,16 +337,14 @@ final class StopResponseTailTests: XCTestCase {
         let started = Signal()
         let instants = Instants()
         let trimDelay: TimeInterval = 0.3
-        let previous = StopTailWork.debugHooks.withLock { $0 }
-        StopTailWork.debugHooks.withLock {
-            $0.delay = trimDelay
-            $0.willTrim = {
+        let hooks = StopTailWork.DebugHooks(
+            delay: trimDelay,
+            willTrim: {
                 instants.set("trimStart")
                 started.fire()
-            }
-            $0.didTrim = { instants.set("trimEnd") }
-        }
-        defer { StopTailWork.debugHooks.withLock { $0 = previous } }
+            },
+            didTrim: { instants.set("trimEnd") }
+        )
 
         let deliveries = Deliveries()
         let handoff = StopHandoff(
@@ -297,10 +376,14 @@ final class StopResponseTailTests: XCTestCase {
             fail: { _ in }
         )
 
-        let stop = StopResponse.perform(handoff, recording: recording)
-        await started.wait()
-        let answeredAt = ContinuousClock.now
-        await stop.value
+        let answeredAt = await StopTailWork.$debugHooks.withValue(hooks) {
+            () -> ContinuousClock.Instant in
+            let stop = StopResponse.perform(handoff, recording: recording)
+            await started.wait()
+            let at = ContinuousClock.now
+            await stop.value
+            return at
+        }
 
         let trimStart = try XCTUnwrap(instants.get("trimStart"), "the slow trim never started")
         let trimEnd = try XCTUnwrap(instants.get("trimEnd"), "the slow trim never finished")
@@ -310,24 +393,22 @@ final class StopResponseTailTests: XCTestCase {
             .milliseconds(250),
             "the debug hooks did not hold a slow trim"
         )
-        XCTAssertLessThan(
-            answeredAt,
-            trimEnd,
-            "the main actor only answered after the \(Int(trimDelay * 1000)) ms trim had returned"
-        )
+        if answeredAt >= trimEnd {
+            XCTFail("the main actor only answered after the \(Int(trimDelay * 1000)) ms trim had returned")
+            return
+        }
         let latency: Duration = answeredAt - trimStart
         let load = Self.oneMinuteLoad()
-        if load < 8 {
-            XCTAssertLessThan(
-                latency,
-                .milliseconds(50),
-                "the main actor took \(Self.milliseconds(latency)) ms to answer while the trim ran"
-            )
-        } else {
-            print(
-                "deferred: host load \(load); the main actor answered "
-                    + "\(Self.milliseconds(latency)) ms into the \(Int(trimDelay * 1000)) ms trim"
+        if load >= 8 {
+            throw XCTSkip(
+                "deferred to a quiet host: the main actor answered \(Self.milliseconds(latency)) ms "
+                    + "into the \(Int(trimDelay * 1000)) ms trim; host load \(load)"
             )
         }
+        XCTAssertLessThan(
+            latency,
+            .milliseconds(50),
+            "the main actor took \(Self.milliseconds(latency)) ms to answer while the trim ran"
+        )
     }
 }

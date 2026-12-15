@@ -263,10 +263,17 @@ enum StopResponse {
         let lastTranscribed = handoff.ledger.provisional?.endSample
             ?? handoff.ledger.committedSamples
         let uncoveredCount = max(0, samples - lastTranscribed)
-        let uncoveredHasSpeech = Self.uncoveredHasSpeech(
+        // The scan reads the uncovered tail frame by frame, so it runs off the
+        // main actor beside the trim. The card's owner is checked again after
+        // it, as after every other suspension in a stop.
+        let uncoveredHasSpeech = await StopTailWork.scanUncoveredSpeech(
             in: recording.samples,
             uncoveredCount: uncoveredCount
         )
+        guard mayContinue(handoff) else {
+            drop(handoff)
+            return
+        }
 
         // The display text join happens only in the branch that reuses it.
         if handoff.liveTask != nil, !uncoveredHasSpeech {
@@ -372,29 +379,6 @@ enum StopResponse {
             device: deviceUID,
             now: learning.at
         )
-    }
-
-    /// Whether the audio after the last live response contains speech.
-    static func uncoveredHasSpeech(in samples: [Int16], uncoveredCount: Int) -> Bool {
-        guard uncoveredCount > 0 else { return false }
-        let start = max(0, samples.count - uncoveredCount)
-        guard start < samples.count else { return false }
-        let hop = 256
-        let frames = uncoveredCount / hop
-        guard frames > 0 else { return false }
-        var maxRMS = 0.0
-        for f in 0..<frames {
-            var sumSq = 0.0
-            let fStart = start + f * hop
-            for i in fStart..<(fStart + hop) {
-                let s = Double(samples[i]) / 32768.0
-                sumSq += s * s
-            }
-            let rms = sqrt(sumSq / Double(hop))
-            if rms > maxRMS { maxRMS = rms }
-            if maxRMS > 0.015 { return true }
-        }
-        return false
     }
 
     /// The tail the stop still owes after live transcription.

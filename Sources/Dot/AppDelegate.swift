@@ -1987,14 +1987,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             transcribe: { [weak self] request, prefix in
                 guard let self else { return "" }
+                // The floor and the segment cap are read once, here, and passed
+                // through to the transcriber: they decide both the plan
+                // announced below and the requests that are really made, so a
+                // setting that changes while the tail is prepared cannot make
+                // the two disagree.
+                let floor = self.silenceFloorDBFS
+                let segmentSeconds = self.maxSegmentSeconds(self.provider)
                 // The copy of the tail, its trim and its segment count all
                 // scale with the length of the take. They run off the main
                 // actor so a long stop leaves the card, the menu and the paste
                 // free, and only the copied tail and the plan come back.
                 let tail = await StopTailWork.prepare(
                     request,
-                    noiseFloorDBFS: self.silenceFloorDBFS,
-                    maxSegmentSeconds: self.maxSegmentSeconds(self.provider)
+                    noiseFloorDBFS: floor,
+                    maxSegmentSeconds: segmentSeconds
                 )
                 Log.shared.info("transcription.tail", [
                     "samples": .int(tail.samples.count),
@@ -2004,7 +2011,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 return try await self.transcribe(
                     samples: tail.samples,
                     prefix: prefix,
-                    total: tail.segments
+                    total: tail.segments,
+                    noiseFloorDBFS: floor,
+                    segmentSeconds: segmentSeconds
                 )
             },
             drained: { [weak self] recording in
@@ -2497,11 +2506,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// writes the one event that describes the cut, because this is the call
     /// that closes a take and a take has one trim.
     ///
+    /// The floor and the segment cap are the caller's, read once before the
+    /// tail was prepared: the plan the caller announced and the segments made
+    /// here are decided by the same two values, so a setting that changed in
+    /// between cannot make the announced count differ from the requests sent.
+    ///
     /// - Parameters:
     ///   - samples: the tail, in 16 kHz mono samples.
     ///   - prefix: the text that is already final.
     ///   - total: how many requests the tail needs, for the card's progress.
-    private func transcribe(samples: [Int16], prefix: String, total: Int) async throws -> String {
+    ///   - noiseFloorDBFS: the room floor the tail was planned with, or `nil`.
+    ///   - segmentSeconds: the segment cap the tail was planned with.
+    private func transcribe(samples: [Int16], prefix: String, total: Int, noiseFloorDBFS: Double?, segmentSeconds: Int) async throws -> String {
         let selectedID = config.provider
         if CredentialFirstUse.takeNeedsRebuild(
             providerAvailable: provider != nil,
@@ -2533,8 +2549,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             provider: provider,
             model: settings.model,
             language: settings.language,
-            noiseFloorDBFS: silenceFloorDBFS,
-            maxSegmentSeconds: maxSegmentSeconds(provider),
+            noiseFloorDBFS: noiseFloorDBFS,
+            maxSegmentSeconds: segmentSeconds,
             progress: nil
         )
         if !report.isComplete {
@@ -2708,11 +2724,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.handleTranscript(text)
             case .send(let range, let prefix):
                 // The same off-main preparation the normal stop uses: the
-                // recovery tail can be the whole take after a failure.
+                // recovery tail can be the whole take after a failure. The
+                // floor and the segment cap are read once and passed through.
+                let floor = self.silenceFloorDBFS
+                let segmentSeconds = self.maxSegmentSeconds(self.provider)
                 let tail = await StopTailWork.prepare(
                     StopTailRequest(samples: recording.samples, range: range),
-                    noiseFloorDBFS: self.silenceFloorDBFS,
-                    maxSegmentSeconds: self.maxSegmentSeconds(self.provider)
+                    noiseFloorDBFS: floor,
+                    maxSegmentSeconds: segmentSeconds
                 )
                 Log.shared.info("recording.failed.tail", [
                     "samples": .int(tail.samples.count),
@@ -2723,7 +2742,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     let transcript = try await self.transcribe(
                         samples: tail.samples,
                         prefix: prefix,
-                        total: tail.segments
+                        total: tail.segments,
+                        noiseFloorDBFS: floor,
+                        segmentSeconds: segmentSeconds
                     )
                     // The upload is the second await. A quit that arrived while
                     // it was on the wire owns the take: the answer is dropped

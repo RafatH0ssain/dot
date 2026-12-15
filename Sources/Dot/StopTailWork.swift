@@ -1,6 +1,5 @@
 import DotCore
 import Foundation
-import os
 
 /// The tail a stop still owes, before anything has been copied.
 ///
@@ -24,14 +23,15 @@ struct StopTail: Sendable, Equatable {
     let segments: Int
 }
 
-/// The one part of a stop that grows with the length of the take.
+/// The parts of a stop that grow with the length of the take.
 ///
-/// Copying the tail out of the take, cutting its room tone and counting the
-/// requests it becomes all scale with the audio, so they run together on a
-/// concurrent executor and the main actor only sees the result. The trimmer
-/// and the segmenter are the ones the transcriber uses on the audio it sends,
-/// so the plan names the requests that will really be made and a take whose
-/// lead-in was cut is not reported as replanned.
+/// Copying the tail out of the take, cutting its room tone, counting the
+/// requests it becomes and scanning the audio the live loop did not cover for
+/// speech all scale with the audio, so they run on a concurrent executor and
+/// the main actor only sees the results. The trimmer and the segmenter are the
+/// ones the transcriber uses on the audio it sends, so the plan names the
+/// requests that will really be made and a take whose lead-in was cut is not
+/// reported as replanned.
 enum StopTailWork {
     /// Copies the tail, trims its room tone and counts its segments away from
     /// the main actor.
@@ -50,7 +50,7 @@ enum StopTailWork {
     ) async -> StopTail {
         let piece = Array(request.samples[request.range])
         #if DEBUG
-        let hooks = debugHooks.withLock { $0 }
+        let hooks = debugHooks
         hooks.willTrim()
         holdForSlowTrim(hooks.delay)
         #endif
@@ -87,6 +87,57 @@ enum StopTailWork {
         let trim = SilenceTrim.trim(samples, noiseFloorDBFS: noiseFloorDBFS)
         return Segmenter.segmentCount(samples: trim.range.count, seconds: maxSegmentSeconds)
     }
+
+    /// Whether the audio after the last live response contains speech.
+    ///
+    /// The uncovered tail is walked in 256-sample frames and each frame's RMS
+    /// is compared with the speech floor; the scan stops at the first frame
+    /// over it, so a silent tail is read to its end. It reads the take the
+    /// same way a live response would have, and the stop runs it off the main
+    /// actor through ``scanUncoveredSpeech(in:uncoveredCount:)``.
+    ///
+    /// - Parameters:
+    ///   - samples: the take, as the recorder handed it over.
+    ///   - uncoveredCount: how many samples at the end of the take the last
+    ///     live response does not cover.
+    /// - Returns: `true` when a frame of the uncovered tail clears the floor.
+    static func uncoveredHasSpeech(in samples: [Int16], uncoveredCount: Int) -> Bool {
+        guard uncoveredCount > 0 else { return false }
+        let start = max(0, samples.count - uncoveredCount)
+        guard start < samples.count else { return false }
+        let hop = 256
+        let frames = uncoveredCount / hop
+        guard frames > 0 else { return false }
+        var maxRMS = 0.0
+        for f in 0..<frames {
+            var sumSq = 0.0
+            let fStart = start + f * hop
+            for i in fStart..<(fStart + hop) {
+                let s = Double(samples[i]) / 32768.0
+                sumSq += s * s
+            }
+            let rms = sqrt(sumSq / Double(hop))
+            if rms > maxRMS { maxRMS = rms }
+            if maxRMS > 0.015 { return true }
+        }
+        return false
+    }
+
+    /// The uncovered-tail scan, run away from the main actor.
+    ///
+    /// The answer is the one ``uncoveredHasSpeech(in:uncoveredCount:)`` gives
+    /// for the same take and count; the stop awaits it so a long tail is
+    /// scanned while the card, the menu and the paste stay free.
+    ///
+    /// - Parameters:
+    ///   - samples: the take, as the recorder handed it over.
+    ///   - uncoveredCount: how many samples at the end of the take the last
+    ///     live response does not cover.
+    /// - Returns: `true` when a frame of the uncovered tail clears the floor.
+    @concurrent
+    static func scanUncoveredSpeech(in samples: [Int16], uncoveredCount: Int) async -> Bool {
+        uncoveredHasSpeech(in: samples, uncoveredCount: uncoveredCount)
+    }
 }
 
 #if DEBUG
@@ -119,8 +170,9 @@ extension StopTailWork {
     /// The hooks ``prepare(_:noiseFloorDBFS:maxSegmentSeconds:)`` reads in a
     /// debug build.
     ///
-    /// They live behind a lock because the work reads them on whatever thread
-    /// runs it while a test writes them on the main actor.
-    static let debugHooks = OSAllocatedUnfairLock(initialState: DebugHooks())
+    /// They are task-local, so a test binds them to its own task and the tasks
+    /// it starts with ``prepare(_:noiseFloorDBFS:maxSegmentSeconds:)`` reading
+    /// them, and no other test can inherit another's delay.
+    @TaskLocal static var debugHooks = DebugHooks()
 }
 #endif
