@@ -11,12 +11,20 @@ import XCTest
 /// counts stalls, and its frame cost stays inside the budget.
 @MainActor
 final class AboutPlateClockTests: XCTestCase {
-    /// An off-screen window whose occlusion the test sets.
+    /// An off-screen window whose occlusion and screen the test sets.
     private final class OcclusionWindow: OffscreenWindow {
         var occlusion: NSWindow.OcclusionState = .visible {
             didSet { NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self) }
         }
+        var screenOverride: NSScreen?
         override var occlusionState: NSWindow.OcclusionState { occlusion }
+        override var screen: NSScreen? { screenOverride ?? super.screen }
+    }
+
+    /// A screen at a rate no real display reports, so a report that writes a
+    /// real screen's rate cannot pass for the rate the test set.
+    private final class TestScreen: NSScreen {
+        override var maximumFramesPerSecond: Int { 241 }
     }
 
     private struct Host {
@@ -706,6 +714,16 @@ final class AboutPlateClockTests: XCTestCase {
         defer { newWindow.close() }
         newView.bind(store)
         XCTAssertTrue(store.presented, "the new page did not present the plate")
+
+        // A report from a view that no longer owns the demand is not the new
+        // page's to make, even while the old view's own window can still be
+        // seen: it must not change the rate logged for the page.
+        oldWindow.screenOverride = TestScreen()
+        store.displayHz = 137
+        oldView.reportPresence()
+        XCTAssertEqual(store.displayHz, 137, "the old view changed the new page's display rate")
+        XCTAssertTrue(store.presented, "the old view withdrew the new page's presentation")
+        oldWindow.screenOverride = nil
 
         // The old page's window goes away before the old view is dismantled,
         // and the old view reports that its plate can no longer be seen.
