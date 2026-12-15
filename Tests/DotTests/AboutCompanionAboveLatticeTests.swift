@@ -133,8 +133,9 @@ final class AboutCompanionAboveLatticeTests: XCTestCase {
             for px in 0..<away.width {
                 let u = (Double(px) - centre.x) / major
                 let v = (Double(py) - centre.y) / minor
-                // A little clearance past the ellipse's own antialiased edge.
-                guard u * u + v * v > 1.02 else { continue }
+                // Clear of the ellipse's antialiased edge and of the clip's
+                // own one-pixel edge, which a dot straddling the edge shows in.
+                guard u * u + v * v > 1.25 else { continue }
                 let hx = Double(px) - Double(home.x) * 2
                 let hy = Double(py) - Double(home.y) * 2
                 guard hx * hx + hy * hy > parkedRadius * parkedRadius else { continue }
