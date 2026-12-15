@@ -208,11 +208,23 @@ final class AboutRowIconTests: XCTestCase {
         return (store, scheduler, now, gate)
     }
 
-    /// Lets the main actor's next turn run, as the app's run loop does when
-    /// the deferred icon writes come due.
-    private func runTheTurn() {
-        let end = Date().addingTimeInterval(0.05)
-        while Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.005)) }
+    /// Runs the main loop until `condition` holds, or `seconds` pass.
+    @discardableResult
+    private func wait(until condition: () -> Bool, seconds: Double = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition(), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+        }
+        return condition()
+    }
+
+    /// Waits for the main actor to take a turn after everything this test has
+    /// queued on it: a task queued now runs after the deferred icon writes the
+    /// store queued before it. Returns whether the turn was taken.
+    private func waitForTheTurn() -> Bool {
+        var ran = false
+        Task { @MainActor in ran = true }
+        return wait(until: { ran })
     }
 
     /// The leaf draws the parts at rest on every system, exactly as the
@@ -1011,9 +1023,11 @@ final class AboutRowIconTests: XCTestCase {
 
         store.dismantlePresentation()
         XCTAssertTrue(state.drawingParts, "the dismantle wrote the icon's observed state")
-        // The page binds the same store again before the deferred turn, and
-        // the pointer enters another row's icon in that turn.
+        // The page binds the same store again before the deferred turn; the
+        // bind writes no observed icon state, and the pointer enters another
+        // row's icon in that turn.
         store.setPresented(true)
+        XCTAssertTrue(state.drawingParts, "the bind wrote the icon's observed state")
         store.enterIcon(otherRow)
 
         let first = try alpha(AboutRowIconLeaf(icon: icon, state: state, now: now))
@@ -1021,7 +1035,7 @@ final class AboutRowIconTests: XCTestCase {
         print(String(format: "ICON-REBIND bound before the turn: first frame %.4f off rest", stale))
         XCTAssertLessThanOrEqual(stale, 2.0 / 255, "the rebound page's first frame was the stale story pose")
 
-        runTheTurn()
+        XCTAssertTrue(waitForTheTurn(), "the main actor did not take the turn the dismantle deferred to")
         XCTAssertTrue(other.timeline.hovering, "the dismantle's write dropped the hover entered in that turn")
         XCTAssertFalse(state.drawingParts, "the icon the story belonged to did not come to rest")
         XCTAssertEqual(state.timeline.pose(at: scheduler.time), .rest, "the icon the story belonged to did not come to rest")
@@ -1072,7 +1086,7 @@ final class AboutRowIconTests: XCTestCase {
         // The rebuild takes a hover before the turn, and then its bridge
         // reports the window it already names and attaches again.
         store.enterIcon(otherRow)
-        runTheTurn()
+        XCTAssertTrue(waitForTheTurn(), "the main actor did not take the turn the dismantle deferred to")
         store.attach()
         XCTAssertTrue(other.timeline.hovering, "the dismantle's write dropped the hover entered in the rebuilt page's turn")
         XCTAssertFalse(state.drawingParts, "the icon the story belonged to did not come to rest")
@@ -1081,6 +1095,125 @@ final class AboutRowIconTests: XCTestCase {
         XCTAssertTrue(other.drawingParts, "the hover entered in the rebuilt page's turn never played")
         scheduler.time += 200
         XCTAssertNotEqual(other.timeline.pose(at: scheduler.time), .rest, "the hovered icon did not move")
+    }
+
+    /// A dismantle puts every story's timeline back to rest in its own call,
+    /// which no leaf observes, and leaves the drawing flags the leaves do
+    /// observe for the next main-actor turn: the flag still reads as the story
+    /// left it when the dismantle returns, and every icon has come to rest by
+    /// the time the turn has been taken.
+    func testADismantleLeavesTheIconsDrawingFlagsForTheNextTurn() throws {
+        let icon = AboutRowIcon.globe
+        let (store, scheduler, _, gate) = presentedStore()
+        defer {
+            AboutEntranceGate.lastStartedAt = gate
+            store.detach()
+        }
+        let row = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: icon))
+        let state = try XCTUnwrap(store.iconState(row))
+
+        store.enterIcon(row)
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(state.drawingParts, "the dwell did not start the story")
+        scheduler.time += 200
+
+        store.dismantlePresentation()
+        XCTAssertTrue(state.drawingParts, "the dismantle wrote the icon's observed state")
+        XCTAssertEqual(
+            state.timeline.pose(at: scheduler.time), .rest,
+            "the dismantle did not put the story's timeline back to rest")
+        XCTAssertTrue(
+            wait(until: { store.iconStates.allSatisfy { !$0.drawingParts } }),
+            "the icon kept drawing parts after the dismantle's turn")
+        for iconState in store.iconStates {
+            XCTAssertEqual(
+                iconState.timeline.pose(at: scheduler.time), .rest,
+                "\(iconState.timeline.icon.symbol) did not stay at rest")
+        }
+    }
+
+    /// A store detached and attached again before its dismantle's rest has
+    /// landed draws its icons from rest, whose timelines the dismantle wrote,
+    /// and leaves the drawing flags the leaves observe to the dismantle's
+    /// turn: the attach writes no observed icon state, and every icon has come
+    /// to rest by the time the turn has been taken.
+    func testAnAttachBeforeTheTurnLeavesTheDrawingFlagsToTheTurn() throws {
+        let icon = AboutRowIcon.globe
+        let (store, scheduler, _, gate) = presentedStore()
+        defer {
+            AboutEntranceGate.lastStartedAt = gate
+            store.detach()
+        }
+        let row = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: icon))
+        let state = try XCTUnwrap(store.iconState(row))
+
+        store.enterIcon(row)
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(state.drawingParts, "the dwell did not start the story")
+        scheduler.time += 200
+
+        store.detach()
+        XCTAssertTrue(state.drawingParts, "the dismantle wrote the icon's observed state")
+        store.attach()
+        XCTAssertTrue(state.drawingParts, "the attach wrote the icon's observed state")
+        XCTAssertEqual(
+            state.timeline.pose(at: scheduler.time), .rest,
+            "the attach did not draw the story's icon from rest")
+        XCTAssertTrue(
+            wait(until: { store.iconStates.allSatisfy { !$0.drawingParts } }),
+            "the icon kept drawing parts after the dismantle's turn")
+    }
+
+    /// A dismantle's rest is applied early when an icon hears from the pointer
+    /// before its turn, and cleared from the store then. The dismantle's late
+    /// turn writes nothing: a story started after that flush keeps its
+    /// timeline and its drawing flag when the turn is taken.
+    func testARestFlushedBeforeItsTurnLeavesAStoryStartedSincePlaying() throws {
+        let icon = AboutRowIcon.globe
+        let hovered = AboutRowIcon.code
+        let (store, scheduler, _, gate) = presentedStore()
+        defer {
+            AboutEntranceGate.lastStartedAt = gate
+            store.detach()
+        }
+        let row = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: icon))
+        let otherRow = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: hovered))
+        let state = try XCTUnwrap(store.iconState(row))
+        let other = try XCTUnwrap(store.iconState(otherRow))
+
+        store.enterIcon(row)
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(state.drawingParts, "the dwell did not start the story")
+        scheduler.time += 200
+
+        store.dismantlePresentation()
+        XCTAssertTrue(state.drawingParts, "the dismantle wrote the icon's observed state")
+
+        // The page binds the store again, which writes no observed icon state,
+        // and the pointer enters another row's icon before the turn: hearing
+        // the pointer applies the rest the dismantle left and clears it from
+        // the store, and the hovered icon then plays its own story.
+        store.setPresented(true)
+        XCTAssertTrue(state.drawingParts, "the bind wrote the icon's observed state")
+        store.enterIcon(otherRow)
+        XCTAssertFalse(state.drawingParts, "the pointer did not apply the rest the dismantle left")
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(other.drawingParts, "the hovered icon did not start its story")
+        scheduler.time += 200
+        let pose = other.timeline.pose(at: scheduler.time)
+        let timeline = other.timeline
+        XCTAssertNotEqual(pose, .rest, "the hovered icon is not moving")
+
+        XCTAssertTrue(waitForTheTurn(), "the main actor did not take the turn the dismantle deferred to")
+        XCTAssertTrue(other.drawingParts, "the dismantle's late turn stopped the story started after its rest was applied")
+        XCTAssertEqual(other.timeline, timeline, "the dismantle's late turn rewrote the story's timeline")
+        XCTAssertEqual(other.timeline.pose(at: scheduler.time), pose, "the dismantle's late turn moved the story's icon")
+        XCTAssertTrue(other.timeline.hovering, "the dismantle's late turn dropped the hover")
+        XCTAssertFalse(state.drawingParts, "the story the dismantle stopped drew parts again")
     }
 
     /// With Reduce Motion on, a hover draws the static glyph for as long as
@@ -1208,7 +1341,6 @@ final class AboutRowIconTests: XCTestCase {
             func tick(_ index: Int) {
                 scheduler.time = start + Double(index) * 1_000.0 / 120
                 _ = leaf.body
-                _ = AboutRowIconLeaf.parts(icon, pose: state.timeline.pose(at: scheduler.time))
             }
             // The first ticks pay the Swift runtime's one-off cost of the
             // generic view types and closures the body builds.

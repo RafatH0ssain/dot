@@ -324,15 +324,15 @@ final class AboutMotionStore {
     ///
     /// A plate nobody can see draws nothing: every row icon stops and goes to
     /// rest with it, and its story is not resumed when the page is shown
-    /// again. A plate bound again after a dismantle takes the rest that
-    /// dismantle left the icons before it draws its first frame: see
-    /// `applyPendingIconRest`.
+    /// again. A plate bound again after a dismantle draws its first frame from
+    /// the rest timelines the dismantle wrote, which no leaf observes; the
+    /// drawing flags the leaves do observe are written on the next main-actor
+    /// turn, so nothing observed changes inside the view update that binds
+    /// the page. See `dismantleIcons`.
     func setPresented(_ value: Bool, reason: AboutVisitEnd = .detached) {
         guard presented != value else { return }
         presented = value
-        if value {
-            applyPendingIconRest()
-        } else {
+        if !value {
             stopAllIcons()
             endVisit(reason: reason)
         }
@@ -444,11 +444,13 @@ final class AboutMotionStore {
     /// its own leaf.
     @ObservationIgnored let iconStates: [AboutIconState] = AboutRowIcon.allCases.map { AboutIconState(icon: $0) }
     /// The rest a dismantle left the icons, written to their drawing flags on
-    /// the next main-actor turn. A page that binds or attaches again, or an
-    /// icon that hears from the pointer, applies it first and clears it, so
-    /// the turn's write finds nothing of its own to land: it can neither put
-    /// a hover entered since back to rest nor draw a rebuilt page at a stale
-    /// story pose.
+    /// the next main-actor turn. The timelines were already put back to rest
+    /// by the dismantle; the flags, which the icon leaves observe, wait for
+    /// the turn, so no observed state changes inside the view update that
+    /// dismantles or rebuilds the page. An icon that hears from the pointer
+    /// applies the rest first and clears it, so the turn's write finds nothing
+    /// of its own to land: it can neither put a hover entered since back to
+    /// rest nor draw a rebuilt page at a stale story pose.
     @ObservationIgnored var pendingIconRest: AboutIconRest?
     @ObservationIgnored private var scrollObserver: UUID?
     /// The scheduler the icons' dwell and end wait on.
@@ -549,14 +551,17 @@ final class AboutMotionStore {
 
     /// Starts the loop if it is not running and, on a first attach, the
     /// entrance. Reattaching the same page reuses the store and never replays
-    /// an entrance that already ran.
+    /// an entrance that already ran. A store attached again before a
+    /// dismantle's rest has landed draws its icons from rest, whose timelines
+    /// the dismantle wrote, and leaves the observed drawing flags to the
+    /// dismantle's turn: nothing observed changes inside the view update that
+    /// attaches the page.
     func attach() {
         guard !attached else {
             syncLoop()
             return
         }
         attached = true
-        applyPendingIconRest()
         defer { syncTickDemand() }
         scrollObserver = DotScrollInteraction.addObserver { [weak self] scrolling in
             guard scrolling else { return }

@@ -1036,8 +1036,10 @@ final class AboutIconState {
 }
 
 /// The rest a dismantle leaves the icons, written to the drawing flags the
-/// leaves observe on the next main-actor turn unless a page binds or attaches
-/// again, or an icon hears from the pointer, first. The store holds the one
+/// leaves observe on the next main-actor turn unless an icon hears from the
+/// pointer first. The timelines are put back to rest by the dismantle itself
+/// and are read by no leaf that observes them, so the dismantle invalidates
+/// no view; only the drawing flags wait for the turn. The store holds the one
 /// rest still owed; its identity is the token the dismantle's turn checks, so
 /// a rest that was applied early, or replaced by a later dismantle's, is never
 /// written twice.
@@ -1105,11 +1107,14 @@ extension AboutMotionStore {
     /// come through here, the plate's click view losing its store and the
     /// store detaching from its host.
     ///
-    /// The rest the flags are owed is kept on the store. A page that binds or
-    /// attaches again, or an icon that hears from the pointer, applies it
-    /// first, and the turn's write then finds its rest gone: a rebuild in the
-    /// same turn can neither draw a stale frame of the story nor lose a hover
-    /// it took before the turn.
+    /// The rest the flags are owed is kept on the store, and a page bound or
+    /// attached again before the turn draws its first frame from the timelines
+    /// this call wrote and leaves the flags to the turn: the bind itself
+    /// writes no observed icon state. An icon that hears from the pointer
+    /// applies the rest first and clears it, and the turn's write then finds
+    /// nothing of its own to land: a rebuild in the same turn can neither
+    /// draw a stale frame of the story nor lose a hover it took before the
+    /// turn.
     func dismantleIcons() {
         let time = now()
         var stopped: [AboutIconTimeline] = []
@@ -1129,18 +1134,24 @@ extension AboutMotionStore {
         pendingIconRest = rest
         Task { @MainActor [weak self] in
             guard let self, pendingIconRest === rest else { return }
-            applyPendingIconRest()
+            pendingIconRest = nil
+            apply(rest)
         }
     }
 
     /// Writes the rest a dismantle left the icons to their drawing flags, if
-    /// that write is still owed. Called when a page binds or attaches again
-    /// and before anything that reads or writes an icon's phase, so the icons
-    /// are at rest before the new page draws or the pointer is heard, and the
-    /// deferred turn then writes nothing.
+    /// that write is still owed, and clears it from the store. Called before
+    /// anything the pointer or a scroll asks an icon to do, so the icons are
+    /// at rest before the pointer is heard, and the dismantle's turn then
+    /// writes nothing.
     func applyPendingIconRest() {
         guard let rest = pendingIconRest else { return }
         pendingIconRest = nil
+        apply(rest)
+    }
+
+    /// Puts every icon's timeline and observed drawing flag back to `rest`.
+    private func apply(_ rest: AboutIconRest) {
         for (state, timeline) in zip(iconStates, rest.timelines) {
             state.set(timeline, at: rest.time)
         }
