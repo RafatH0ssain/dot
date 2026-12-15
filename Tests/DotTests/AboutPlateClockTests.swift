@@ -40,6 +40,30 @@ final class AboutPlateClockTests: XCTestCase {
         return condition()
     }
 
+    /// Runs the main loop until `condition` holds, or `seconds` pass, keeping
+    /// a ring alive on the plate on every pass.
+    ///
+    /// The pause loop unparks on a task the main actor runs when the run loop
+    /// yields, and it unpauses only while the clock is unsettled. A ring lives
+    /// 1.4 s, so a wait that let the only ring expire could only ever find the
+    /// clock at rest: on a machine that held the main actor for longer than
+    /// that, the task that would have unpaused the clock runs after the ring
+    /// has already gone, and a fixed pump cannot wait for a tick at all. A
+    /// ring on every pass is what the plate needs to have anything to draw.
+    @discardableResult
+    private func waitTicking(
+        in store: AboutMotionStore,
+        seconds: Double = 3,
+        until condition: () -> Bool
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition(), Date() < deadline {
+            keepMoving(store)
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+        }
+        return condition()
+    }
+
     private func makeHost(now: (@MainActor @Sendable () -> Double)? = nil) throws -> Host {
         FontFixture.register()
         let probe = AboutLiveProbe()
@@ -523,12 +547,46 @@ final class AboutPlateClockTests: XCTestCase {
         // Make before dismantle: the page the new ticker belongs to binds it
         // before SwiftUI dismantles the old one.
         oldTicker.bind(nil)
-        store.emitRipple(at: CGPoint(x: 100, y: 60), at: AboutTimebase.now())
-        pump(0.1)
-        XCTAssertFalse(store.paused, "the ring did not wake the clock")
+        keepMoving(store)
+        XCTAssertTrue(
+            waitTicking(in: store, until: { !store.paused }),
+            "the ring did not wake the clock")
         store.setPresented(true)
-        let ticked = wait(until: { store.tick > 0 }, seconds: 2)
+        let ticked = waitTicking(in: store, seconds: 2, until: { store.tick > 0 })
         XCTAssertTrue(ticked, "the new ticker did not deliver ticks after the old one released the demand")
+        XCTAssertTrue(newTicker.isRunning, "the new ticker is not the one running")
+        XCTAssertFalse(oldTicker.isRunning, "the dismantled ticker is still running")
+    }
+
+    /// The main actor can be held for longer than a ring lives, as the CI
+    /// runner held it for 1.3 s on the ticker handover: the pause loop's task
+    /// runs only when the main actor yields, and by then the ring that kept
+    /// the clock awake has expired. The plate is at rest then, and it must
+    /// start again as soon as something moves on it.
+    func testANewTickerTicksAfterTheMainActorWasHeldPastTheRingsLife() throws {
+        let oldView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let newView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        let oldTicker = AboutPlateTicker(view: oldView)
+        let newTicker = AboutPlateTicker(view: newView)
+        defer {
+            oldTicker.stop()
+            newTicker.stop()
+            store.detach()
+        }
+        store.attach()
+        oldTicker.bind(store)
+        newTicker.bind(store)
+        oldTicker.bind(nil)
+        keepMoving(store)
+        // The main actor does not yield for longer than the ring lives, so the
+        // task that would unpause the clock cannot run before the ring has
+        // gone and the clock is settled.
+        Thread.sleep(forTimeInterval: (AboutMotion.Matrix.rippleDuration + 100) / 1000)
+        pump(0.1)
+        store.setPresented(true)
+        let ticked = waitTicking(in: store, seconds: 2, until: { store.tick > 0 })
+        XCTAssertTrue(ticked, "the plate did not tick once the main actor was free")
         XCTAssertTrue(newTicker.isRunning, "the new ticker is not the one running")
         XCTAssertFalse(oldTicker.isRunning, "the dismantled ticker is still running")
     }
@@ -552,7 +610,7 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertTrue(store.presented, "the new page did not present the plate")
         store.emitRipple(at: CGPoint(x: 20, y: 20), at: AboutTimebase.now())
         XCTAssertTrue(
-            wait(until: { newView.ticker.isRunning }, seconds: 2),
+            waitTicking(in: store, seconds: 2, until: { newView.ticker.isRunning }),
             "the new page's ticker never started")
 
         // Make before dismantle: the old view is dismantled after the new one
