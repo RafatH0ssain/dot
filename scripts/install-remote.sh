@@ -42,9 +42,46 @@ AGENT="$HOME/Library/LaunchAgents/$LABEL.plist"
 LOG_DIR="$HOME/Library/Logs/$APP_NAME"
 UID_VALUE="$(id -u)"
 
+# The designated requirement a release of Dot carries.
+#
+# `codesign --verify` proves the download is intact and that its signature is
+# internally consistent. It does not prove who signed it: any certificate the
+# machine accepts would satisfy it. This is the requirement the release
+# certificate produces, identifier com.anandlo.dot signed with the
+# "Dot Self-Signed" identity scripts/signing-identity.sh issues and
+# scripts/release.sh signs with. The leaf hash is the certificate's SHA-1; it
+# is the same on every release signed with that certificate, which is also why
+# the privacy permissions a person grants survive an update.
+#
+# The value was read from an installed release signed with the same identity:
+#   codesign -d -r- /Applications/Dot.app
+# When the certificate is replaced (signing-identity.sh issues a new one), this
+# one line is what changes: the new `certificate leaf = H"..."` value. Releases
+# signed with the old certificate are then refused, which is the point, because
+# everyone updating has to grant the permissions again for the new identity.
+EXPECTED_REQUIREMENT='identifier "com.anandlo.dot" and certificate leaf = H"8270a54cad8a33857bec32a208005af5480d26ad"'
+
 log() { printf '%s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
 die() { printf 'error: %s\n' "$*" >&2; exit 1; }
+
+# The designated requirement an app carries, as codesign prints it.
+#
+# `codesign -d -r-` writes the requirement to stderr, and older versions of
+# codesign prefix the line with a comment marker.
+designated_requirement() {
+  codesign -d -r- "$1" 2>&1 | sed -n 's/^#* *designated => //p' | head -1
+}
+
+# Refuses an app whose designated requirement is not the pinned one.
+#
+# $1 is the app to read, $2 the words that name it in the message.
+require_pinned_signer() {
+  PINNED_ACTUAL="$(designated_requirement "$1")"
+  if [ "$PINNED_ACTUAL" != "$EXPECTED_REQUIREMENT" ]; then
+    die "$2 is not signed by Dot's certificate. Expected '$EXPECTED_REQUIREMENT', found '${PINNED_ACTUAL:-no designated requirement}'. Not installing it."
+  fi
+}
 
 if [ "${1:-}" = "--help" ] || [ "${1:-}" = "-h" ]; then
   # Prints the header comment, from line 2 to the first line that is not one, so
@@ -187,6 +224,7 @@ EXTRACTED_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionStri
 
 codesign --verify --strict --verbose=2 "$EXTRACTED" \
   || die "the app in $ZIP_NAME does not satisfy its own signature. Not installing it."
+require_pinned_signer "$EXTRACTED" "the app in $ZIP_NAME"
 log "the unpacked app is Dot $EXTRACTED_VERSION and its signature verifies"
 
 # MARK: - Install
@@ -213,6 +251,7 @@ STAGED_ID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' \
   "$STAGED/Contents/Info.plist" 2>/dev/null || true)"
 [ "$STAGED_ID" = "$BUNDLE_ID" ] || die "the staged copy is not Dot; leaving your installation alone"
 codesign --verify --strict "$STAGED" || die "the staged copy does not verify; leaving your installation alone"
+require_pinned_signer "$STAGED" "the staged copy"
 
 log "stopping the running copy"
 launchctl bootout "gui/$UID_VALUE/$LABEL" 2>/dev/null || true

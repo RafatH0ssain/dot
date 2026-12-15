@@ -129,6 +129,68 @@ final class EndpointPolicyTests: XCTestCase {
         XCTAssertEqual(parsed.absoluteString, "https://api.openai.com/v1")
     }
 
+    // MARK: - Redirects
+
+    /// A redirect stays on the address the key was meant for.
+    ///
+    /// A default port and the explicit spelling of it are the same port:
+    /// `https://host/` and `https://host:443/` reach the same service.
+    func testARedirectOnTheSameSchemeHostAndPortIsFollowed() {
+        for (origin, destination) in [
+            ("https://api.openai.com/v1/audio/transcriptions", "https://api.openai.com/v2/audio/transcriptions"),
+            ("https://api.openai.com/v1/audio", "https://api.openai.com:443/v1/audio"),
+            ("https://api.openai.com:443/v1/audio", "https://api.openai.com/v1/answer"),
+            ("http://127.0.0.1:8765/v1/audio", "http://127.0.0.1:8765/v1/models"),
+            ("http://localhost:1234/v1/audio", "http://localhost:1234/v2/audio"),
+            ("https://api.openai.com/v1/audio", "https://API.OpenAI.com/v1/audio"),
+        ] {
+            XCTAssertTrue(
+                EndpointPolicy.allowsRedirect(from: url(origin), to: url(destination)),
+                "\(origin) -> \(destination)"
+            )
+        }
+    }
+
+    /// Every part of the address counts: another host, another scheme and
+    /// another port all leave the address the key was meant for.
+    func testARedirectThatLeavesTheAddressIsRefused() {
+        for (origin, destination) in [
+            ("https://api.openai.com/v1/audio", "https://other.example/v1/audio"),
+            ("https://api.openai.com/v1/audio", "https://api.openai.com.evil.example/v1/audio"),
+            ("https://api.openai.com/v1/audio", "http://api.openai.com/v1/audio"),
+            ("https://api.openai.com/v1/audio", "https://api.openai.com:8443/v1/audio"),
+            ("https://api.openai.com/v1/audio", "https://api.openai.com:80/v1/audio"),
+            ("http://127.0.0.1:8765/v1/audio", "http://127.0.0.1:8766/v1/audio"),
+            ("http://127.0.0.1:8765/v1/audio", "http://localhost:8765/v1/audio"),
+            ("http://127.0.0.1:8765/v1/audio", "http://192.168.1.5:8765/v1/audio"),
+            ("https://api.openai.com/v1/audio", "http://192.168.1.5/v1/audio"),
+            ("https://api.openai.com/v1/audio", "https://api.openai.com@evil.example/v1/audio"),
+        ] {
+            XCTAssertFalse(
+                EndpointPolicy.allowsRedirect(from: url(origin), to: url(destination)),
+                "\(origin) -> \(destination)"
+            )
+        }
+    }
+
+    /// The destination is checked by the same policy a typed address gets, so
+    /// an address that was only reachable because a redirect named it is
+    /// refused as well.
+    func testARedirectIsRefusedWhenTheDestinationFailsTheEndpointPolicy() {
+        XCTAssertFalse(
+            EndpointPolicy.allowsRedirect(
+                from: url("http://speech.example.com/v1/audio"),
+                to: url("http://speech.example.com/v1/answer")
+            )
+        )
+        XCTAssertFalse(
+            EndpointPolicy.allowsRedirect(
+                from: url("https://speech.example.com/v1/audio"),
+                to: url("ftp://speech.example.com/v1/answer")
+            )
+        )
+    }
+
     // MARK: - The factory
 
     func testTheFactoryRefusesAPlainHTTPRemoteEndpoint() {
