@@ -963,7 +963,17 @@ enum AboutVisitEnd: String, Sendable {
 /// reported refresh rate, so the 120 Hz timer fallback, a display link that
 /// refreshes slowly and a link that dropped frames all read plainly. The
 /// reported rate is still logged beside it as `display_hz`.
+///
+/// The intervals are counted in a fixed histogram rather than kept as a list,
+/// so a visit of any length costs the same memory. The median is the centre
+/// of the bin that holds it, within half a bin of the delivered interval.
 struct AboutVisitStatistics: Equatable, Sendable {
+    /// The width of one histogram bin, in milliseconds.
+    static let intervalBinWidthMS = 0.5
+    /// The number of bins. An interval longer than
+    /// `intervalBinWidthMS * intervalBinCount` is counted in the last bin.
+    static let intervalBinCount = 400
+
     /// The refresh rate the plate's view reported to the store, in hertz.
     var displayHz: Double = 60
     /// Time covered by consecutive frames, in milliseconds.
@@ -972,8 +982,12 @@ struct AboutVisitStatistics: Equatable, Sendable {
     var frames = 0
     var clicks = 0
     var wakeRings = 0
-    /// Every frame-to-frame interval the visit delivered, in milliseconds.
-    private(set) var intervals: [Double] = []
+    /// The longest interval the visit delivered, in milliseconds.
+    private(set) var longestGapMS: Double = 0
+    /// How many intervals fall in each bin.
+    private var intervalBins = [Int](
+        repeating: 0, count: AboutVisitStatistics.intervalBinCount
+    )
     private var lastTick: Double?
 
     init(displayHz: Double = 60) {
@@ -986,7 +1000,13 @@ struct AboutVisitStatistics: Equatable, Sendable {
         let gap = time - lastTick
         durationMS += gap
         frames += 1
-        intervals.append(gap)
+        longestGapMS = max(longestGapMS, gap)
+        intervalBins[Self.intervalBin(for: gap)] += 1
+    }
+
+    /// The bin an interval falls in; the last bin also holds every longer one.
+    private static func intervalBin(for interval: Double) -> Int {
+        min(intervalBinCount - 1, max(0, Int(interval / intervalBinWidthMS)))
     }
 
     /// The clock stopped; the next frame starts a new stretch.
@@ -994,41 +1014,65 @@ struct AboutVisitStatistics: Equatable, Sendable {
         lastTick = nil
     }
 
+    /// The centre of the bin holding the interval of rank `rank`, in
+    /// milliseconds.
+    private func intervalBinCentre(atRank rank: Int) -> Double {
+        var seen = 0
+        for (index, count) in intervalBins.enumerated() {
+            seen += count
+            if rank < seen { return (Double(index) + 0.5) * Self.intervalBinWidthMS }
+        }
+        return Double(Self.intervalBinCount) * Self.intervalBinWidthMS
+    }
+
     /// The median interval the clock delivered, in milliseconds: the middle
-    /// of an even count is the mean of the two middle values. With no
-    /// interval observed it falls back to the reported refresh rate's frame.
+    /// of an even count is the mean of the two middle bins. With no interval
+    /// observed it falls back to the reported refresh rate's frame.
     var frameIntervalMS: Double {
-        guard !intervals.isEmpty else { return 1000 / max(displayHz, 1) }
-        let sorted = intervals.sorted()
-        let middle = sorted.count / 2
-        guard sorted.count.isMultiple(of: 2) else { return sorted[middle] }
-        return (sorted[middle - 1] + sorted[middle]) / 2
+        guard frames > 0 else { return 1000 / max(displayHz, 1) }
+        let lower = intervalBinCentre(atRank: (frames - 1) / 2)
+        let upper = intervalBinCentre(atRank: frames / 2)
+        return (lower + upper) / 2
+    }
+
+    /// How many intervals ran longer than `1.5 * interval` milliseconds.
+    ///
+    /// A bin is counted only when its whole range lies above the threshold,
+    /// so a gap is never counted that was not over it; an interval in the bin
+    /// the threshold lands in is left out.
+    private func gaps(overFramesOf interval: Double) -> Int {
+        let firstBin = Int(1.5 * interval / Self.intervalBinWidthMS) + 1
+        guard firstBin < Self.intervalBinCount else { return 0 }
+        return intervalBins[firstBin...].reduce(0, +)
     }
 
     /// How many delivered intervals ran longer than one and a half frames of
     /// the median interval.
     var gapsOverOneAndAHalfFrames: Int {
-        let threshold = 1.5 * frameIntervalMS
-        return intervals.reduce(0) { $0 + ($1 > threshold ? 1 : 0) }
+        gaps(overFramesOf: frameIntervalMS)
     }
 
-    var longestGapMS: Double { intervals.max() ?? 0 }
-
     var expectedFrames: Int {
-        let interval = frameIntervalMS
+        expectedFrames(overFramesOf: frameIntervalMS)
+    }
+
+    private func expectedFrames(overFramesOf interval: Double) -> Int {
         guard interval > 0 else { return 0 }
         return Int((durationMS / interval).rounded())
     }
 
     func fields(endReason: AboutVisitEnd) -> [String: LogValue] {
-        [
+        // Read the median once: it is the same interval for the line, the
+        // expected frame count and the stall threshold.
+        let interval = frameIntervalMS
+        return [
             "duration_ms": .double((durationMS * 10).rounded() / 10),
             "display_hz": .double(displayHz),
-            "frame_interval_ms": .double((frameIntervalMS * 100).rounded() / 100),
+            "frame_interval_ms": .double((interval * 100).rounded() / 100),
             "frames": .int(frames),
-            "expected_frames": .int(expectedFrames),
+            "expected_frames": .int(expectedFrames(overFramesOf: interval)),
             "longest_gap_ms": .double((longestGapMS * 10).rounded() / 10),
-            "gaps_over_1_5_frames": .int(gapsOverOneAndAHalfFrames),
+            "gaps_over_1_5_frames": .int(gaps(overFramesOf: interval)),
             "clicks": .int(clicks),
             "wake_rings": .int(wakeRings),
             "end_reason": .string(endReason.rawValue),
@@ -1065,15 +1109,18 @@ final class AboutPlateTicker: NSObject {
         self.view = view
     }
 
-    private var owner: ObjectIdentifier { ObjectIdentifier(self) }
+    /// The identity the ticker claims the store's frame demand with. A page
+    /// that shares its store with the view replacing it reads who holds the
+    /// demand through this.
+    var demandOwner: ObjectIdentifier { ObjectIdentifier(self) }
 
     func bind(_ store: AboutMotionStore?) {
         guard self.store !== store else { return }
         stop()
-        self.store?.releaseTickDemand(owner)
+        self.store?.releaseTickDemand(demandOwner)
         self.store = store
         guard let store else { return }
-        store.claimTickDemand(owner) { [weak self] wants in
+        store.claimTickDemand(demandOwner) { [weak self] wants in
             wants ? self?.start() : self?.stop()
         }
         if store.wantsTicks { start() }
