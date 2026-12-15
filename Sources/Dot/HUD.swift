@@ -2613,7 +2613,7 @@ final class HUD {
             let reading = presenter.reading()
             if let failure = reading.failure {
                 fallBackFromVisualizerPresenter(reason: failure)
-            } else if mirrorPresenter(reading) {
+            } else if mirrorPresenter(reading, now: now) {
                 drivesVisualizer = true
                 presenterValues = reading.publication?.values
             } else if reading.hasCommitted {
@@ -3301,20 +3301,51 @@ final class HUD {
     /// restart, which is not what the person saw last. Taking it back would
     /// snap the shape to the old take's level and phase, and the rest of the
     /// take would go on from there.
+    ///
+    /// This thread has not always ticked since the restart, though. When the
+    /// display has already reported a frame of the new clock, the frame the
+    /// thread hands back is the one on screen and the card takes it, whether
+    /// or not a tick has recorded that yet. When it has not, and this thread
+    /// had stopped feeding its own meter, the meter goes on from the thread's
+    /// newest frame: the card's meter and values are put there, and that
+    /// frame is pushed to this thread's layer, so the layer and the meter
+    /// agree before the next tick draws from them. Without that the take
+    /// would resume from the meter it stopped feeding when the thread took
+    /// the card, however long ago that was.
     private func takeVisualizerBack(threadEnded: Bool = false) {
         guard presenterDrivesTake, let presenter = visualizerPresenter else { return }
-        let epoch = presenter.reading().epoch
-        let shownEpoch = presenterShownEpoch
+        let reading = presenter.reading()
+        let epoch = reading.epoch
+        let wasFrozen = presenterOwnMeterFrozen
+        var shownEpoch = presenterShownEpoch
+        var takeShown = presenterTakeShown
         presenterDrivesTake = false
         VisualizerPresenterStatistics.isDrivingTake = false
         presenterShowing = false
         presenterOwnMeterFrozen = false
         let publication = presenter.takeBack()
+        // The thread may have taken the card over since this thread last
+        // ticked: the display reported a frame of the thread's current clock
+        // and hid this thread's layer, so that clock's frame is the card's.
+        if reading.isShowing, publication?.epoch == reading.epoch {
+            takeShown = true
+            shownEpoch = reading.epoch
+            presenterTakeShown = true
+            presenterShownEpoch = reading.epoch
+        }
         // The frame is the card's only when it belongs to the clock this
         // thread gave the card to, and that clock is still the thread's.
         let heldEpochMatches = shownEpoch == epoch
         let publicationIsOfEpoch = publication.map { $0.epoch == epoch } ?? true
-        guard presenterTakeShown, heldEpochMatches, publicationIsOfEpoch else {
+        guard takeShown, heldEpochMatches, publicationIsOfEpoch else {
+            if wasFrozen, let publication {
+                resyncOwnMeter(from: publication, now: CACurrentMediaTime())
+                frameModel.visualizerSink.push(frameModel.currentVisualizerFrame(
+                    visualizer: model.visualizer,
+                    material: model.material,
+                    reduceMotion: reduceMotion
+                ))
+            }
             presenterHeldFrame = nil
             presenterHandoffPending = false
             presenterHandoffSource = nil
@@ -3356,9 +3387,12 @@ final class HUD {
     /// and the display reports one of its frames, so this thread draws the
     /// take itself again from its own meter until then.
     ///
+    /// - Parameters:
+    ///   - reading: what the visualizer's thread reports for this frame.
+    ///   - now: this frame's timestamp, on the media clock.
     /// - Returns: whether the thread's frames are the card's to draw this
     ///   frame, rather than this thread's own.
-    private func mirrorPresenter(_ reading: VisualizerPresenterReading) -> Bool {
+    private func mirrorPresenter(_ reading: VisualizerPresenterReading, now: CFTimeInterval) -> Bool {
         if reading.hasPresented, presenterPresentedEpoch != reading.epoch {
             // A clock of this take has put a frame on screen. A clock that
             // stops presenting after a restart falls back and counts towards
@@ -3385,7 +3419,7 @@ final class HUD {
             // itself again, from where the thread's last published frame left
             // it, not from where the island stopped feeding its own meter.
             if presenterOwnMeterFrozen {
-                resyncOwnMeter(from: reading.publication)
+                resyncOwnMeter(from: reading.publication, now: now)
                 presenterOwnMeterFrozen = false
             }
             presenterShowing = false
@@ -3417,14 +3451,29 @@ final class HUD {
     /// This thread fed none of them while the thread drew the take, so without
     /// this its first frames after the restart would start from the state it
     /// stopped at when the thread took the card, however long ago that was.
-    /// The frame carries the rings and the phase; the values carry the level,
-    /// the reveal and the window the shape was drawn in.
+    /// The publication carries the thread's whole meter, so it is restored to
+    /// exactly that state, and its clock is moved to `now`, so the next push
+    /// advances by the time since this frame instead of writing the whole gap
+    /// the meter was frozen into one frame. The frame carries the rings and
+    /// the phase; the values carry the level, the reveal and the window the
+    /// shape was drawn in.
     ///
-    /// - Parameter publication: the thread's last committed frame of the
-    ///   take, if it has committed one.
-    private func resyncOwnMeter(from publication: VisualizerPresenterPublication?) {
+    /// - Parameters:
+    ///   - publication: the thread's last committed frame of the take, if it
+    ///     has committed one.
+    ///   - now: the moment this thread takes the frame up, on the media clock.
+    private func resyncOwnMeter(from publication: VisualizerPresenterPublication?, now: CFTimeInterval) {
         guard let publication else { return }
-        adoptRings(of: publication.frame)
+        let frame = publication.frame
+        adoptRingsAndBuffers(of: frame)
+        if let state = VoiceMeter.State(
+            scalars: publication.meter,
+            orderedHistory: frame.history,
+            orderedSpeechTops: frame.speechTops
+        ) {
+            meter.restore(state)
+            meter.rebase(to: now)
+        }
         let values = publication.values
         if frameModel.level != values.level { frameModel.level = values.level }
         if reveal != values.reveal { reveal = values.reveal }
@@ -3481,7 +3530,7 @@ final class HUD {
     /// meter and the spectrum hold exactly the samples the frame drew, numbered
     /// as it numbered them.
     private func adoptRings(of frame: VisualizerFrame) {
-        let written = frame.writtenSamples ?? 0
+        let written = adoptRingsAndBuffers(of: frame)
         var scalars = meter.scalars
         scalars.writtenSamples = written
         scalars.envelope = frame.level
@@ -3493,6 +3542,15 @@ final class HUD {
         ) {
             meter.restore(state)
         }
+    }
+
+    /// Puts the spectrum, the copied buffers and the card's rings where a frame
+    /// left them, without touching the meter.
+    ///
+    /// - Returns: the frame's sample number, `0` for a frame with no meter.
+    @discardableResult
+    private func adoptRingsAndBuffers(of frame: VisualizerFrame) -> Int {
+        let written = frame.writtenSamples ?? 0
         if let restored = VisualizerSpectrum(orderedRing: frame.spectrumHistory, writtenSamples: written) {
             spectrum = restored
         }
@@ -3505,6 +3563,7 @@ final class HUD {
         frameModel.writtenSamples = frame.writtenSamples
         frameModel.windowSpanDB = frame.windowSpanDB
         frameModel.spectrumHistory = frame.spectrumHistory
+        return written
     }
 
     private func adopt(_ handoff: VisualizerHandoff) {

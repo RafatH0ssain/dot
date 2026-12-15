@@ -1462,13 +1462,6 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         // The take ends before the new clock has committed.
         end(hud)
         let afterEnd = try XCTUnwrap(sink.latestFrame)
-        print(
-            "PRESENTER-TAKEEND stale epoch \(stale.epoch), restarted \(restarted),"
-                + " written own \(lastOwn.writtenSamples ?? -1) stale \(stale.frame.writtenSamples ?? -1)"
-                + " after end \(afterEnd.writtenSamples ?? -1), handoff pending \(hud.debugPresenterHandoffPending),"
-                + " level own \(lastOwn.level) stale \(stale.frame.level) after end \(afterEnd.level),"
-                + " phase own \(lastOwn.phase) stale \(stale.frame.phase) after end \(afterEnd.phase)"
-        )
         // The island did not take the frame from before the restart back.
         XCTAssertFalse(
             hud.debugPresenterHandoffPending,
@@ -1545,6 +1538,338 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         try theIslandGoesOnFromItsOwnMeterWhenTheTakeEndsAfterARestart { hud in
             hud.showTranscribing()
         }
+    }
+
+    // MARK: - A take that ends after its clock restarted, with no tick
+
+    /// Starts a take whose thread has taken the card over, then restarts the
+    /// thread's clock with the thread held inside its next reading of the
+    /// microphone, so the new clock commits nothing until the test lets it.
+    ///
+    /// - Returns: the presenter, the card, the gate that holds the thread, the
+    ///   frame the display was showing when the clock restarted, the epoch the
+    ///   restart started and the card's meter as it was when the thread took
+    ///   the card over.
+    private func restartHeld(line: UInt = #line) throws -> HeldRestart {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: true)
+        let hold = HoldGate()
+        let presenter = VisualizerPresenter(
+            reader: VisualizerAudioReader {
+                hold.pass()
+                return ScriptedVoice.reading(at: CACurrentMediaTime())
+            },
+            environment: environment(
+                collector: collector,
+                presents: presents,
+                fallbackDelay: Self.heldWatchdogDelay,
+                presentationDelay: Self.heldWatchdogDelay
+            )
+        )
+        presenters.append(presenter)
+        presenter.warmUp()
+        let hud = makeRecordingHUD(presenter)
+        hud.debugStopRenderLoop()
+        var takenOver = false
+        for _ in 0..<240 {
+            hud.debugTick(now: CACurrentMediaTime())
+            if hud.debugPresenterShowing {
+                takenOver = true
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertTrue(takenOver, "the thread's frames never took over", line: line)
+        let frozen = try XCTUnwrap(cardMeter(hud)?.state, line: line)
+        // A few frames of the thread pass before the restart, so the frame it
+        // hands back is well ahead of the meter the card stopped feeding.
+        let showingSequence = try XCTUnwrap(
+            presenter.channel.state.withLock { $0.publication?.sequence },
+            line: line
+        )
+        let advanced = spinMainRunLoop(upTo: 2) {
+            presenter.channel.state.withLock { ($0.publication?.sequence ?? 0) >= showingSequence + 10 }
+        }
+        XCTAssertTrue(advanced, "the thread stopped drawing after it took the card over", line: line)
+        let stale = try XCTUnwrap(presenter.channel.state.withLock { $0.publication }, line: line)
+        presents.isOpen = false
+        hold.close()
+        hud.debugDisplaysDidSleep()
+        hud.debugDisplaysDidWake()
+        let restarted = presenter.channel.state.withLock { $0.epoch }
+        XCTAssertGreaterThan(restarted, stale.epoch, "the restart did not start a new clock", line: line)
+        XCTAssertTrue(hold.waitUntilHeld(seconds: 5), "the thread never reached its next frame", line: line)
+        return HeldRestart(
+            presenter: presenter,
+            hud: hud,
+            hold: hold,
+            presents: presents,
+            stale: stale,
+            restarted: restarted,
+            frozen: frozen
+        )
+    }
+
+    /// The thread restarted its clock and took the card over again with the
+    /// new clock, but the card has not ticked since the restart: the frame the
+    /// display is showing is the new clock's, so it is the frame the card goes
+    /// on from when the take ends.
+    func testTheIslandTakesBackTheRestartedClocksFrameWhenTheTakeEndsWithoutATick() throws {
+        let restart = try restartHeld()
+        let presenter = restart.presenter
+        let hud = restart.hud
+        defer {
+            restart.hold.release()
+            hud.hide()
+        }
+        let sink = hud.debugFrameModel.visualizerSink
+        restart.presents.isOpen = true
+        restart.hold.release()
+        let takenOver = spinMainRunLoop(upTo: 3) {
+            let reading = presenter.reading()
+            return reading.isShowing && reading.epoch == restart.restarted
+                && reading.publication?.epoch == restart.restarted
+        }
+        XCTAssertTrue(takenOver, "the new clock's frames never took the card over again")
+        // Hold the thread at its next frame, so the frame the take ends on is
+        // the one the display reported.
+        restart.hold.close()
+        XCTAssertTrue(restart.hold.waitUntilHeld(seconds: 5), "the thread never reached its next frame")
+        XCTAssertTrue(hud.debugPresenterDrivesTake, "the take was not the thread's when it ended")
+        let publication = try XCTUnwrap(presenter.reading().publication)
+        XCTAssertEqual(publication.epoch, restart.restarted)
+        XCTAssertTrue(presenter.reading().isShowing)
+        hud.hide()
+        let held = try XCTUnwrap(sink.latestFrame)
+        XCTAssertEqual(
+            visualizerFrameDifferences(held, publication.frame),
+            [],
+            "the card did not take the frame the new clock published"
+        )
+        XCTAssertEqual(hud.debugFrameModel.level, publication.values.level)
+        XCTAssertEqual(hud.debugFrameModel.phase, publication.values.phase)
+        XCTAssertEqual(hud.debugFrameModel.ceiling, publication.values.ceiling)
+        XCTAssertEqual(hud.debugFrameModel.speechTop, publication.values.speechTop)
+        XCTAssertEqual(hud.debugFrameModel.reveal, publication.values.reveal)
+        let frozen = mirroredProperty(hud, "presenterOwnMeterFrozen", as: Bool.self)
+        XCTAssertEqual(frozen, false, "the card is still frozen on the meter the thread took")
+    }
+
+    /// A take that ends after the thread restarted its clock and before the
+    /// card has ticked since: the card has not been feeding its own meter, so
+    /// the meter goes on from the newest frame the thread published, not from
+    /// the state it stopped feeding when the thread took the card. The layer
+    /// is pushed that frame, so layer and meter agree on the next tick.
+    ///
+    /// - Parameter theNewClockCommits: whether the new clock commits a frame
+    ///   before the take ends. When it does not, the newest frame is the one
+    ///   the display showed before the restart.
+    private func theIslandResyncsToTheNewestPublicationWhenTheTakeEndsWithoutATick(
+        line: UInt = #line,
+        theNewClockCommits: Bool
+    ) throws {
+        let restart = try restartHeld(line: line)
+        let presenter = restart.presenter
+        let hud = restart.hud
+        defer {
+            restart.hold.release()
+            hud.hide()
+        }
+        let sink = hud.debugFrameModel.visualizerSink
+        if theNewClockCommits {
+            restart.hold.release()
+            let committed = spinMainRunLoop(upTo: 3) {
+                presenter.channel.state.withLock { $0.publication?.epoch } == restart.restarted
+            }
+            XCTAssertTrue(committed, "the new clock never committed a frame", line: line)
+            // Hold the thread at its next frame, so the newest publication is
+            // one frame of the new clock.
+            restart.hold.close()
+            XCTAssertTrue(restart.hold.waitUntilHeld(seconds: 5), "the thread never reached its next frame", line: line)
+        }
+        let publication = try XCTUnwrap(presenter.channel.state.withLock { $0.publication }, line: line)
+        XCTAssertEqual(
+            publication.epoch == restart.restarted,
+            theNewClockCommits,
+            "the newest publication is not the one the scenario asked for",
+            line: line
+        )
+        XCTAssertFalse(presenter.reading().isShowing, "the new clock's frames were reported on screen", line: line)
+        XCTAssertGreaterThan(
+            publication.frame.writtenSamples ?? -1,
+            restart.frozen.writtenSamples,
+            "the frame was not ahead of the meter the card stopped feeding",
+            line: line
+        )
+        hud.hide()
+        let meter = try XCTUnwrap(cardMeter(hud), line: line)
+        XCTAssertEqual(meter.writtenSamples, publication.frame.writtenSamples, line: line)
+        XCTAssertEqual(meter.phase, publication.frame.phase, line: line)
+        XCTAssertEqual(meter.ceiling, publication.frame.ceiling, line: line)
+        XCTAssertEqual(meter.speechTop, publication.frame.speechTop, line: line)
+        XCTAssertEqual(meter.orderedHistory, publication.frame.history, line: line)
+        var speechTops: [Double] = []
+        meter.copyOrderedSpeechTops(into: &speechTops)
+        XCTAssertEqual(speechTops, publication.frame.speechTops, line: line)
+        XCTAssertNotEqual(meter.writtenSamples, restart.frozen.writtenSamples, line: line)
+        let pushed = try XCTUnwrap(sink.latestFrame, line: line)
+        XCTAssertEqual(pushed.writtenSamples, publication.frame.writtenSamples, line: line)
+        XCTAssertEqual(pushed.phase, publication.values.phase, line: line)
+        XCTAssertEqual(pushed.ceiling, publication.values.ceiling, line: line)
+        XCTAssertEqual(pushed.speechTop, publication.values.speechTop, line: line)
+        XCTAssertEqual(pushed.level, publication.values.level, line: line)
+        XCTAssertEqual(pushed.history, publication.frame.history, line: line)
+        XCTAssertEqual(pushed.speechTops, publication.frame.speechTops, line: line)
+        XCTAssertEqual(pushed.windowSpanDB, publication.frame.windowSpanDB, line: line)
+        XCTAssertFalse(hud.debugPresenterHandoffPending, line: line)
+    }
+
+    /// The new clock committed a frame that the display never reported: the
+    /// card goes on from that frame when the take ends.
+    func testTheIslandResyncsToTheNewClocksFrameWhenTheTakeEndsWithoutATick() throws {
+        try theIslandResyncsToTheNewestPublicationWhenTheTakeEndsWithoutATick(theNewClockCommits: true)
+    }
+
+    /// The new clock committed nothing before the take ended: the card goes on
+    /// from the last frame the display showed, not from the meter it stopped
+    /// feeding when the thread took the card.
+    func testTheIslandResyncsToTheLastShownFrameWhenTheTakeEndsWithoutATick() throws {
+        try theIslandResyncsToTheNewestPublicationWhenTheTakeEndsWithoutATick(theNewClockCommits: false)
+    }
+
+    /// After the card takes its meter back from the thread's publication, the
+    /// first frame it draws advances the history by the one record tick the
+    /// frame times spent, never by the whole time the meter was frozen.
+    func testTheIslandAdvancesOneRecordTickAfterAResync() throws {
+        let restart = try restartHeld()
+        let presenter = restart.presenter
+        let hud = restart.hud
+        defer {
+            restart.hold.release()
+            hud.hide()
+        }
+        let voice: Double = 0.25
+        hud.setLevelProvider { voice }
+        restart.hold.release()
+        let committed = spinMainRunLoop(upTo: 3) {
+            presenter.channel.state.withLock { $0.publication?.epoch } == restart.restarted
+        }
+        XCTAssertTrue(committed, "the new clock never committed a frame")
+        restart.hold.close()
+        XCTAssertTrue(restart.hold.waitUntilHeld(seconds: 5), "the thread never reached its next frame")
+        let publication = try XCTUnwrap(presenter.channel.state.withLock { $0.publication })
+        let meter = try XCTUnwrap(cardMeter(hud))
+        // The tick that finds the restart takes the publication up: it writes
+        // no history of its own and the card's values become the frame's.
+        let resyncNow = CACurrentMediaTime()
+        hud.debugTick(now: resyncNow)
+        XCTAssertEqual(
+            meter.writtenSamples,
+            publication.frame.writtenSamples,
+            "the tick that took the publication up wrote history of its own"
+        )
+        XCTAssertEqual(hud.debugFrameModel.writtenSamples, publication.frame.writtenSamples)
+        XCTAssertEqual(hud.debugFrameModel.phase, publication.values.phase)
+        XCTAssertEqual(hud.debugFrameModel.ceiling, publication.values.ceiling)
+        XCTAssertEqual(hud.debugFrameModel.speechTop, publication.values.speechTop)
+        XCTAssertEqual(hud.debugFrameModel.level, publication.values.level)
+        // The next tick advances the restored meter by one 1/60 s step: one
+        // record tick, not the fifteen a quarter second of frozen time writes.
+        let restored = meter.state
+        let expected = VoiceMeter()
+        expected.restore(restored)
+        let stepNow = resyncNow + 1.0 / 60
+        expected.push(decibels: AudioLevel.decibels(voice), now: stepNow)
+        hud.debugTick(now: stepNow)
+        XCTAssertEqual(
+            meter.writtenSamples,
+            restored.writtenSamples + 1,
+            "the tick after the resync wrote \(meter.writtenSamples - restored.writtenSamples) samples"
+        )
+        XCTAssertEqual(meter.writtenSamples, expected.writtenSamples)
+        XCTAssertEqual(meter.phase, expected.phase)
+        XCTAssertEqual(meter.ceiling, expected.ceiling)
+        XCTAssertEqual(meter.speechTop, expected.speechTop)
+        XCTAssertEqual(meter.envelope, expected.envelope)
+        XCTAssertEqual(hud.debugFrameModel.phase, expected.phase)
+        XCTAssertEqual(hud.debugFrameModel.ceiling, expected.ceiling)
+        XCTAssertEqual(hud.debugFrameModel.speechTop, expected.speechTop)
+        XCTAssertEqual(hud.debugFrameModel.level, expected.envelope)
+    }
+
+    /// A clock the thread restarts and never commits on falls back through the
+    /// production watchdogs: the card draws every tick the new clock commits
+    /// nothing, the take comes back to the card's own thread, and the card
+    /// goes on from its meter without a jump.
+    func testARestartedClockThatNeverCommitsFallsBack() throws {
+        let collector = DeliveredFrameCollector()
+        let hold = HoldGate()
+        let presenter = VisualizerPresenter(
+            reader: VisualizerAudioReader {
+                hold.pass()
+                return ScriptedVoice.reading(at: CACurrentMediaTime())
+            },
+            environment: environment(collector: collector)
+        )
+        presenters.append(presenter)
+        presenter.warmUp()
+        let hud = makeRecordingHUD(presenter)
+        defer {
+            hold.release()
+            hud.hide()
+        }
+        hud.debugStopRenderLoop()
+        let sink = hud.debugFrameModel.visualizerSink
+        var takenOver = false
+        for _ in 0..<240 {
+            hud.debugTick(now: CACurrentMediaTime())
+            if hud.debugPresenterShowing {
+                takenOver = true
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertTrue(takenOver, "the thread's frames never took over; driving \(hud.debugPresenterDrivesTake)")
+        let stale = try XCTUnwrap(presenter.channel.state.withLock { $0.publication })
+        // The displays sleep and wake with the thread held at its next reading
+        // of the microphone: the new clock starts and commits nothing.
+        hold.close()
+        hud.debugDisplaysDidSleep()
+        hud.debugDisplaysDidWake()
+        let restarted = presenter.channel.state.withLock { $0.epoch }
+        XCTAssertGreaterThan(restarted, stale.epoch, "the restart did not start a new clock")
+        var ticksWhileDriving = 0
+        var stalled = 0
+        let deadline = Date().addingTimeInterval(5)
+        while hud.debugPresenterDrivesTake, Date() < deadline {
+            let pushes = sink.debugPushCount
+            hud.debugTick(now: CACurrentMediaTime())
+            ticksWhileDriving += 1
+            if sink.debugPushCount == pushes { stalled += 1 }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertFalse(hud.debugPresenterDrivesTake, "the restarted clock never fell back")
+        let lines = try log.lines("visualizer.presenter.fallback")
+        XCTAssertEqual(lines.compactMap { $0["reason"] as? String }, ["no_commit"])
+        XCTAssertEqual(lines.compactMap { $0["consecutive"] as? Int }, [1])
+        XCTAssertEqual(lines.compactMap { $0["sticky"] as? Bool }, [false])
+        XCTAssertEqual(HUD.debugNoPresentationStreak, 1)
+        XCTAssertFalse(HUD.debugPresenterDisabled)
+        XCTAssertLessThan(
+            presenter.channel.state.withLock { $0.committedEpoch },
+            restarted,
+            "the new clock committed a frame"
+        )
+        XCTAssertGreaterThan(ticksWhileDriving, 0)
+        XCTAssertEqual(stalled, 0, "the card drew no frame on \(stalled) of \(ticksWhileDriving) ticks")
+        XCTAssertFalse(hud.debugPresenterHandoffPending, "the card waited for a take from before the restart")
+        // The card goes on drawing the take from its own meter, where the last
+        // frame the display showed left it, and not from before the takeover.
+        hud.debugTick(now: CACurrentMediaTime())
+        let after = try XCTUnwrap(sink.latestFrame)
+        let meter = try XCTUnwrap(cardMeter(hud))
+        XCTAssertEqual(after.writtenSamples, meter.writtenSamples)
+        XCTAssertGreaterThanOrEqual(after.writtenSamples ?? -1, stale.frame.writtenSamples ?? -1)
     }
 
     /// A thread that pauses in the middle of a take gives the island's layer
@@ -1641,6 +1966,40 @@ final class PresentationGate: Sendable {
         get { state.withLock { $0 } }
         set { state.withLock { $0 = newValue } }
     }
+}
+
+/// A take whose thread's clock has restarted and whose new clock is held at
+/// its next reading of the microphone, so it commits nothing yet.
+private struct HeldRestart {
+    let presenter: VisualizerPresenter
+    let hud: HUD
+    let hold: HoldGate
+    /// Whether the display of the new clock's frames is reported.
+    let presents: PresentationGate
+    /// The frame the thread published last before the restart.
+    let stale: VisualizerPresenterPublication
+    /// The epoch the restart started.
+    let restarted: Int
+    /// The card's meter when the thread took the card over.
+    let frozen: VoiceMeter.State
+}
+
+/// A stored property of an object the test has no accessor for.
+private func mirroredProperty<T>(_ object: Any, _ label: String, as type: T.Type = T.self) -> T? {
+    var mirror: Mirror? = Mirror(reflecting: object)
+    while let current = mirror {
+        if let value = current.children.first(where: { $0.label == label })?.value as? T {
+            return value
+        }
+        mirror = current.superclassMirror
+    }
+    return nil
+}
+
+/// The card's own meter, which feeds the take while the visualizer's own thread
+/// does not.
+private func cardMeter(_ hud: HUD) -> VoiceMeter? {
+    mirroredProperty(hud, "meter", as: VoiceMeter.self)
 }
 
 /// The backing scale the test's window reports.

@@ -38,6 +38,10 @@ struct VisualizerPresenterPublication: Sendable {
     let epoch: Int
     let frame: VisualizerFrame
     let values: VisualizerPresenterValues
+    /// The thread's meter as it was at `frame`, without its rings, which the
+    /// frame carries oldest first. The main thread restores its own meter from
+    /// it, so the meter it goes on drawing from is the one that drew the frame.
+    let meter: VoiceMeter.State
 }
 
 /// What the main thread reads from the visualizer's thread once per frame.
@@ -603,6 +607,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         // Published once it is on its way to the screen, so the frame the main
         // thread takes back is a frame that was committed.
         let values = producer.values
+        let meter = producer.meterScalars
         let published = channel.state.withLock { state -> Bool in
             guard state.running, state.epoch == epoch, state.config.generation == generation else { return false }
             state.sequence += 1
@@ -611,7 +616,8 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
                 generation: generation,
                 epoch: epoch,
                 frame: frame,
-                values: values
+                values: values,
+                meter: meter
             )
             return true
         }
