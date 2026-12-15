@@ -641,7 +641,8 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         return nil
     }
 
-    /// No frame on screen within 0.35 s hands that take back and logs why;
+    /// No frame on screen within the presentation delay (1 s) of the first
+    /// commit hands that take back and logs why;
     /// the island draws the rest of it, and the next take tries the thread
     /// again.
     func testNoPresentationFallsBackForThatTake() throws {
@@ -828,6 +829,361 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         XCTAssertEqual(empty, 0, "the island's layer had no frame")
         XCTAssertEqual(sink.debugPushCount, pushesAfter, "the island kept drawing under the thread's frames")
         XCTAssertFalse(sink.debugLayerIsHidden == metalLayer.isHidden, "both layers or neither were shown")
+    }
+
+    // MARK: - Presentation that comes late, or never
+
+    /// How long the display withholds its report in the late-presentation
+    /// tests, from the thread's first commit.
+    ///
+    /// This is the owner's display as the app logged it. The card's content
+    /// sits at opacity 0 for the first 0.30 s of the notch emergence
+    /// (`HUDEmergence.contentOpacity` is `smoothstep(0.85, 1, progress)` of a
+    /// 0.65 s spring, and progress reaches 0.85 at 0.306 s after the spring
+    /// starts), and the card's first render pass is another 0.02 to 0.07 s
+    /// after the take opens. Core Animation composites nothing under an
+    /// ancestor of opacity 0, so every drawable committed to the thread's
+    /// layer in that window is dropped and reports `presentedTime` 0
+    /// (`MTLDrawable`: "Returns 0 if a frame has not been presented or has
+    /// been skipped"), and the first real report comes several refreshes
+    /// after the content appears. Three takes of the installed app logged
+    /// `presented 0, skipped 0` at 0.35 s after their first commit, with 20 or
+    /// more frames drawn in each, and fell back with `no_presentation`. 0.45 s
+    /// is past the 0.35 s watch the presenter shipped with.
+    private static let lateReportSeconds = 0.45
+
+    /// Off every display a drawable is never reported presented, so the
+    /// timer clock's gate stands in for the display: it is closed until the
+    /// test opens it, as the compositor drops every drawable while the card's
+    /// content is invisible.
+    ///
+    /// The island's layer stays shown until the display reports one of the
+    /// thread's frames, the thread's layer is shown from its first commit so
+    /// that its frames can be presented at all, and a report that arrives
+    /// after the old watch neither hands the take back nor is ignored.
+    func testTheIslandsLayerStaysShownUntilAFrameIsReportedOnScreen() throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: false)
+        let presenter = makePresenter(environment(collector: collector, presents: presents))
+        var fallbacks: [String] = []
+        presenter.onFallback = { fallbacks.append($0) }
+        let view = makeHostedView()
+        presenter.beginTake(calibration: nil)
+        presenter.update(liveConfig)
+        presenter.show(on: view)
+        let epoch = presenter.channel.state.withLock { $0.epoch }
+        XCTAssertTrue(
+            spinMainRunLoop(upTo: FrameTiming.observationSeconds(1)) {
+                presenter.channel.state.withLock { $0.committedEpoch } >= epoch
+            },
+            "the thread never committed a frame"
+        )
+        let committedAt = CACurrentMediaTime()
+        let metalLayer = try XCTUnwrap(presenter.debugMetalLayer)
+        var islandHidden = 0
+        var showing = 0
+        var metalHidden = 0
+        var samples = 0
+        while CACurrentMediaTime() - committedAt < Self.lateReportSeconds {
+            samples += 1
+            if view.drawingLayer.isHidden { islandHidden += 1 }
+            if presenter.reading().isShowing { showing += 1 }
+            if metalLayer.isHidden { metalHidden += 1 }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 120))
+        }
+        presents.isOpen = true
+        let tookOver = spinMainRunLoop(upTo: FrameTiming.observationSeconds(1)) {
+            view.drawingLayer.isHidden && presenter.reading().isShowing
+        }
+        print(
+            "PRESENTER-LATE samples \(samples), island hidden \(islandHidden), showing \(showing),"
+                + " Metal hidden \(metalHidden), fallbacks \(fallbacks)"
+        )
+        // The loop samples at 1/120 s over 0.45 s, about 40 samples on an idle
+        // Mac: at least 20 means half the window was observed, so the zeros
+        // below are counts and not an empty loop.
+        XCTAssertGreaterThanOrEqual(
+            samples,
+            FrameTiming.minimumCount(20),
+            "only \(samples) samples in \(Self.lateReportSeconds) s; host load \(Self.hostLoadOneMinute()),"
+                + " the machine starved the loop and the counts mean nothing"
+        )
+        XCTAssertEqual(islandHidden, 0, "the island's layer was hidden before any frame of the thread was on screen")
+        XCTAssertEqual(showing, 0, "the island was told the thread's frames were shown before any was on screen")
+        XCTAssertEqual(metalHidden, 0, "the thread's layer was hidden, so none of its frames could be presented")
+        XCTAssertEqual(fallbacks, [], "a presentation reported \(Self.lateReportSeconds) s after the first commit fell back")
+        XCTAssertTrue(tookOver, "the thread's frames never took over once the display reported one")
+        XCTAssertFalse(metalLayer.isHidden)
+    }
+
+    /// The card itself, on the owner's display as the late-presentation test
+    /// models it: the island draws a frame of its own on every tick until the
+    /// display reports one of the thread's, so the visualizer never stops at
+    /// the start of a take, and the take stays with the thread.
+    func testTheCardNeverStopsDrawingWhileThePresenterIsUnproven() throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: false)
+        let presenter = makePresenter(environment(collector: collector, presents: presents))
+        let hud = makeRecordingHUD(presenter)
+        defer { hud.hide() }
+        XCTAssertTrue(hud.debugPresenterDrivesTake)
+        let sink = hud.debugFrameModel.visualizerSink
+        let epoch = presenter.channel.state.withLock { $0.epoch }
+        let started = CACurrentMediaTime()
+        var committedAt: CFTimeInterval?
+        var ticks = 0
+        var stalled = 0
+        var stalledAfterCommit = 0
+        var shownUnseen = 0
+        while CACurrentMediaTime() - started < FrameTiming.observationSeconds(3),
+              !(presents.isOpen && hud.debugPresenterShowing) {
+            if committedAt == nil, presenter.channel.state.withLock({ $0.committedEpoch }) >= epoch {
+                committedAt = CACurrentMediaTime()
+            }
+            if let committedAt, CACurrentMediaTime() - committedAt >= Self.lateReportSeconds {
+                presents.isOpen = true
+            }
+            let unseen = !presents.isOpen
+            let before = sink.debugPushCount
+            hud.debugTick(now: CACurrentMediaTime())
+            if unseen {
+                ticks += 1
+                if hud.debugPresenterShowing || sink.debugLayerIsHidden { shownUnseen += 1 }
+                if sink.debugPushCount == before {
+                    stalled += 1
+                    if committedAt != nil { stalledAfterCommit += 1 }
+                }
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        let fallbacks = try log.lines("visualizer.presenter.fallback")
+        print(
+            "PRESENTER-UNPROVEN ticks before the report \(ticks), ticks with no frame \(stalled)"
+                + " (after the first commit \(stalledAfterCommit)), island hidden or thread seen showing \(shownUnseen),"
+                + " committed \(committedAt != nil), shown \(hud.debugPresenterShowing), fallbacks \(fallbacks.count)"
+        )
+        // The window before the report is 0.45 s at 60 Hz, about 27 ticks: at
+        // least 12 means a third of it was observed, so a starved machine is
+        // reported rather than passing on two ticks.
+        XCTAssertGreaterThanOrEqual(
+            ticks,
+            FrameTiming.minimumCount(12),
+            "only \(ticks) ticks before the report; host load \(Self.hostLoadOneMinute()),"
+                + " the machine starved the loop and the counts mean nothing"
+        )
+        XCTAssertNotNil(committedAt, "the thread never committed a frame")
+        XCTAssertEqual(stalled, 0, "the island drew no frame on \(stalled) ticks while the thread's frames were unseen")
+        XCTAssertEqual(shownUnseen, 0, "the island gave the card to frames no display had reported on screen")
+        XCTAssertTrue(hud.debugPresenterShowing, "the thread's frames never took over once the display reported one")
+        XCTAssertTrue(hud.debugPresenterDrivesTake, "the take was handed back although its frames reached the screen")
+        XCTAssertEqual(fallbacks.count, 0, "a late presentation fell back")
+        XCTAssertTrue(sink.debugLayerIsHidden)
+    }
+
+    /// A thread that never draws at all, held inside its first reading of
+    /// the microphone: the island draws a frame of its own on every tick
+    /// before and after the take is handed back, so a presenter that does
+    /// nothing never freezes the card either.
+    func testTheCardNeverStopsDrawingWhenThePresenterDrawsNothing() throws {
+        let collector = DeliveredFrameCollector()
+        let gate = ReaderGate()
+        let presenter = VisualizerPresenter(
+            reader: VisualizerAudioReader {
+                gate.pass()
+                return ScriptedVoice.reading(at: CACurrentMediaTime())
+            },
+            environment: environment(collector: collector)
+        )
+        presenters.append(presenter)
+        presenter.warmUp()
+        gate.closeNext()
+        let hud = makeRecordingHUD(presenter)
+        defer {
+            gate.open()
+            hud.hide()
+        }
+        XCTAssertTrue(hud.debugPresenterDrivesTake)
+        XCTAssertTrue(gate.waitUntilHeld(seconds: 1), "the thread never reached its first frame")
+        let sink = hud.debugFrameModel.visualizerSink
+        let started = CACurrentMediaTime()
+        var ticks = 0
+        var stalled = 0
+        var levels = Set<UInt64>()
+        var fellBackAfter: Double?
+        while CACurrentMediaTime() - started < 0.6 {
+            let before = sink.debugPushCount
+            hud.debugTick(now: CACurrentMediaTime())
+            ticks += 1
+            if sink.debugPushCount == before { stalled += 1 }
+            if let level = sink.latestFrame?.level { levels.insert(level.bitPattern) }
+            if fellBackAfter == nil, !hud.debugPresenterDrivesTake {
+                fellBackAfter = CACurrentMediaTime() - started
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        print(
+            "PRESENTER-SILENT ticks \(ticks), ticks with no frame \(stalled), distinct levels \(levels.count),"
+                + " fell back after \(fellBackAfter.map { String(format: "%.3f", $0) } ?? "never") s"
+        )
+        // The loop ticks at 60 Hz for 0.6 s, about 36 ticks: at least 12 means
+        // a third of it was observed, so a starved machine is reported rather
+        // than passing on two ticks.
+        XCTAssertGreaterThanOrEqual(
+            ticks,
+            FrameTiming.minimumCount(12),
+            "only \(ticks) ticks in 0.6 s; host load \(Self.hostLoadOneMinute()),"
+                + " the machine starved the loop and the counts mean nothing"
+        )
+        XCTAssertEqual(stalled, 0, "the island drew no frame on \(stalled) ticks while the thread drew nothing")
+        XCTAssertGreaterThanOrEqual(levels.count, FrameTiming.minimumCount(10), "the island's frames did not follow the voice")
+        XCTAssertNotNil(fellBackAfter, "a thread that committed nothing was never given up on")
+        let line = try XCTUnwrap(log.lines("visualizer.presenter.fallback").last)
+        XCTAssertEqual(line["reason"] as? String, "no_commit")
+    }
+
+    /// The host's 1-minute load average, named in a failure message when a
+    /// loop did not sample often enough for its counts to mean anything.
+    private static func hostLoadOneMinute() -> String {
+        var loads = [Double](repeating: 0, count: 3)
+        guard getloadavg(&loads, 3) == 3 else { return "unknown" }
+        return String(format: "%.1f", loads[0])
+    }
+
+    /// The take's frame line says when the thread first committed and when
+    /// the display first reported one of its frames on screen, both measured
+    /// from the start of the take, and that the island drew nothing under the
+    /// thread's layer once its frames were the ones on screen.
+    func testTheFrameLineSaysWhenTheThreadCommittedAndFirstPresented() throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: true)
+        let presenter = makePresenter(environment(collector: collector, presents: presents))
+        let hud = makeRecordingHUD(presenter)
+        defer { hud.hide() }
+        hud.debugStopRenderLoop()
+        XCTAssertTrue(hud.debugPresenterDrivesTake)
+        XCTAssertTrue(
+            spinMainRunLoop(upTo: FrameTiming.observationSeconds(2)) { presenter.reading().isShowing },
+            "the thread's frames never took over"
+        )
+        // Three ticks with the thread's frames the card's: the island draws
+        // nothing of its own, so a single overlap is a failure.
+        for _ in 0..<3 {
+            hud.debugTick(now: CACurrentMediaTime())
+        }
+        XCTAssertTrue(hud.debugPresenterShowing)
+        hud.hide()
+        let line = try XCTUnwrap(try log.lines("visualizer.presenter.frames").last)
+        let firstCommit = try XCTUnwrap(line["first_commit_ms"] as? Double, "the line has no first commit")
+        let firstPresented = try XCTUnwrap(line["first_presented_ms"] as? Double, "the line has no first presented")
+        print(
+            "PRESENTER-FIELDS commit \(String(format: "%.3f", firstCommit)) ms,"
+                + " presented \(String(format: "%.3f", firstPresented)) ms,"
+                + " overlap \(line["overlap_frames"] as? Int ?? -1)"
+        )
+        XCTAssertGreaterThanOrEqual(firstCommit, 0, "the take had no first commit")
+        XCTAssertLessThan(firstCommit, 500, "the first commit was reported \(firstCommit) ms after the take began")
+        XCTAssertGreaterThanOrEqual(
+            firstPresented,
+            firstCommit,
+            "a frame was reported on screen \(firstPresented) ms in, before the thread committed at \(firstCommit) ms"
+        )
+        XCTAssertLessThan(firstPresented, 1000, "the first report was \(firstPresented) ms after the take began")
+        XCTAssertEqual(line["overlap_frames"] as? Int, 0, "the island drew under a layer the display was reporting")
+    }
+
+    /// A take the display never reported a frame of says -1 for its first
+    /// presented report, still says when the thread committed, and counts the
+    /// frames the island drew under the thread's shown layer.
+    func testTheFrameLineSaysWhenNoFrameWasPresented() throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: false)
+        let presenter = makePresenter(environment(collector: collector, presents: presents))
+        let hud = makeRecordingHUD(presenter)
+        defer { hud.hide() }
+        hud.debugStopRenderLoop()
+        XCTAssertTrue(hud.debugPresenterDrivesTake)
+        let epoch = presenter.channel.state.withLock { $0.epoch }
+        XCTAssertTrue(
+            spinMainRunLoop(upTo: FrameTiming.observationSeconds(2)) {
+                presenter.channel.state.withLock { $0.committedEpoch } >= epoch
+            },
+            "the thread never committed a frame"
+        )
+        // Three ticks with the thread's layer shown and none of its frames
+        // reported on screen: the island draws the take itself, three times.
+        for _ in 0..<3 {
+            hud.debugTick(now: CACurrentMediaTime())
+        }
+        XCTAssertEqual(presenter.statistics.current().overlapFrames, 3)
+        hud.hide()
+        let line = try XCTUnwrap(try log.lines("visualizer.presenter.frames").last)
+        let firstCommit = try XCTUnwrap(line["first_commit_ms"] as? Double, "the line has no first commit")
+        print(
+            "PRESENTER-FIELDS-NONE commit \(String(format: "%.3f", firstCommit)) ms,"
+                + " presented \(line["first_presented_ms"] ?? "?") ms,"
+                + " overlap \(line["overlap_frames"] as? Int ?? -1)"
+        )
+        XCTAssertGreaterThanOrEqual(firstCommit, 0, "the take had no first commit")
+        XCTAssertEqual(line["first_presented_ms"] as? Double ?? 0, -1, "a take the display never reported said a time")
+        XCTAssertEqual(line["overlap_frames"] as? Int, 3)
+    }
+
+    /// A take the thread committed nothing for and a take the display did not
+    /// show are counted in the same streak: two `no_commit` takes and one
+    /// `no_presentation` take stop the thread for the process, and the two
+    /// reasons are logged apart.
+    func testNoCommitAndNoPresentationShareTheStreak() throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: false)
+        let gate = ReaderGate()
+        let presenter = VisualizerPresenter(
+            reader: VisualizerAudioReader {
+                gate.pass()
+                return ScriptedVoice.reading(at: CACurrentMediaTime())
+            },
+            environment: environment(collector: collector, presents: presents)
+        )
+        presenters.append(presenter)
+        presenter.warmUp()
+        // The first take's thread stops inside its first reading of the
+        // microphone, so it commits nothing.
+        gate.closeNext()
+        let hud = makeRecordingHUD(presenter)
+        defer {
+            gate.open()
+            hud.hide()
+        }
+        XCTAssertTrue(hud.debugPresenterDrivesTake)
+        for take in 1...3 {
+            if take > 1 {
+                if take == 2 {
+                    // The second take's thread stops the same way; the third
+                    // draws and commits, and only its frames go unseen.
+                    gate.open()
+                    gate.closeNext()
+                } else {
+                    gate.open()
+                }
+                hud.hide()
+                spinMainRunLoop(upTo: 0.3)
+                hud.showRecording(elapsed: "0:00")
+                hud.debugRootView.layoutSubtreeIfNeeded()
+            }
+            XCTAssertTrue(hud.debugPresenterDrivesTake, "take \(take) was not handed to the thread")
+            XCTAssertTrue(spinMainRunLoop(upTo: 1.5) { !hud.debugPresenterDrivesTake }, "take \(take) never fell back")
+        }
+        let lines = try log.lines("visualizer.presenter.fallback")
+        print(
+            "PRESENTER-STREAK " + lines.map { "\($0["reason"] as? String ?? "?") \($0["consecutive"] as? Int ?? -1)" }
+                .joined(separator: ", ")
+        )
+        XCTAssertEqual(
+            lines.compactMap { $0["reason"] as? String },
+            ["no_commit", "no_commit", "no_presentation"]
+        )
+        XCTAssertEqual(lines.compactMap { $0["consecutive"] as? Int }, [1, 2, 3])
+        XCTAssertEqual(lines.compactMap { $0["sticky"] as? Bool }, [false, false, true])
+        XCTAssertTrue(HUD.debugPresenterDisabled)
     }
 
     /// A thread that pauses in the middle of a take gives the island's layer

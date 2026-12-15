@@ -44,13 +44,18 @@ struct VisualizerPresenterPublication: Sendable {
 struct VisualizerPresenterReading: Sendable {
     /// The last frame committed this take, if any.
     let publication: VisualizerPresenterPublication?
-    /// Whether the thread is drawing and has committed a drawable of its
-    /// current clock, which is when it hid the main thread's layer: only then
-    /// are its frames what the person sees.
+    /// Whether the thread is drawing and the display has reported a frame of
+    /// its current clock on screen, which is when it hid the main thread's
+    /// layer: only then are its frames what the person sees. Until then the
+    /// main thread's layer is shown and the main thread draws the take.
     let isShowing: Bool
     /// Whether the display has reported a frame of the current clock on
     /// screen.
     let hasPresented: Bool
+    /// Whether the thread has committed a drawable of this take, which is
+    /// when its layer is shown: the main thread draws the take beside it
+    /// until the display reports one of its frames.
+    let hasCommitted: Bool
     /// Why the thread cannot draw at all, when it cannot.
     let failure: String?
 }
@@ -66,7 +71,7 @@ struct VisualizerPresenterReading: Sendable {
 /// hidden while a take runs. The references never change.
 ///
 /// `sinkLayer.isHidden` has two writers. The visualizer's thread hides it in
-/// `showThreadLayer(epoch:)` and shows it in `showMainLayer()`; the main
+/// `handOverIfPresented()` and shows it in `showMainLayer()`; the main
 /// thread shows it in ``VisualizerPresenter``'s `removeLayer()` when it takes
 /// the Metal layer away. If the thread's hide lands just after main's show,
 /// the island's layer stays hidden for at most one turn of the thread: the
@@ -162,9 +167,12 @@ final class VisualizerPresenterChannel: Sendable {
         /// The newest epoch a frame of which the display reported on screen.
         var presentedEpoch = -1
         /// The newest epoch a drawable of which was committed, which is when
-        /// the thread's layer was shown and the main thread's hidden, and when.
+        /// the thread's layer was shown, and when.
         var committedEpoch = -1
         var committedAt: CFTimeInterval = 0
+        /// The newest epoch whose frames took the card over: a frame of it was
+        /// reported on screen and the main thread's layer was hidden.
+        var takenOverEpoch = -1
         /// Why the thread cannot draw at all, when it cannot.
         var failure: String?
     }
@@ -189,8 +197,15 @@ final class VisualizerPresenterChannel: Sendable {
     }
 
     /// Notes that a frame drawn in `epoch` reached the screen.
-    func notePresented(epoch: Int) {
-        state.withLock { $0.presentedEpoch = max($0.presentedEpoch, epoch) }
+    ///
+    /// - Returns: whether it is the first frame of `epoch` reported.
+    @discardableResult
+    func notePresented(epoch: Int) -> Bool {
+        state.withLock { state in
+            guard epoch > state.presentedEpoch else { return false }
+            state.presentedEpoch = epoch
+            return true
+        }
     }
 }
 
@@ -246,8 +261,11 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
     private var layerHandle: VisualizerMetalLayerHandle?
     private var appliedEpoch = -1
     /// The epoch whose frames the Metal layer is showing, or `nil` while the
-    /// main thread's layer is the one shown.
+    /// Metal layer is hidden.
     private var shownEpoch: Int?
+    /// The epoch whose frames took the card over, which is when the main
+    /// thread's layer was hidden, or `nil` while that layer is shown.
+    private var takenOverEpoch: Int?
 
     init(channel: VisualizerPresenterChannel, reader: VisualizerAudioReader, options: VisualizerWorkerOptions) {
         self.channel = channel
@@ -349,11 +367,27 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             fitDrawable(scale: wanted.scale)
             startClock(framesPerSecond: wanted.framesPerSecond)
         }
+        // Woken by the display's report of a frame on screen.
+        handOverIfPresented()
         return true
     }
 
-    /// Shows the Metal layer and hides the main thread's, in one transaction,
-    /// at the first committed drawable of an epoch.
+    /// Shows the Metal layer at the first committed drawable of an epoch.
+    ///
+    /// The main thread's layer stays shown beside it, and the main thread
+    /// keeps drawing the take in it, until the display reports one of this
+    /// epoch's frames on screen (``handOverIfPresented()``). A layer that is
+    /// hidden has none of its drawables presented, so the Metal layer cannot
+    /// wait for that report; and a commit says nothing about the screen: a
+    /// card whose content is at opacity 0, as it is through the first 0.30 s
+    /// of the notch emergence, has every drawable dropped. Until its first
+    /// drawable lands the Metal layer holds no contents and the main thread's
+    /// layer shows through it.
+    ///
+    /// The switch this records is the thread's layer shown at the epoch's
+    /// first commit, once per show, as it always has; the main thread's layer
+    /// is hidden later, at the report (``handOverIfPresented()``), which the
+    /// pause can win, so it is not a switch every show makes.
     private func showThreadLayer(epoch: Int) {
         guard shownEpoch != epoch else { return }
         shownEpoch = epoch
@@ -362,11 +396,11 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             CATransaction.begin()
             CATransaction.setDisableActions(true)
             handle.layer.isHidden = false
-            handle.sinkLayer?.isHidden = true
             CATransaction.commit()
         }
         let now = CACurrentMediaTime()
         channel.statistics.recordHandover(milliseconds: (now - started) * 1000)
+        channel.statistics.recordCommit(now: now)
         channel.state.withLock { state in
             if epoch > state.committedEpoch {
                 state.committedEpoch = epoch
@@ -375,11 +409,37 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         }
     }
 
+    /// Hides the main thread's layer once the display has reported a frame
+    /// of the epoch the Metal layer is showing on screen: from then on the
+    /// thread's frames are the card's, and the main thread stops drawing.
+    ///
+    /// The take is marked taken over before the layer is hidden, so a main
+    /// thread that finds the island's layer hidden also finds the take the
+    /// thread's, and never stops drawing in between.
+    private func handOverIfPresented() {
+        guard let epoch = shownEpoch, takenOverEpoch != epoch else { return }
+        let ready = channel.state.withLock { state -> Bool in
+            guard state.running, state.epoch == epoch, state.presentedEpoch >= epoch else { return false }
+            state.takenOverEpoch = max(state.takenOverEpoch, epoch)
+            return true
+        }
+        guard ready else { return }
+        takenOverEpoch = epoch
+        if let handle = layerHandle {
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
+            handle.layer.isHidden = false
+            handle.sinkLayer?.isHidden = true
+            CATransaction.commit()
+        }
+    }
+
     /// Shows the main thread's layer and hides the Metal layer, in one
     /// transaction, when the thread stops showing frames.
     private func showMainLayer() {
         guard shownEpoch != nil else { return }
         shownEpoch = nil
+        takenOverEpoch = nil
         guard let handle = layerHandle else { return }
         let started = CACurrentMediaTime()
         CATransaction.begin()
@@ -599,14 +659,18 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         }
         let channel = self.channel
         drawable.addPresentedHandler { presented in
+            // 0 for a drawable that was dropped and never reached the screen.
             let time = presented.presentedTime
             guard time > 0 else { return }
             channel.statistics.recordPresented(at: time)
-            channel.notePresented(epoch: epoch)
+            // The first frame of an epoch on screen wakes the thread to hide
+            // the main thread's layer.
+            if channel.notePresented(epoch: epoch) { channel.ring() }
         }
         commandBuffer.present(drawable)
         commandBuffer.commit()
         showThreadLayer(epoch: epoch)
+        handOverIfPresented()
         return true
     }
 
@@ -635,6 +699,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             channel.statistics.recordPresented(at: timestamp)
             channel.notePresented(epoch: epoch)
         }
+        handOverIfPresented()
     }
 
     /// The top-left `geometry` corner of a canvas, row by row.
@@ -681,9 +746,19 @@ final class VisualizerPresenter {
         var maximumFramesPerSecond: @MainActor (NSView) -> Int = { view in
             view.window?.screen?.maximumFramesPerSecond ?? 120
         }
-        /// How long a start may go without a frame on screen before the take is
-        /// handed back to the main thread.
+        /// How long a start may go without committing a drawable before the
+        /// take is handed back to the main thread.
         var fallbackDelay: TimeInterval = 0.35
+        /// How long after its first commit a start may go without a frame
+        /// reported on screen before the take is handed back.
+        ///
+        /// The card's content is at opacity 0 for the first 0.30 s of the
+        /// notch emergence and reaches 0.93 at 0.45 s (`HUDEmergence`, spring
+        /// 0.65 s), and the compositor reports no drawable presented while it
+        /// cannot be seen; a windowed frame then reaches the screen several
+        /// refreshes after its callback. The main thread draws the take until
+        /// the report comes, so waiting longer costs no frame.
+        var presentationDelay: TimeInterval = 1.0
         /// Where frames go on the timer clock.
         var delivery: (@Sendable (VisualizerDeliveredFrame) -> Void)?
         /// Whether the timer clock counts a delivered frame as presented.
@@ -719,8 +794,11 @@ final class VisualizerPresenter {
     private var fallbackTimer: Timer?
     private var isShutDown = false
 
-    /// Called on the main thread with a reason when a start put no frame on
-    /// screen within ``Environment/fallbackDelay``.
+    /// Called on the main thread with a reason when a start committed no
+    /// drawable within ``Environment/fallbackDelay`` (`no_commit`), or put no
+    /// frame on screen within ``Environment/presentationDelay`` of its first
+    /// commit (`no_presentation`), or with the failure the thread found
+    /// (`no_metal_device`, `start_failed`, `link_failed`).
     var onFallback: ((String) -> Void)?
 
     init(reader: VisualizerAudioReader, environment: Environment = Environment()) {
@@ -939,8 +1017,9 @@ final class VisualizerPresenter {
         return channel.state.withLock { state in
             VisualizerPresenterReading(
                 publication: state.publication,
-                isShowing: running && state.committedEpoch >= epoch,
+                isShowing: running && state.takenOverEpoch >= epoch,
                 hasPresented: state.presentedEpoch >= epoch,
+                hasCommitted: running && state.committedEpoch >= epoch,
                 failure: state.failure
             )
         }
@@ -999,10 +1078,11 @@ final class VisualizerPresenter {
     }
 
     /// Watches a new clock: it must commit a drawable within the fallback
-    /// delay, and the display must report one of its frames on screen within
-    /// the fallback delay of that first commit. A layer that is hidden may
-    /// never report presentation, which is why the commit starts the second
-    /// watch rather than the presentation.
+    /// delay (`no_commit`), and the display must report one of its frames on
+    /// screen within the presentation delay of that first commit
+    /// (`no_presentation`). The Metal layer is shown from that commit, because
+    /// a hidden layer has none of its drawables presented, which is why the
+    /// commit starts the second watch.
     private func scheduleFallbackCheck(epoch: Int) {
         scheduleCheck(after: environment.fallbackDelay) { [weak self] in
             self?.checkCommit(epoch: epoch)
@@ -1025,10 +1105,10 @@ final class VisualizerPresenter {
             (state.committedEpoch >= epoch, state.committedAt, state.failure)
         }
         guard committed else {
-            onFallback?(failure ?? "no_presentation")
+            onFallback?(failure ?? "no_commit")
             return
         }
-        let remaining = committedAt + environment.fallbackDelay - CACurrentMediaTime()
+        let remaining = committedAt + environment.presentationDelay - CACurrentMediaTime()
         scheduleCheck(after: remaining) { [weak self] in
             self?.checkPresentation(epoch: epoch)
         }

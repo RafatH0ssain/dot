@@ -55,6 +55,69 @@ final class VisualizerPresenterTelemetryTests: XCTestCase {
         XCTAssertEqual(summary.presented, 121)
     }
 
+    /// A take's line says when the thread first committed and when the
+    /// display first reported one of its frames, measured from the take's
+    /// start, and how many frames the island drew under the thread's layer.
+    func testATakeSaysWhenTheThreadFirstCommittedAndFirstPresented() throws {
+        let statistics = VisualizerPresenterStatistics()
+        let start = 1_000.0
+        statistics.beginTake(now: start)
+        statistics.recordCommit(now: start + 0.012)
+        statistics.recordOverlap()
+        statistics.recordOverlap()
+        statistics.recordPresented(at: start + 0.030, reportedAt: start + 0.071)
+        // A later commit and a later report do not move the firsts.
+        statistics.recordCommit(now: start + 0.100)
+        statistics.recordPresented(at: start + 0.100, reportedAt: start + 0.120)
+        let summary = try XCTUnwrap(statistics.finishTake())
+        XCTAssertEqual(summary.firstCommitMS, 12, accuracy: 0.001)
+        XCTAssertEqual(summary.firstPresentedMS, 71, accuracy: 0.001)
+        XCTAssertEqual(summary.overlapFrames, 2)
+        let line = try XCTUnwrap(log.lines("visualizer.presenter.frames").last)
+        XCTAssertEqual(line["first_commit_ms"] as? Double ?? -1, 12, accuracy: 0.001)
+        XCTAssertEqual(line["first_presented_ms"] as? Double ?? -1, 71, accuracy: 0.001)
+        XCTAssertEqual(line["overlap_frames"] as? Int, 2)
+    }
+
+    /// A take whose frames the display never reported says -1 for the first
+    /// report, still says when the thread committed, and counts the frames
+    /// the island drew under the thread's shown layer.
+    func testATakeThatNeverPresentedSaysSo() throws {
+        let statistics = VisualizerPresenterStatistics()
+        let start = 2_000.0
+        statistics.beginTake(now: start)
+        statistics.recordOverlap()
+        statistics.recordCommit(now: start + 0.020)
+        // A dropped drawable reports presentedTime 0, which is no report.
+        statistics.recordPresented(at: 0)
+        let summary = try XCTUnwrap(statistics.finishTake())
+        XCTAssertEqual(summary.firstCommitMS, 20, accuracy: 0.001)
+        XCTAssertEqual(summary.firstPresentedMS, -1)
+        XCTAssertEqual(summary.overlapFrames, 1)
+        let line = try XCTUnwrap(log.lines("visualizer.presenter.frames").last)
+        XCTAssertEqual(line["first_commit_ms"] as? Double ?? -1, 20, accuracy: 0.001)
+        XCTAssertEqual(line["first_presented_ms"] as? Double ?? 0, -1)
+        XCTAssertEqual(line["overlap_frames"] as? Int, 1)
+    }
+
+    /// A take that commits nothing says -1 for the first commit too.
+    func testATakeThatNeverCommittedSaysSo() throws {
+        let statistics = VisualizerPresenterStatistics()
+        let start = 3_000.0
+        statistics.beginTake(now: start)
+        statistics.recordOverlap()
+        statistics.recordOverlap()
+        statistics.recordOverlap()
+        let summary = try XCTUnwrap(statistics.finishTake())
+        XCTAssertEqual(summary.firstCommitMS, -1)
+        XCTAssertEqual(summary.firstPresentedMS, -1)
+        XCTAssertEqual(summary.overlapFrames, 3)
+        let line = try XCTUnwrap(log.lines("visualizer.presenter.frames").last)
+        XCTAssertEqual(line["first_commit_ms"] as? Double ?? 0, -1)
+        XCTAssertEqual(line["first_presented_ms"] as? Double ?? 0, -1)
+        XCTAssertEqual(line["overlap_frames"] as? Int, 3)
+    }
+
     /// A pause is not an interval between two frames.
     func testAPauseIsNotCountedAsAGap() throws {
         let statistics = VisualizerPresenterStatistics()
