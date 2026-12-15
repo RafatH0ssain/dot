@@ -627,6 +627,45 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertGreaterThan(store.tick, before, "the plate stopped ticking after the old view was dismantled")
     }
 
+    /// A ticker whose page is gone without the page dismantling it, as a
+    /// display link's strong target keeps one alive, must not withdraw the new
+    /// page's presentation or stop the ticker that owns the frame demand.
+    func testAnOrphanTickerLeavesTheNewPagesPresentationAndTickerAlone() throws {
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        store.attach()
+        defer { store.detach() }
+        let oldView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let newView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let oldTicker = AboutPlateTicker(view: oldView)
+        let newTicker = AboutPlateTicker(view: newView)
+        defer {
+            oldTicker.stop()
+            newTicker.stop()
+        }
+        // The page the old ticker belonged to is gone: its view reports the
+        // plate cannot be seen, and nothing ever bound the ticker to nil.
+        oldTicker.presence = { .detached }
+        oldTicker.bind(store)
+        // Make before dismantle: the new page binds the same store and takes
+        // the frame demand before the old ticker is dismantled.
+        newTicker.bind(store)
+        store.setPresented(true)
+        store.emitRipple(at: CGPoint(x: 100, y: 60), at: AboutTimebase.now())
+        XCTAssertTrue(
+            waitTicking(in: store, until: { newTicker.isRunning && store.tick > 0 }),
+            "the new page's plate never ticked")
+        // The orphan's link or timer is still alive: its next frame arrives.
+        oldTicker.start()
+        pump(0.05)
+        XCTAssertTrue(store.presented, "the orphan ticker withdrew the new page's presentation")
+        XCTAssertTrue(newTicker.isRunning, "the orphan ticker stopped the new page's ticker")
+        XCTAssertFalse(oldTicker.isRunning, "a ticker that no longer owns the demand kept running")
+        let before = store.tick
+        XCTAssertTrue(
+            waitTicking(in: store, seconds: 1, until: { store.tick > before }),
+            "the plate stopped ticking after the orphan's frame")
+    }
+
     /// A ticker with nothing to drive stops on its first frame, and so does a
     /// ticker whose page cannot be seen even when the store already reads as
     /// not presented; neither keeps firing afterwards.

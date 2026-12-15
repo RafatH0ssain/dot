@@ -1186,8 +1186,17 @@ final class AboutPlateTicker: NSObject {
             stop()
             return
         }
+        // One ticker owns the store's frame demand: the one that claimed it
+        // last. A page rebuilt in the make-before-dismantle order leaves its
+        // old ticker running until SwiftUI dismantles it, and that ticker's
+        // view is already on its way out. The same check the view makes when
+        // it is dismantled keeps the ticker that no longer owns the demand
+        // from withdrawing the new page's presentation and stopping its
+        // ticker.
+        let owner = store.tickDemandOwner
+        let ownsDemand = owner == nil || owner == demandOwner
         if let presence, let reason = presence() {
-            store.setPresented(false, reason: reason)
+            if ownsDemand { store.setPresented(false, reason: reason) }
             // The per-frame backstop: a hide the notifications missed stops
             // the ticker here, even when the store already reads as not
             // presented, so a window nobody can see never keeps it firing.
