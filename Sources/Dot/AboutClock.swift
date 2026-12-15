@@ -324,11 +324,15 @@ final class AboutMotionStore {
     ///
     /// A plate nobody can see draws nothing: every row icon stops and goes to
     /// rest with it, and its story is not resumed when the page is shown
-    /// again.
+    /// again. A plate bound again after a dismantle takes the rest that
+    /// dismantle left the icons before it draws its first frame: see
+    /// `applyPendingIconRest`.
     func setPresented(_ value: Bool, reason: AboutVisitEnd = .detached) {
         guard presented != value else { return }
         presented = value
-        if !value {
+        if value {
+            applyPendingIconRest()
+        } else {
             stopAllIcons()
             endVisit(reason: reason)
         }
@@ -439,6 +443,13 @@ final class AboutMotionStore {
     /// Each About row's icon, in row order. Every icon is observed only by
     /// its own leaf.
     @ObservationIgnored let iconStates: [AboutIconState] = AboutRowIcon.allCases.map { AboutIconState(icon: $0) }
+    /// The rest a dismantle left the icons, written to their drawing flags on
+    /// the next main-actor turn. A page that binds or attaches again, or an
+    /// icon that hears from the pointer, applies it first and clears it, so
+    /// the turn's write finds nothing of its own to land: it can neither put
+    /// a hover entered since back to rest nor draw a rebuilt page at a stale
+    /// story pose.
+    @ObservationIgnored var pendingIconRest: AboutIconRest?
     @ObservationIgnored private var scrollObserver: UUID?
     /// The scheduler the icons' dwell and end wait on.
     var iconScheduler: AboutWakeScheduling { scheduler }
@@ -545,6 +556,7 @@ final class AboutMotionStore {
             return
         }
         attached = true
+        applyPendingIconRest()
         defer { syncTickDemand() }
         scrollObserver = DotScrollInteraction.addObserver { [weak self] scrolling in
             guard scrolling else { return }

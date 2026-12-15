@@ -190,6 +190,31 @@ final class AboutRowIconTests: XCTestCase {
         return (store, state, scheduler, now, row)
     }
 
+    /// A store on a hand-fired scheduler, attached and presented with no
+    /// entrance running, so a story is the only thing that moves on the plate
+    /// and its dismantle ends a presentation that was really on screen. The
+    /// gate is the `AboutEntranceGate.lastStartedAt` the caller restores.
+    private func presentedStore() -> (
+        store: AboutMotionStore, scheduler: AboutDueScheduler,
+        now: @MainActor @Sendable () -> Double, gate: Double?
+    ) {
+        let scheduler = AboutDueScheduler()
+        let gate = AboutEntranceGate.lastStartedAt
+        AboutEntranceGate.lastStartedAt = scheduler.time
+        let now: @MainActor @Sendable () -> Double = { MainActor.assumeIsolated { scheduler.time } }
+        let store = AboutMotionStore(now: now, scheduler: scheduler)
+        store.attach()
+        store.setPresented(true)
+        return (store, scheduler, now, gate)
+    }
+
+    /// Lets the main actor's next turn run, as the app's run loop does when
+    /// the deferred icon writes come due.
+    private func runTheTurn() {
+        let end = Date().addingTimeInterval(0.05)
+        while Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.005)) }
+    }
+
     /// The leaf draws the parts at rest on every system, exactly as the
     /// posed rest frame, and a play starts and ends on that same frame, so
     /// nothing swaps or jumps when a play begins or locks back in.
@@ -956,6 +981,106 @@ final class AboutRowIconTests: XCTestCase {
         scheduler.time += Timeline.dwell
         scheduler.fireAll()
         XCTAssertFalse(state.drawingParts, "Reduce Motion played the icon")
+    }
+
+    /// A story in flight, the plate's click view dismantled with the view
+    /// graph, and a page bound to the same store again before the dismantle's
+    /// write has had its turn: the new page draws the icons at rest on its
+    /// first frame, and a hover it takes in that turn plays, not being put
+    /// back to rest by the write the dismantle left behind.
+    func testABindInTheSameTurnAsADismantleKeepsItsFirstFrameAndItsHover() throws {
+        let icon = AboutRowIcon.globe
+        let hovered = AboutRowIcon.code
+        let reference = try warmRestFrame(icon)
+        let (store, scheduler, now, gate) = presentedStore()
+        defer {
+            AboutEntranceGate.lastStartedAt = gate
+            store.detach()
+        }
+        let row = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: icon))
+        let otherRow = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: hovered))
+        let state = try XCTUnwrap(store.iconState(row))
+        let other = try XCTUnwrap(store.iconState(otherRow))
+
+        store.enterIcon(row)
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(state.drawingParts, "the dwell did not start the story")
+        scheduler.time += 200
+        XCTAssertNotEqual(state.timeline.pose(at: scheduler.time), .rest, "the story is not moving")
+
+        store.dismantlePresentation()
+        XCTAssertTrue(state.drawingParts, "the dismantle wrote the icon's observed state")
+        // The page binds the same store again before the deferred turn, and
+        // the pointer enters another row's icon in that turn.
+        store.setPresented(true)
+        store.enterIcon(otherRow)
+
+        let first = try alpha(AboutRowIconLeaf(icon: icon, state: state, now: now))
+        let stale = largestDelta(first.values, reference.values)
+        print(String(format: "ICON-REBIND bound before the turn: first frame %.4f off rest", stale))
+        XCTAssertLessThanOrEqual(stale, 2.0 / 255, "the rebound page's first frame was the stale story pose")
+
+        runTheTurn()
+        XCTAssertTrue(other.timeline.hovering, "the dismantle's write dropped the hover entered in that turn")
+        XCTAssertFalse(state.drawingParts, "the icon the story belonged to did not come to rest")
+        XCTAssertEqual(state.timeline.pose(at: scheduler.time), .rest, "the icon the story belonged to did not come to rest")
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(other.drawingParts, "the hover entered in the rebound page's turn never played")
+        scheduler.time += 200
+        XCTAssertNotEqual(other.timeline.pose(at: scheduler.time), .rest, "the hovered icon did not move")
+    }
+
+    /// A page rebuilt in the make-before-dismantle order attaches the same
+    /// store before the old bridge is dismantled, and attaches it again when
+    /// the rebuilt bridge reports the window it already names. The rebuild's
+    /// next frame is the icons at rest, and a hover it takes before the
+    /// dismantle's write has had its turn plays: the rebuild keeps neither a
+    /// stale frame of the story nor a hover written over.
+    func testAMakeBeforeDismantleRebuildKeepsItsFrameAndItsHover() throws {
+        let icon = AboutRowIcon.globe
+        let hovered = AboutRowIcon.code
+        let reference = try warmRestFrame(icon)
+        let (store, scheduler, now, gate) = presentedStore()
+        defer {
+            AboutEntranceGate.lastStartedAt = gate
+            store.detach()
+        }
+        let row = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: icon))
+        let otherRow = try XCTUnwrap(AboutRowIcon.allCases.firstIndex(of: hovered))
+        let state = try XCTUnwrap(store.iconState(row))
+        let other = try XCTUnwrap(store.iconState(otherRow))
+
+        store.enterIcon(row)
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(state.drawingParts, "the dwell did not start the story")
+        scheduler.time += 200
+
+        // Make: the rebuilt page attaches to the same store while the old
+        // bridge is still up. Dismantle: the old bridge goes after it.
+        store.attach()
+        store.detach()
+        XCTAssertTrue(state.drawingParts, "the dismantle wrote the icon's observed state")
+
+        let frame = try alpha(AboutRowIconLeaf(icon: icon, state: state, now: now))
+        let stale = largestDelta(frame.values, reference.values)
+        print(String(format: "ICON-REBIND made before the dismantle: next frame %.4f off rest", stale))
+        XCTAssertLessThanOrEqual(stale, 2.0 / 255, "the rebuilt page drew the stale story pose")
+
+        // The rebuild takes a hover before the turn, and then its bridge
+        // reports the window it already names and attaches again.
+        store.enterIcon(otherRow)
+        runTheTurn()
+        store.attach()
+        XCTAssertTrue(other.timeline.hovering, "the dismantle's write dropped the hover entered in the rebuilt page's turn")
+        XCTAssertFalse(state.drawingParts, "the icon the story belonged to did not come to rest")
+        scheduler.time += Timeline.dwell
+        scheduler.fireAll()
+        XCTAssertTrue(other.drawingParts, "the hover entered in the rebuilt page's turn never played")
+        scheduler.time += 200
+        XCTAssertNotEqual(other.timeline.pose(at: scheduler.time), .rest, "the hovered icon did not move")
     }
 
     /// With Reduce Motion on, a hover draws the static glyph for as long as

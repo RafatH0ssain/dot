@@ -1024,12 +1024,40 @@ final class AboutIconState {
         let drawing = timeline.isDrawingParts(at: time)
         if drawingParts != drawing { drawingParts = drawing }
     }
+
+    /// Writes the timeline alone, which no leaf observes: a leaf reads it only
+    /// while it draws moving parts, to work out the pose of that frame. A
+    /// dismantle writes the rest timeline here so a leaf drawn before the
+    /// observed drawing flag lands reads rest and draws the rest pose, never a
+    /// stale frame of the story.
+    fileprivate func setTimeline(_ timeline: AboutIconTimeline) {
+        if self.timeline != timeline { self.timeline = timeline }
+    }
+}
+
+/// The rest a dismantle leaves the icons, written to the drawing flags the
+/// leaves observe on the next main-actor turn unless a page binds or attaches
+/// again, or an icon hears from the pointer, first. The store holds the one
+/// rest still owed; its identity is the token the dismantle's turn checks, so
+/// a rest that was applied early, or replaced by a later dismantle's, is never
+/// written twice.
+@MainActor
+final class AboutIconRest {
+    let time: Double
+    /// One stopped timeline for each of the store's icon states, in row order.
+    let timelines: [AboutIconTimeline]
+
+    init(time: Double, timelines: [AboutIconTimeline]) {
+        self.time = time
+        self.timelines = timelines
+    }
 }
 
 extension AboutMotionStore {
     /// The pointer is over row `row`'s icon. Called on every hover move; only
     /// the first call of a visit does anything.
     func enterIcon(_ row: Int) {
+        applyPendingIconRest()
         guard let state = iconState(row), !state.timeline.hovering else { return }
         let time = now()
         var timeline = state.timeline
@@ -1039,6 +1067,7 @@ extension AboutMotionStore {
 
     /// The pointer left row `row`, or a scroll took it away.
     func leaveIcon(_ row: Int) {
+        applyPendingIconRest()
         guard let state = iconState(row) else { return }
         let time = now()
         var timeline = state.timeline
@@ -1053,6 +1082,7 @@ extension AboutMotionStore {
 
     /// Reduce Motion stops every icon where it is.
     func stopAllIcons() {
+        applyPendingIconRest()
         let time = now()
         for state in iconStates {
             var timeline = state.timeline
@@ -1066,15 +1096,24 @@ extension AboutMotionStore {
     ///
     /// The wake is cancelled and the frame demand given back in this call, so
     /// the ticker stops at once through the store's own state. The timelines
-    /// and drawing flags, which the icon leaves observe, are written after
-    /// the dismantle returns: SwiftUI dismantles a bridge while it invalidates
-    /// the graph, and a write to observed state there is an exclusivity
-    /// violation on macOS 26. Both dismantle paths come through here, the
-    /// plate's click view losing its store and the store detaching from its
-    /// host.
+    /// are written here too: no leaf observes them, so the graph is not
+    /// invalidated, and a leaf drawn before the drawing flags land reads rest
+    /// and draws the rest pose. The drawing flags, which the icon leaves do
+    /// observe, are written after the dismantle returns: SwiftUI dismantles a
+    /// bridge while it invalidates the graph, and a write to observed state
+    /// there is an exclusivity violation on macOS 26. Both dismantle paths
+    /// come through here, the plate's click view losing its store and the
+    /// store detaching from its host.
+    ///
+    /// The rest the flags are owed is kept on the store. A page that binds or
+    /// attaches again, or an icon that hears from the pointer, applies it
+    /// first, and the turn's write then finds its rest gone: a rebuild in the
+    /// same turn can neither draw a stale frame of the story nor lose a hover
+    /// it took before the turn.
     func dismantleIcons() {
         let time = now()
-        var stopped: [(state: AboutIconState, timeline: AboutIconTimeline)] = []
+        var stopped: [AboutIconTimeline] = []
+        stopped.reserveCapacity(iconStates.count)
         for state in iconStates {
             var timeline = state.timeline
             timeline.stop()
@@ -1082,11 +1121,28 @@ extension AboutMotionStore {
                 iconScheduler.cancel(token)
                 state.token = nil
             }
-            stopped.append((state, timeline))
+            state.setTimeline(timeline)
+            stopped.append(timeline)
         }
         setIconDemand(false)
-        Task { @MainActor in
-            for (state, timeline) in stopped { state.set(timeline, at: time) }
+        let rest = AboutIconRest(time: time, timelines: stopped)
+        pendingIconRest = rest
+        Task { @MainActor [weak self] in
+            guard let self, pendingIconRest === rest else { return }
+            applyPendingIconRest()
+        }
+    }
+
+    /// Writes the rest a dismantle left the icons to their drawing flags, if
+    /// that write is still owed. Called when a page binds or attaches again
+    /// and before anything that reads or writes an icon's phase, so the icons
+    /// are at rest before the new page draws or the pointer is heard, and the
+    /// deferred turn then writes nothing.
+    func applyPendingIconRest() {
+        guard let rest = pendingIconRest else { return }
+        pendingIconRest = nil
+        for (state, timeline) in zip(iconStates, rest.timelines) {
+            state.set(timeline, at: rest.time)
         }
     }
 
