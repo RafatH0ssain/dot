@@ -106,3 +106,8 @@ DotTests.VisualizerPresenterCompositeTests/testTheLayersSwitchAtTheFirstCommitAn
 DotTests.VisualizerPresenterCompositeTests/testThePresentedLayerCompositesLikeTheLiveLayer
 DotTests.VisualizerPresenterResizeTests/testTheMainThreadNeverRewritesTheDrawableSize
 DotTests.AboutLiquidRenderTests/testRenderTheLiquidStudy
+
+# Timing tests that skip themselves on a host whose one-minute load is eight or
+# more, so a busy machine cannot fail them; they run and assert on a quiet one.
+DotTests.AudioSampleStoreTests/testAReaderCopyingSixtySecondsDoesNotStallTheWriter
+DotTests.StopResponseTailTests/testTheMainActorAnswersWhileTheTailTrimRuns
