@@ -1374,11 +1374,56 @@ final class AboutLiveTests: XCTestCase {
         }
         XCTAssertGreaterThan(probe.iconSamples, samples + 5, "the icon leaf did not tick")
         XCTAssertEqual(probe.bodyEvaluations, body, "the icon's frames evaluated the page body")
-        render(live, at: start + 2_000 + AboutIconTimeline.dwell + AboutIconTimeline.duration + 20)
+        let end = start + 2_000 + AboutIconTimeline.dwell + icon.timeline.duration
+        render(live, at: end + 20)
         XCTAssertFalse(icon.drawingParts, "the icon did not lock back into the symbol")
         let settled = probe.iconSamples
-        render(live, at: start + 3_000)
+        // Two seconds of frames with the pointer still on the row.
+        for step in 1...40 {
+            render(live, at: end + 20 + Double(step) * 50)
+        }
         XCTAssertEqual(probe.iconSamples, settled, "a settled icon kept sampling")
+        _ = live
+    }
+
+    /// A page nobody hovers draws its row icons once, as still canvases: over
+    /// two seconds of frames no icon leaf samples a pose.
+    func testAnIdlePageSamplesNoIcon() throws {
+        let clock = TestClock(start)
+        let probe = AboutLiveProbe()
+        suppressEntrance(clock)
+        let live = makeLive(clock: clock, probe: probe)
+        render(live, at: start + 2_000)
+        let store = try XCTUnwrap(probe.store)
+        for step in 1...40 {
+            render(live, at: start + 2_000 + Double(step) * 50)
+        }
+        XCTAssertEqual(probe.iconSamples, 0, "an idle page sampled an icon")
+        for row in AboutRowIcon.allCases.indices {
+            XCTAssertEqual(store.iconState(row)?.drawingParts, false, "row \(row) drew moving parts on an idle page")
+        }
+        _ = live
+    }
+
+    /// With Reduce Motion on, a hover never starts a play: the icon's leaf
+    /// draws no moving parts and samples no pose for longer than a story.
+    func testReduceMotionKeepsTheHoveredIconStill() throws {
+        let clock = TestClock(start)
+        let probe = AboutLiveProbe()
+        suppressEntrance(clock)
+        let live = makeLive(clock: clock, probe: probe)
+        render(live, at: start + 2_000)
+        let store = try XCTUnwrap(probe.store)
+        store.setReduceMotion(true)
+        pump()
+        probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        pump()
+        let icon = try XCTUnwrap(store.iconState(0))
+        for step in 1...30 {
+            render(live, at: start + 2_000 + Double(step) * 50)
+            XCTAssertFalse(icon.drawingParts, "Reduce Motion played the icon")
+        }
+        XCTAssertEqual(probe.iconSamples, 0, "Reduce Motion sampled a pose")
         _ = live
     }
 

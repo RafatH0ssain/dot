@@ -281,7 +281,7 @@ final class AboutMotionStore {
     @ObservationIgnored private var frameReading: Double?
     /// Each About row's icon, in row order. Every icon is observed only by
     /// its own leaf.
-    @ObservationIgnored let iconStates: [AboutIconState] = AboutRowIcon.allCases.map { _ in AboutIconState() }
+    @ObservationIgnored let iconStates: [AboutIconState] = AboutRowIcon.allCases.map { AboutIconState(icon: $0) }
     @ObservationIgnored private var scrollObserver: UUID?
     /// The scheduler the icons' dwell and end wait on.
     var iconScheduler: AboutWakeScheduling { scheduler }

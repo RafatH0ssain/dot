@@ -96,6 +96,10 @@ DotTests.WaveInkTests/testRenderedBlackSpeechIsTheStop
 # the hosted macOS 26 runners draw differently; the fit reference skips there.
 DotTests.AboutRowIconTests/testTheAssembledPartsCoverTheSymbol
 
+# Writes the row icons' story contact sheets and 60 fps clips for review;
+# skipped unless DOT_ICON_STORY_DIR names a directory.
+DotTests.AboutRowIconStoryEvidenceTests/testTheStoriesRenderToSheetsAndClips
+
 # Need a Metal device (Core Animation's CARenderer composites, or a CAMetalLayer's
 # drawable size). They skip on a runner without a usable one (presenterTestDevice).
 DotTests.VisualizerPresenterCompositeTests/testABlockedMainThreadNeverShowsTheIslandsLastFrame
