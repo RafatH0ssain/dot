@@ -617,6 +617,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.tearDown()
         heartbeat.stop()
         FrameDropMonitor.shared.stop()
+        // A visit still open writes its line on the log's own queue, and
+        // AppKit posts its termination notice only after this method returns,
+        // when the flush below has already run.
+        NotificationCenter.default.post(name: .dotWillTerminate, object: self)
         Log.shared.info("app.stopped")
         HistoryStore.flush()
         // The lines are written on a queue of their own, and this is the last
@@ -1991,15 +1995,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 }.value
             },
-            transcribe: { [weak self] piece, prefix in
+            transcribe: { [weak self] request, prefix in
                 guard let self else { return "" }
-                let segments = self.plannedSegments(for: piece)
+                // The floor and the segment cap are read once, here, and passed
+                // through to the transcriber: they decide both the plan
+                // announced below and the requests that are really made, so a
+                // setting that changes while the tail is prepared cannot make
+                // the two disagree.
+                let floor = self.silenceFloorDBFS
+                let segmentSeconds = self.maxSegmentSeconds(self.provider)
+                // The copy of the tail, its trim and its segment count all
+                // scale with the length of the take. They run off the main
+                // actor so a long stop leaves the card, the menu and the paste
+                // free, and only the copied tail and the plan come back.
+                let tail = await StopTailWork.prepare(
+                    request,
+                    noiseFloorDBFS: floor,
+                    maxSegmentSeconds: segmentSeconds
+                )
                 Log.shared.info("transcription.tail", [
-                    "samples": .int(piece.count),
-                    "segments": .int(segments),
+                    "samples": .int(tail.samples.count),
+                    "segments": .int(tail.segments),
                     "final_samples": .int(ledgerSnapshot.committedSamples),
                 ])
-                return try await self.transcribe(samples: piece, prefix: prefix, total: segments)
+                return try await self.transcribe(
+                    samples: tail.samples,
+                    prefix: prefix,
+                    total: tail.segments,
+                    noiseFloorDBFS: floor,
+                    segmentSeconds: segmentSeconds
+                )
             },
             drained: { [weak self] recording in
                 self?.recordingElapsed = recording.duration
@@ -2491,11 +2516,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// writes the one event that describes the cut, because this is the call
     /// that closes a take and a take has one trim.
     ///
+    /// The floor and the segment cap are the caller's, read once before the
+    /// tail was prepared: the plan the caller announced and the segments made
+    /// here are decided by the same two values, so a setting that changed in
+    /// between cannot make the announced count differ from the requests sent.
+    ///
     /// - Parameters:
     ///   - samples: the tail, in 16 kHz mono samples.
     ///   - prefix: the text that is already final.
     ///   - total: how many requests the tail needs, for the card's progress.
-    private func transcribe(samples: [Int16], prefix: String, total: Int) async throws -> String {
+    ///   - noiseFloorDBFS: the room floor the tail was planned with, or `nil`.
+    ///   - segmentSeconds: the segment cap the tail was planned with.
+    private func transcribe(samples: [Int16], prefix: String, total: Int, noiseFloorDBFS: Double?, segmentSeconds: Int) async throws -> String {
         let selectedID = config.provider
         if CredentialFirstUse.takeNeedsRebuild(
             providerAvailable: provider != nil,
@@ -2527,8 +2559,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             provider: provider,
             model: settings.model,
             language: settings.language,
-            noiseFloorDBFS: silenceFloorDBFS,
-            maxSegmentSeconds: maxSegmentSeconds(provider),
+            noiseFloorDBFS: noiseFloorDBFS,
+            maxSegmentSeconds: segmentSeconds,
             progress: nil
         )
         if !report.isComplete {
@@ -2568,24 +2600,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let trim = SilenceTrim.trim(samples, noiseFloorDBFS: floor)
         guard trim.range != 0..<samples.count else { return WAVWriter.encode(samples: samples) }
         return WAVWriter.encode(samples: Array(samples[trim.range]))
-    }
-
-    /// How many requests a piece of audio will need once its room tone is cut.
-    ///
-    /// The transcriber counts its own segments from the audio it sends, and the
-    /// transcriber is what cuts the room tone. The number announced before the
-    /// call is this one, measured with the same trimmer on the same audio, so
-    /// the count names the requests that will really be made and a take whose
-    /// lead-in was cut is not reported as replanned.
-    ///
-    /// - Parameter samples: the piece that is about to be sent.
-    private func plannedSegments(for samples: [Int16]) -> Int {
-        let seconds = maxSegmentSeconds(provider)
-        guard let floor = silenceFloorDBFS else {
-            return Segmenter.segmentCount(samples: samples.count, seconds: seconds)
-        }
-        let trim = SilenceTrim.trim(samples, noiseFloorDBFS: floor)
-        return Segmenter.segmentCount(samples: trim.range.count, seconds: seconds)
     }
 
     /// The longest segment one request may carry, in seconds.
@@ -2719,18 +2733,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ])
                 self.handleTranscript(text)
             case .send(let range, let prefix):
-                let piece = Array(recording.samples[range])
-                let segments = self.plannedSegments(for: piece)
+                // The same off-main preparation the normal stop uses: the
+                // recovery tail can be the whole take after a failure. The
+                // floor and the segment cap are read once and passed through.
+                let floor = self.silenceFloorDBFS
+                let segmentSeconds = self.maxSegmentSeconds(self.provider)
+                let tail = await StopTailWork.prepare(
+                    StopTailRequest(samples: recording.samples, range: range),
+                    noiseFloorDBFS: floor,
+                    maxSegmentSeconds: segmentSeconds
+                )
                 Log.shared.info("recording.failed.tail", [
-                    "samples": .int(piece.count),
-                    "segments": .int(segments),
+                    "samples": .int(tail.samples.count),
+                    "segments": .int(tail.segments),
                     "final_samples": .int(currentLedger.committedSamples),
                 ])
                 do {
                     let transcript = try await self.transcribe(
-                        samples: piece,
+                        samples: tail.samples,
                         prefix: prefix,
-                        total: segments
+                        total: tail.segments,
+                        noiseFloorDBFS: floor,
+                        segmentSeconds: segmentSeconds
                     )
                     // The upload is the second await. A quit that arrived while
                     // it was on the wire owns the take: the answer is dropped

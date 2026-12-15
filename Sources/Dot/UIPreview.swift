@@ -1492,6 +1492,7 @@ enum UIPreview {
         try writeMotionClip(reduceMotion: false, interrupt: false, to: directory)
         try writeMotionClip(reduceMotion: true, interrupt: false, to: directory)
         try writeMotionClip(reduceMotion: false, interrupt: true, to: directory)
+        try renderAboutLiquidClips(to: directory)
     }
 
     /// The plate's click ripple, its companion disc and the row icons, each
@@ -1501,7 +1502,252 @@ enum UIPreview {
         try writeRippleSheets(to: directory)
         try writeCompanionSheet(to: directory)
         try writeCompanionCrossfade(to: directory)
+        try writeWakeSheet(to: directory)
+        try writeCompanionMotionSheet(to: directory)
         try writeRowIconSheet(to: directory)
+    }
+
+    /// The ring, the wake and the companion as 60 fps clips.
+    static func renderAboutLiquidClips(to directory: URL) throws {
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        try writeStoreClip(name: "ring-clip", duration: 2_400, to: directory) { store, time in
+            if isTick(time, 300) { store.emitRipple(at: CGPoint(x: 40, y: 60), at: time) }
+            if isTick(time, 1_100) { store.emitRipple(at: CGPoint(x: 420, y: 40), at: time) }
+        }
+        try writeStoreClip(name: "wake-clip", duration: 3_000, to: directory) { store, time in
+            // Three passes across the plate at 200, 600 and 1500 pt/s.
+            let passes: [(start: Double, speed: Double, y: Double)] = [(100, 200, 40), (1_300, 600, 70), (2_200, 1_500, 95)]
+            for pass in passes {
+                let x = 20 + (time - pass.start) * pass.speed / 1000
+                if time >= pass.start, x <= 470 {
+                    store.movePointer(CGPoint(x: x, y: pass.y), at: time)
+                }
+            }
+        }
+        try writeStoreClip(name: "companion-clip", duration: 4_200, to: directory) { store, time in
+            // Enters, wanders at changing speeds over the title and the
+            // update pill, rests, then leaves and the disc pours home.
+            guard time >= 200, time < 3_200 else {
+                if isTick(time, 3_200) { store.exitPointer(at: time) }
+                return
+            }
+            let t = (time - 200) / 1000
+            let x = 240 + 170 * sin(t * 1.3) + 40 * sin(t * 4.1)
+            let y = 55 + 30 * sin(t * 2.2)
+            if time < 2_600 {
+                store.movePointer(CGPoint(x: x, y: y), at: time)
+            }
+        }
+    }
+
+    /// One sampled frame of the page at 2x, for measurements on the pixels
+    /// a person sees.
+    static func aboutMotionBitmap(input: AboutMotionInput, size: CGSize = CGSize(width: 565, height: 170)) throws -> NSBitmapImageRep {
+        let hosting = motionHost(input: input, update: .idle, size: size)
+        return try hostedBitmap(hosting, size: size)
+    }
+
+    /// Whether a 120 Hz event at `time` is the first at or after `moment`.
+    private static func isTick(_ time: Double, _ moment: Double) -> Bool {
+        time >= moment - 1e-9 && time < moment + 1000.0 / 120 - 1e-9
+    }
+
+    /// A manual wake scheduler for the study: wakes fire when the clip's own
+    /// time passes their due time.
+    private final class StudyScheduler: AboutWakeScheduling {
+        var time = 0.0
+        private var entries: [(due: Double, fire: @MainActor () -> Void, token: AboutWakeToken)] = []
+
+        func wake(afterMilliseconds milliseconds: Double, _ fire: @escaping @MainActor () -> Void) -> AboutWakeToken {
+            let token = AboutWakeToken()
+            entries.append((time + milliseconds, fire, token))
+            token.onCancel = { [weak self] in self?.entries.removeAll { $0.token === token } }
+            return token
+        }
+
+        func cancel(_ token: AboutWakeToken) {
+            token.onCancel?()
+            token.onCancel = nil
+        }
+
+        func fire(upTo time: Double) {
+            while let index = entries.indices.filter({ entries[$0].due <= time })
+                .min(by: { entries[$0].due < entries[$1].due }) {
+                let entry = entries.remove(at: index)
+                entry.fire()
+            }
+        }
+    }
+
+    /// Drives a real motion store frame by frame and writes it as a 60 fps
+    /// H.264 clip. `events` sends the store its pointer moves and clicks.
+    private static func writeStoreClip(
+        name: String,
+        duration: Double,
+        to directory: URL,
+        events: (AboutMotionStore, Double) -> Void
+    ) throws {
+        let frameDirectory = FileManager.default.temporaryDirectory
+            .appendingPathComponent("dot-about-liquid-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: frameDirectory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: frameDirectory) }
+        let scheduler = StudyScheduler()
+        let store = AboutMotionStore(now: { MainActor.assumeIsolated { scheduler.time } }, scheduler: scheduler)
+        store.plateSize = AboutMotion.Plate.referenceSize
+        let size = CGSize(width: 565, height: 170)
+        let frames = Int(duration / 1000 * 60)
+        // Pointer events arrive at 120 Hz; frames are drawn at 60 Hz.
+        var tick = 0
+        for frame in 0..<frames {
+            let time = Double(frame) / 60 * 1000
+            while Double(tick) * 1000 / 120 <= time + 1e-9 {
+                let eventTime = Double(tick) * 1000 / 120
+                scheduler.time = eventTime
+                scheduler.fire(upTo: eventTime)
+                events(store, eventTime)
+                tick += 1
+            }
+            scheduler.time = time
+            scheduler.fire(upTo: time)
+            let url = frameDirectory.appendingPathComponent(String(format: "frame-%04d.png", frame))
+            try autoreleasepool {
+                let hosting = motionHost(
+                    input: store.input(at: time),
+                    update: .idle,
+                    clock: store.clock,
+                    frameTime: time,
+                    size: size
+                )
+                let bitmap = try hostedBitmap(hosting, size: size)
+                try write(bitmap, to: url)
+            }
+        }
+        let output = directory.appendingPathComponent("\(name).mp4")
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/ffmpeg")
+        process.arguments = [
+            "-y", "-loglevel", "error", "-framerate", "60",
+            "-i", frameDirectory.appendingPathComponent("frame-%04d.png").path,
+            "-c:v", "libx264", "-pix_fmt", "yuv420p", "-crf", "18", "-preset", "medium",
+            output.path,
+        ]
+        let errorPipe = Pipe()
+        process.standardError = errorPipe
+        try process.run()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else {
+            let data = errorPipe.fileHandleForReading.readDataToEndOfFile()
+            throw RenderError.encoderFailed(String(data: data, encoding: .utf8) ?? "unknown encoder error")
+        }
+    }
+
+    /// The input a real store presents at `sampleAt` after `events` ran at
+    /// 120 Hz from zero, with the store's wakes fired on time.
+    private static func storeInput(
+        until sampleAt: Double,
+        events: (AboutMotionStore, Double) -> Void
+    ) -> AboutMotionInput {
+        let scheduler = StudyScheduler()
+        let store = AboutMotionStore(now: { MainActor.assumeIsolated { scheduler.time } }, scheduler: scheduler)
+        store.plateSize = AboutMotion.Plate.referenceSize
+        var tick = 0
+        while Double(tick) * 1000 / 120 <= sampleAt + 1e-9 {
+            let time = Double(tick) * 1000 / 120
+            scheduler.time = time
+            scheduler.fire(upTo: time)
+            events(store, time)
+            tick += 1
+        }
+        scheduler.time = sampleAt
+        scheduler.fire(upTo: sampleAt)
+        return store.input(at: sampleAt)
+    }
+
+    /// The wake a straight sweep leaves at three speeds, sampled as the
+    /// pointer reaches x = 400.
+    private static func writeWakeSheet(to directory: URL) throws {
+        var samples: [MotionSample] = []
+        for speed in [200.0, 600, 1_500] {
+            let reach = (400 - 40) / speed * 1000
+            for offset in [0.0, 120] {
+                let input = storeInput(until: reach + offset) { store, time in
+                    let x = 40 + time * speed / 1000
+                    if x <= 400 { store.movePointer(CGPoint(x: x, y: 60), at: time) }
+                }
+                var still = input
+                // The pointer patch and the dot would hide the wake's own
+                // contribution; the sheet shows the wake alone.
+                still.pointer = nil
+                still.companion = nil
+                samples.append(MotionSample(
+                    label: offset == 0 ? "\(Int(speed)) pt/s, at x = 400" : "\(Int(speed)) pt/s, 120 ms after it stopped",
+                    input: still,
+                    update: .idle
+                ))
+            }
+        }
+        try writeMotionSheet(
+            title: "wake from a sweep along y = 60",
+            samples: samples,
+            frameSize: plateFrame,
+            to: directory.appendingPathComponent("wake-sweeps.png")
+        )
+    }
+
+    /// The companion from a real store: at rest, pouring out, following at
+    /// three speeds, crossing text and returning.
+    private static func writeCompanionMotionSheet(to directory: URL) throws {
+        let home = AboutMotion.Plate.discCentre(plateSize: AboutMotion.Plate.referenceSize)
+        var samples: [MotionSample] = [
+            MotionSample(label: "at rest", input: AboutMotionInput(), update: .idle),
+        ]
+        for at in [60.0, 140] {
+            let input = storeInput(until: at) { store, time in
+                if isTick(time, 0) { store.movePointer(CGPoint(x: home.x - 200, y: 60), at: time) }
+            }
+            samples.append(MotionSample(label: "pouring, \(Int(at)) ms after entering", input: input, update: .idle))
+        }
+        for speed in [150.0, 450, 1_200] {
+            let input = storeInput(until: 900) { store, time in
+                guard time >= 0 else { return }
+                if time < 800 {
+                    store.movePointer(CGPoint(x: 320, y: 60), at: time)
+                } else {
+                    let x = 320 - (time - 800) * speed / 1000
+                    store.movePointer(CGPoint(x: max(x, 20), y: 60), at: time)
+                }
+            }
+            let pose = AboutMotion.companionPose(input: input, plateSize: AboutMotion.Plate.referenceSize)
+            let smoothed = input.companion?.smoothedVelocity ?? .zero
+            samples.append(MotionSample(
+                label: String(
+                    format: "%d pt/s pointer, 100 ms in: dot %.0f pt/s, axes %.1f x %.1f (%.2f)",
+                    Int(speed), hypot(smoothed.dx, smoothed.dy), pose.majorAxis, pose.minorAxis, pose.stretch
+                ),
+                input: input,
+                update: .idle
+            ))
+        }
+        let crossing = storeInput(until: 1_600) { store, time in
+            store.movePointer(CGPoint(x: 40, y: 34), at: time)
+        }
+        samples.append(MotionSample(label: "resting over the title", input: crossing, update: .idle))
+        for after in [120.0, 300] {
+            let input = storeInput(until: 1_500 + after) { store, time in
+                if time < 1_500 {
+                    store.movePointer(CGPoint(x: 200, y: 60), at: time)
+                } else if isTick(time, 1_500) {
+                    store.exitPointer(at: time)
+                }
+            }
+            samples.append(MotionSample(label: "returning, \(Int(after)) ms after leaving", input: input, update: .idle))
+        }
+        try writeMotionSheet(
+            title: "companion, driven by a real store",
+            samples: samples,
+            frameSize: plateFrame,
+            to: directory.appendingPathComponent("companion-motion.png")
+        )
     }
 
     /// One distance of the disc's departure and the mean relative luminance
@@ -1604,20 +1850,34 @@ enum UIPreview {
     private static let plateFrame = CGSize(width: 565, height: 170)
 
     private static func writeRippleSheets(to directory: URL) throws {
-        let times: [Double] = [0, 80, 160, 240, 320, 480, 640, 800]
+        let times: [Double] = [0, 150, 300, 600, 900, 1200]
         let single = times.map { time in
             MotionSample(
                 label: "\(Int(time)) ms",
-                input: AboutMotionInput(ripples: [AboutRipple(origin: CGPoint(x: 230, y: 70), elapsed: time)]),
+                input: AboutMotionInput(ripples: [AboutRipple(origin: CGPoint(x: 40, y: 60), elapsed: time)]),
                 update: .idle
             )
         }
         try writeMotionSheet(
-            title: "ripple, one click at 230, 70",
+            title: "ring, one click at 40, 60",
             samples: single,
             frameSize: plateFrame,
             to: directory.appendingPathComponent("ripple-single.png")
         )
+        for (name, origin) in [("middle", CGPoint(x: 280, y: 60)), ("corner", CGPoint(x: 10, y: 10))] {
+            try writeMotionSheet(
+                title: "ring, one click at \(Int(origin.x)), \(Int(origin.y))",
+                samples: times.map { time in
+                    MotionSample(
+                        label: "\(Int(time)) ms",
+                        input: AboutMotionInput(ripples: [AboutRipple(origin: origin, elapsed: time)]),
+                        update: .idle
+                    )
+                },
+                frameSize: plateFrame,
+                to: directory.appendingPathComponent("ring-\(name).png")
+            )
+        }
         let clicks: [(CGPoint, Double)] = [
             (CGPoint(x: 180, y: 50), 0), (CGPoint(x: 250, y: 80), 90), (CGPoint(x: 320, y: 45), 180),
         ]
