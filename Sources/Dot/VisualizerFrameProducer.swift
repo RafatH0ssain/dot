@@ -184,6 +184,12 @@ final class VisualizerFrameProducer {
         )
     }
 
+    /// The meter as it was at the last frame, without its rings.
+    ///
+    /// A publication carries it beside the frame, whose rings complete it, so
+    /// a thread that takes a frame up goes on from the meter that drew it.
+    var meterScalars: VoiceMeter.State { meter.scalars }
+
     /// Marks a frame this producer made as the one committed last.
     ///
     /// Only scalars are kept besides the frame, which already holds the

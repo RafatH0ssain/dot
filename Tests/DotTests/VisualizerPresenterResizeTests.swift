@@ -192,7 +192,7 @@ final class VisualizerPresenterResizeTests: XCTestCase {
                 state.epoch = 1
             }
             XCTAssertTrue(worker.reconcile())
-            channel.statistics.beginTake()
+            channel.statistics.beginTake(take: initial.take)
 
             let reference = StoreCaptureLayer()
             reference.isGeometryFlipped = true
