@@ -6,14 +6,13 @@ import Foundation
 /// carries the endpoint of every service they configured, their shortcuts and
 /// the microphone book. A launch that cannot read it must not let the next save
 /// replace it with the defaults, so such a file is renamed, byte for byte, to a
-/// name beside it and only then do the defaults apply. The name is
+/// name beside it and only then do the defaults apply:
 ///
 ///     config-unreadable-20260101T120000Z.json
 ///
 /// The name carries the UTC second the move happened in, and the load says so
 /// on one `config.set_aside` line that names the new file and nothing of its
-/// contents.
-/// A file that cannot be moved stays where it is, is reported on one
+/// contents. A file that cannot be moved stays where it is, is reported on one
 /// `config.set_aside_failed` line with the `errno`, and is closed to every save
 /// of this run by ``ConfigWriteBarrier``.
 enum ConfigFile {
@@ -53,21 +52,7 @@ enum ConfigFile {
     ///   - log: the log the refusal is written to.
     /// - Returns: the stored configuration, or the defaults.
     static func load(from url: URL, log: Log) -> DotConfig {
-        guard let information = status(at: url) else { return .default }
-        guard information.st_mode & S_IFMT == S_IFREG else {
-            setAside(url, reason: .notRegular, tighten: false, log: log)
-            return .default
-        }
-        let size = Int(information.st_size)
-        if size > DotConfig.maximumFileBytes {
-            log.warn("config.too_large", [
-                "path": .string(url.path),
-                "bytes": .int(size),
-            ])
-            setAside(url, reason: .tooLarge, tighten: true, log: log)
-            return .default
-        }
-        guard let data = try? Data(contentsOf: url) else { return .default }
+        guard let data = read(from: url, log: log) else { return .default }
         // A file an older build wrote is still `0644`, and it names every
         // endpoint the app talks to. Reading it is the moment to restrict it.
         SecureFile.tighten(url)
@@ -81,6 +66,97 @@ enum ConfigFile {
             setAside(url, reason: .decodeFailed, tighten: true, log: log)
             return .default
         }
+    }
+
+    /// The bytes of the configuration file, read through one descriptor.
+    ///
+    /// One descriptor is opened, `fstat` on it is what decides, and the bytes
+    /// are read from that same descriptor: what was checked is what is read.
+    /// The descriptor is opened `O_NONBLOCK | O_CLOEXEC`, so a FIFO or a device
+    /// at the path answers `fstat` without waiting for a writer and nothing
+    /// Dot starts inherits the descriptor. The symbolic link is followed on
+    /// purpose: a configuration a person keeps in a dotfiles repository is a
+    /// link, and it keeps working.
+    ///
+    /// `fstat` must report a regular file: anything else is set aside as
+    /// `not_regular` without a byte being read. A regular file is read in
+    /// chunks until end of file or until more than
+    /// ``DotConfig/maximumFileBytes`` bytes have arrived, whichever comes
+    /// first, so a file that grows after the check is refused as `too_large`
+    /// instead of being loaded into memory.
+    ///
+    /// - Parameters:
+    ///   - url: the file to read.
+    ///   - log: the log a refusal is written to.
+    /// - Returns: the bytes, or `nil` when there is nothing this build can read.
+    private static func read(from url: URL, log: Log) -> Data? {
+        let descriptor = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC)
+        guard descriptor >= 0 else {
+            // No file at all is the first launch, not a refusal.
+            let failure = errno
+            guard failure != ENOENT else { return nil }
+            log.warn("config.unreadable", [
+                "path": .string(url.path),
+                "errno": .int(Int(failure)),
+            ])
+            return nil
+        }
+        defer { close(descriptor) }
+        var information = stat()
+        guard fstat(descriptor, &information) == 0 else {
+            log.warn("config.unreadable", [
+                "path": .string(url.path),
+                "errno": .int(Int(errno)),
+            ])
+            return nil
+        }
+        guard information.st_mode & S_IFMT == S_IFREG else {
+            setAside(url, reason: .notRegular, tighten: false, log: log)
+            return nil
+        }
+        let cap = DotConfig.maximumFileBytes
+        // A file already past the ceiling when it is first looked at is
+        // refused without reading any of it.
+        if Int(information.st_size) > cap {
+            log.warn("config.too_large", [
+                "path": .string(url.path),
+                "bytes": .int(Int(information.st_size)),
+            ])
+            setAside(url, reason: .tooLarge, tighten: true, log: log)
+            return nil
+        }
+        var data = Data()
+        data.reserveCapacity(min(Int(information.st_size), cap) + 1)
+        var buffer = [UInt8](repeating: 0, count: 64 * 1024)
+        var total = 0
+        while total <= cap {
+            let wanted = min(buffer.count, cap + 1 - total)
+            let got = Darwin.read(descriptor, &buffer, wanted)
+            if got > 0 {
+                data.append(contentsOf: buffer[0..<got])
+                total += got
+                continue
+            }
+            if got == 0 { break }
+            guard errno == EINTR else {
+                log.warn("config.unreadable", [
+                    "path": .string(url.path),
+                    "errno": .int(Int(errno)),
+                ])
+                return nil
+            }
+        }
+        // The ceiling is checked on the bytes that actually arrived, so a file
+        // that grew after `fstat` is refused rather than loaded.
+        if total > cap {
+            log.warn("config.too_large", [
+                "path": .string(url.path),
+                "bytes": .int(total),
+            ])
+            setAside(url, reason: .tooLarge, tighten: true, log: log)
+            return nil
+        }
+        return data
     }
 
     /// Moves a file this launch could not read to a name beside it.
@@ -138,21 +214,6 @@ enum ConfigFile {
         return false
     }
 
-    /// What is at `url`, following a symbolic link.
-    ///
-    /// The link is followed on purpose: a configuration a person keeps in a
-    /// dotfiles repository is a link, and it keeps working. A link is also the
-    /// only thing set aside for a path that turns out to lead somewhere other
-    /// than a regular file; the file it points at is not Dot's to move.
-    ///
-    /// - Parameter url: the path to read.
-    /// - Returns: the status of what is there, or `nil` when nothing is.
-    private static func status(at url: URL) -> stat? {
-        var information = stat()
-        guard stat(url.path, &information) == 0 else { return nil }
-        return information
-    }
-
     /// The current UTC time as a set-aside name writes it.
     ///
     /// `strftime` rather than a formatter: the format is fixed and has no
@@ -166,7 +227,7 @@ enum ConfigFile {
         _ = gmtime_r(&seconds, &parts)
         var buffer = [CChar](repeating: 0, count: 32)
         _ = strftime(&buffer, buffer.count, "%Y%m%dT%H%M%SZ", &parts)
-        return String(cString: buffer)
+        return String(decoding: buffer.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }, as: UTF8.self)
     }
 }
 

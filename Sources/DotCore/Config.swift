@@ -667,9 +667,13 @@ public struct DotConfig: Codable, Sendable, Equatable {
     /// The largest configuration file Dot reads.
     ///
     /// A configuration is kilobytes. The ceiling is four megabytes, the same
-    /// as the largest answer the transport reads, and a file past it is
-    /// treated as unreadable rather than loaded into memory: the file is
-    /// checked by its size before a single byte of it is read.
+    /// as the largest answer the transport reads. What is checked is the file
+    /// behind one open descriptor, not the path: `fstat` on the descriptor must
+    /// report a regular file, and its size may not exceed the ceiling; the
+    /// bytes are then read from that same descriptor and the read stops one
+    /// byte past the ceiling. A file that grows after `fstat` is therefore
+    /// refused too, and no path is read at all before it is known to be a
+    /// regular file.
     public static let maximumFileBytes = 4 * 1024 * 1024
 
     /// Reads the configuration, falling back to the defaults.
