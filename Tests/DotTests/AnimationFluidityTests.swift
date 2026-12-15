@@ -593,7 +593,10 @@ final class AnimationFluidityTests: XCTestCase {
 
             var containers: [NSView] = []
             collectCachedContainers(in: host, result: &containers)
-            XCTAssertLessThanOrEqual(containers.count, 5, "tab \(tab) leaked duplicate cached containers: \(containers.count)")
+            XCTAssertLessThanOrEqual(
+                containers.count,
+                SettingsView.Page.sidebarPages.count,
+                "tab \(tab) leaked duplicate cached containers: \(containers.count)")
             let visibleCount = containers.filter { !$0.isHidden }.count
             XCTAssertLessThanOrEqual(visibleCount, 1, "tab \(tab) left \(visibleCount) cached containers visible simultaneously")
         }
