@@ -460,8 +460,9 @@ final class VisualizerPresenterCompositeTests: XCTestCase {
         return try XCTUnwrap(rig.channel.state.withLock { $0.publication?.frame })
     }
 
-    /// R5: at the first commit of an epoch the card shows the thread's frame
-    /// alone; while the island's thread is blocked the composites show only
+    /// R5: at the first commit of an epoch both layers are shown, and once the
+    /// display reports a frame of it on screen the card shows the thread's
+    /// frame alone; while the island's thread is blocked the composites show only
     /// the thread's frames moving; a pause shows the island's layer and no
     /// stale Metal frame, and a resume shows none until its first commit.
     func testTheLayersSwitchAtTheFirstCommitAndBackOnAPause() throws {
@@ -488,8 +489,19 @@ final class VisualizerPresenterCompositeTests: XCTestCase {
         let presentedRoot = try XCTUnwrap(rig.presented.window.contentView?.layer)
         let referenceRoot = try XCTUnwrap(rig.reference.window.contentView?.layer)
 
-        // First commit of the epoch.
+        // First commit of the epoch. Off every display no drawable is ever
+        // reported presented, so the display's report is made here: until it
+        // comes the island's layer stays shown under the Metal layer, which
+        // is shown so that its drawables can be presented at all.
         let first = try present(rig, index: preRoll)
+        XCTAssertFalse(rig.metalLayer.isHidden, "the Metal layer was hidden at its first commit")
+        XCTAssertFalse(
+            rig.presented.view.drawingLayer.isHidden,
+            "the island's layer was hidden before any frame of the thread was reported on screen"
+        )
+        XCTAssertTrue(rig.channel.notePresented(epoch: 2))
+        XCTAssertTrue(rig.worker.reconcile())
+        CATransaction.flush()
         draw(first, sink: rig.referenceSink, view: rig.reference.view)
         let atCommit = difference(
             try composite(presentedRoot, device: device, scale: rig.scale),
@@ -560,7 +572,11 @@ final class VisualizerPresenterCompositeTests: XCTestCase {
                 + " resumed vs island-only \(resumedDelta.maxDelta);"
                 + " switch transactions \(transactions.map { String(format: "%.3f", $0) })"
         )
-        XCTAssertEqual(atCommit.maxDelta, 0, "the first commit showed both layers")
+        XCTAssertEqual(
+            atCommit.maxDelta,
+            0,
+            "once the display reported the first commit's frame the card did not show the thread's frame alone"
+        )
         XCTAssertEqual(atCommit.alphaDiffers, 0)
         XCTAssertEqual(blocked, Array(repeating: 0, count: 2), "a blocked island showed its stale frame")
         XCTAssertEqual(islandShown, 0, "a later commit showed the island's layer")
