@@ -161,13 +161,8 @@ public enum ProviderModelCatalog {
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.timeoutInterval = 8
 
-            guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode)
-            else {
-                return []
-            }
-            return parseOpenAIModels(data: data, filterSubstring: "whisper")
+            guard let answer = await successfulAnswer(request, session: session) else { return [] }
+            return parseOpenAIModels(data: answer.data, filterSubstring: "whisper")
 
         case ProviderIdentifier.openAI:
             let base = baseURL ?? URL(string: "https://api.openai.com/v1")!
@@ -178,13 +173,8 @@ public enum ProviderModelCatalog {
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.timeoutInterval = 8
 
-            guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode)
-            else {
-                return []
-            }
-            return parseOpenAIModels(data: data, filterSubstring: "whisper")
+            guard let answer = await successfulAnswer(request, session: session) else { return [] }
+            return parseOpenAIModels(data: answer.data, filterSubstring: "whisper")
 
         case ProviderIdentifier.deepgram:
             let base = baseURL ?? DeepgramProvider.defaultBaseURL
@@ -195,13 +185,8 @@ public enum ProviderModelCatalog {
             request.setValue("application/json", forHTTPHeaderField: "Accept")
             request.timeoutInterval = 8
 
-            guard let (data, response) = try? await session.data(for: request),
-                  let http = response as? HTTPURLResponse,
-                  (200..<300).contains(http.statusCode)
-            else {
-                return []
-            }
-            return parseDeepgramModels(data: data)
+            guard let answer = await successfulAnswer(request, session: session) else { return [] }
+            return parseDeepgramModels(data: answer.data)
 
         case ProviderIdentifier.elevenLabs:
             let base = baseURL ?? ElevenLabsProvider.defaultBaseURL
@@ -213,10 +198,8 @@ public enum ProviderModelCatalog {
             request.timeoutInterval = 8
 
             var models: [AvailableModel] = []
-            if let (data, response) = try? await session.data(for: request),
-               let http = response as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode) {
-                models = parseElevenLabsModels(data: data)
+            if let answer = await successfulAnswer(request, session: session) {
+                models = parseElevenLabsModels(data: answer.data)
             }
             // The Scribe models ship with the app. A dictation-only key may
             // transcribe but not read the model list, and that refusal must not
@@ -239,10 +222,8 @@ public enum ProviderModelCatalog {
             request.timeoutInterval = 8
 
             var models: [AvailableModel] = []
-            if let (data, response) = try? await session.data(for: request),
-               let http = response as? HTTPURLResponse,
-               (200..<300).contains(http.statusCode) {
-                models = parseOpenAIModels(data: data, filterSubstring: "asr")
+            if let answer = await successfulAnswer(request, session: session) {
+                models = parseOpenAIModels(data: answer.data, filterSubstring: "asr")
             }
             // The one model this service offers is always presented: an endpoint
             // that is unreachable, or that lists nothing recognisable, must not
@@ -271,15 +252,31 @@ public enum ProviderModelCatalog {
                 request.setValue("application/json", forHTTPHeaderField: "Accept")
                 request.timeoutInterval = 8
 
-                if let (data, response) = try? await session.data(for: request),
-                   let http = response as? HTTPURLResponse,
-                   (200..<300).contains(http.statusCode) {
-                    let parsed = parseOpenAIModels(data: data, filterSubstring: nil)
+                if let answer = await successfulAnswer(request, session: session) {
+                    let parsed = parseOpenAIModels(data: answer.data, filterSubstring: nil)
                     if !parsed.isEmpty { return parsed }
                 }
             }
             return []
         }
+    }
+
+    /// The answer to a model list request, when the service accepted it.
+    ///
+    /// The request goes through ``HTTPTransport``: the answer is read under the
+    /// transport's ceiling, and a redirect that leaves the address the key was
+    /// meant for is refused. The key this call sends in `xi-api-key`,
+    /// `api-key` or `Authorization` is one `URLSession` would otherwise send
+    /// again to wherever a 3xx points.
+    private static func successfulAnswer(
+        _ request: URLRequest,
+        session: URLSession
+    ) async -> HTTPTransport.Answer? {
+        guard let answer = try? await HTTPTransport.send(request, session: session),
+              let http = answer.response as? HTTPURLResponse,
+              (200..<300).contains(http.statusCode)
+        else { return nil }
+        return answer
     }
 
     // MARK: - Format parsers

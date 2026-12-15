@@ -1290,6 +1290,10 @@ final class SingleInstanceBypassTests: XCTestCase {
         ))
     }
 
+    #if DEBUG
+    /// The trigger is a debug-build tool, and so is the bypass that lets it
+    /// drive the app: a release build has no trigger-enabled launch to
+    /// recognise, so this test only applies to the configuration that has it.
     func testDualTriggerBypassesCoordinator() {
         let key = DotMigration.legacyEnvironmentPrefix + "TEST_TRIGGER"
         XCTAssertTrue(SingleInstance.bypassesCoordinator(
@@ -1298,6 +1302,7 @@ final class SingleInstanceBypassTests: XCTestCase {
             hasXCTestClass: false
         ))
     }
+    #endif
 
     func testOneShotRenderModesBypassCoordinator() {
         let arguments = [
