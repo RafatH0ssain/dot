@@ -979,10 +979,11 @@ struct AboutVisitStatistics: Equatable, Sendable {
     static let intervalBinCount = 400
     /// The step the median interval is reported in, in milliseconds.
     ///
-    /// The median is the centre of a histogram bin, or the mean of two
-    /// adjacent centres, so it is always a whole number of these steps: the
-    /// centre of bin `i` is step `2i + 1`, and the mean of two adjacent
-    /// centres is the even step between them.
+    /// The median is the centre of the bin that holds the middle interval, or
+    /// the mean of the centres of the two bins that hold the two middle
+    /// intervals, so it is always a whole number of these steps: the centre of
+    /// bin `i` is step `2i + 1`, and the mean of the centres of bins `i` and
+    /// `j` is step `i + j + 1`.
     static let medianStepMS = intervalBinWidthMS / 2
     /// The largest median the histogram can report, in steps of
     /// `medianStepMS`: the centre of the last bin, which holds every interval
