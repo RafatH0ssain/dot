@@ -1,5 +1,6 @@
 import DotCore
 import Foundation
+import QuartzCore
 import os
 
 /// The visualizer's frames, measured where they reach the screen.
@@ -22,6 +23,16 @@ final class VisualizerPresenterStatistics: Sendable {
         let rasterP95: Double
         let rasterMax: Double
         let skipped: Int
+        /// How long after the take began the thread committed its first
+        /// drawable, in milliseconds, or -1 when it committed none.
+        let firstCommitMS: Double
+        /// How long after the take began the display first reported one of
+        /// the thread's frames on screen, in milliseconds, or -1 when it
+        /// reported none.
+        let firstPresentedMS: Double
+        /// How many frames the main thread drew while the thread's layer was
+        /// shown and its frames had not yet taken the card over.
+        let overlapFrames: Int
     }
 
     /// How many intervals and draw times a take keeps for its percentiles:
@@ -52,6 +63,12 @@ final class VisualizerPresenterStatistics: Sendable {
     /// take after take; a take only moves the cursors back.
     private struct Window: Sendable {
         var active = false
+        /// Which take this window measures. A frame or a report that arrives
+        /// for an earlier take is not counted here: a drawable of the take
+        /// before can still be in flight when the next take begins.
+        var take = 0
+        /// When the take began, on the media clock, for the two firsts below.
+        var startedAt: CFTimeInterval = 0
         var presented = 0
         var lastPresentedAt: CFTimeInterval?
         var intervals = [Double](repeating: 0, count: VisualizerPresenterStatistics.capacity)
@@ -64,6 +81,13 @@ final class VisualizerPresenterStatistics: Sendable {
         var rasterStored = 0
         var rasterMax = 0.0
         var skipped = 0
+        /// When the thread's first drawable was committed, if one was.
+        var firstCommitAt: CFTimeInterval?
+        /// When the display first reported one of its frames on screen, if it
+        /// ever did.
+        var firstPresentedAt: CFTimeInterval?
+        /// Frames the main thread drew under the thread's shown layer.
+        var overlapFrames = 0
 
         /// Starts over without letting go of the rings.
         mutating func reset(active: Bool) {
@@ -78,6 +102,9 @@ final class VisualizerPresenterStatistics: Sendable {
             rasterStored = 0
             rasterMax = 0
             skipped = 0
+            firstCommitAt = nil
+            firstPresentedAt = nil
+            overlapFrames = 0
         }
 
         /// The figures of the take so far. The stored values are copied out,
@@ -90,7 +117,11 @@ final class VisualizerPresenterStatistics: Sendable {
                 over25ms: over25ms,
                 rasters: Array(rasters[0..<rasterStored]),
                 rasterMax: rasterMax,
-                skipped: skipped
+                skipped: skipped,
+                firstCommitAt: firstCommitAt,
+                firstPresentedAt: firstPresentedAt,
+                startedAt: startedAt,
+                overlapFrames: overlapFrames
             )
         }
     }
@@ -103,6 +134,10 @@ final class VisualizerPresenterStatistics: Sendable {
         let rasters: [Double]
         let rasterMax: Double
         let skipped: Int
+        let firstCommitAt: CFTimeInterval?
+        let firstPresentedAt: CFTimeInterval?
+        let startedAt: CFTimeInterval
+        let overlapFrames: Int
     }
 
     private let window = OSAllocatedUnfairLock(initialState: Window())
@@ -125,8 +160,38 @@ final class VisualizerPresenterStatistics: Sendable {
     }
 
     /// Starts a take's window.
-    func beginTake() {
-        window.withLock { $0.reset(active: true) }
+    ///
+    /// - Parameters:
+    ///   - now: when the take began, on the media clock.
+    ///   - take: which take the window measures; frames and reports that name
+    ///     another take are not counted in it.
+    func beginTake(now: CFTimeInterval = CACurrentMediaTime(), take: Int = 0) {
+        window.withLock {
+            $0.reset(active: true)
+            $0.startedAt = now
+            $0.take = take
+        }
+    }
+
+    /// Notes that the thread committed its first drawable of the take.
+    ///
+    /// - Parameters:
+    ///   - now: when it was committed, on the media clock.
+    ///   - take: the take the frame belongs to.
+    func recordCommit(now: CFTimeInterval = CACurrentMediaTime(), take: Int = 0) {
+        window.withLock { window in
+            guard window.active, window.take == take, window.firstCommitAt == nil else { return }
+            window.firstCommitAt = now
+        }
+    }
+
+    /// Records one frame the main thread drew while the thread's layer was
+    /// shown and had not yet taken the card over.
+    func recordOverlap() {
+        window.withLock { window in
+            guard window.active else { return }
+            window.overlapFrames += 1
+        }
     }
 
     /// Starts the next interval afresh, after the presenter was paused: the
@@ -137,12 +202,21 @@ final class VisualizerPresenterStatistics: Sendable {
 
     /// Records a frame the display reported on screen.
     ///
-    /// - Parameter time: the drawable's `presentedTime`, on the media clock.
-    func recordPresented(at time: CFTimeInterval) {
+    /// - Parameters:
+    ///   - time: the drawable's `presentedTime`, on the media clock.
+    ///   - reportedAt: when the report arrived, on the media clock, for the
+    ///     take's first report.
+    ///   - take: the take the frame belongs to.
+    func recordPresented(
+        at time: CFTimeInterval,
+        reportedAt: CFTimeInterval = CACurrentMediaTime(),
+        take: Int = 0
+    ) {
         guard time > 0 else { return }
         Self.presentedCounter.withLock { $0 += 1 }
         window.withLock { window in
-            guard window.active else { return }
+            guard window.active, window.take == take else { return }
+            if window.firstPresentedAt == nil { window.firstPresentedAt = reportedAt }
             window.presented += 1
             if let last = window.lastPresentedAt, time > last {
                 let interval = (time - last) * 1000
@@ -205,6 +279,9 @@ final class VisualizerPresenterStatistics: Sendable {
             "raster_p95_ms": .double(summary.rasterP95),
             "raster_max_ms": .double(summary.rasterMax),
             "skipped": .int(summary.skipped),
+            "first_commit_ms": .double(summary.firstCommitMS),
+            "first_presented_ms": .double(summary.firstPresentedMS),
+            "overlap_frames": .int(summary.overlapFrames),
         ])
         return summary
     }
@@ -218,7 +295,10 @@ final class VisualizerPresenterStatistics: Sendable {
             over25ms: snapshot.over25ms,
             rasterP95: HUDFrameStatistics.percentile(snapshot.rasters, 0.95),
             rasterMax: snapshot.rasterMax,
-            skipped: snapshot.skipped
+            skipped: snapshot.skipped,
+            firstCommitMS: snapshot.firstCommitAt.map { ($0 - snapshot.startedAt) * 1000 } ?? -1,
+            firstPresentedMS: snapshot.firstPresentedAt.map { ($0 - snapshot.startedAt) * 1000 } ?? -1,
+            overlapFrames: snapshot.overlapFrames
         )
     }
 }
