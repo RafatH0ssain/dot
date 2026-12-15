@@ -335,6 +335,19 @@ final class AboutMotionStore {
         syncTickDemand()
     }
 
+    /// The plate's view was dismantled with the view graph.
+    ///
+    /// The presentation ends in this call, through the store's own state, so
+    /// the ticker stops with it. The icons go back to rest after the
+    /// dismantle returns: see `dismantleIcons`.
+    func dismantlePresentation() {
+        guard presented else { return }
+        presented = false
+        dismantleIcons()
+        endVisit(reason: .detached)
+        syncTickDemand()
+    }
+
     /// One display frame. The statistics read the frame's own time.
     func frameTick() {
         guard wantsTicks else {
@@ -552,7 +565,7 @@ final class AboutMotionStore {
             DotScrollInteraction.removeObserver(scrollObserver)
             self.scrollObserver = nil
         }
-        stopAllIcons()
+        dismantleIcons()
         loop?.cancel()
         loop = nil
         cancelEntranceToken()

@@ -1454,14 +1454,19 @@ final class AboutLiveTests: XCTestCase {
         return condition()
     }
 
-    /// The plate's ticker inside a view tree.
-    private func plateTicker(in view: NSView?) -> AboutPlateTicker? {
+    /// The plate's click view inside a view tree.
+    private func plateView(in view: NSView?) -> AboutPlateClickView? {
         guard let view else { return nil }
-        if let plate = view as? AboutPlateClickView { return plate.ticker }
+        if let plate = view as? AboutPlateClickView { return plate }
         for sub in view.subviews {
-            if let found = plateTicker(in: sub) { return found }
+            if let found = plateView(in: sub) { return found }
         }
         return nil
+    }
+
+    /// The plate's ticker inside a view tree.
+    private func plateTicker(in view: NSView?) -> AboutPlateTicker? {
+        plateView(in: view)?.ticker
     }
 
     /// The page on the production clock and wake timers, in an off-screen
@@ -1635,6 +1640,75 @@ final class AboutLiveTests: XCTestCase {
         XCTAssertEqual(live.probe.iconSamples, samples, "showing the page replayed a story")
         XCTAssertEqual(store.tick, ticks, "showing the page restarted the plate")
         XCTAssertFalse(icon.drawingParts, "the shown page drew moving parts")
+    }
+
+    /// SwiftUI can dismantle the plate's click bridge while it invalidates the
+    /// graph. The presentation ends inside the call, through the store's own
+    /// state, so the ticker stops with it and no tick arrives afterwards. The
+    /// icon's observed state is left to the next main-actor turn, so the
+    /// dismantle itself writes none of it, and the icons are at rest once the
+    /// write lands.
+    func testTheClickBridgesDismantleStopsTheTicksAndRestsTheIconsAfterwards() throws {
+        let live = try makeTickingLive()
+        defer { live.window.close() }
+        let store = try XCTUnwrap(live.probe.store)
+        let icon = try XCTUnwrap(store.iconState(0))
+        let ticker = try XCTUnwrap(plateTicker(in: live.hosting), "the plate has no ticker")
+        let plate = try XCTUnwrap(plateView(in: live.hosting), "the plate has no click view")
+
+        live.probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(wait(until: { icon.drawingParts }, seconds: 2), "the dwell did not start the story")
+        XCTAssertTrue(wait(until: { store.tick > 0 }, seconds: 1), "the story did not tick")
+        XCTAssertTrue(ticker.isRunning, "the story did not run the plate's ticker")
+
+        AboutPlateClickSurface.dismantleNSView(plate, coordinator: ())
+
+        XCTAssertFalse(store.presented, "the dismantled plate still reads as presented")
+        XCTAssertFalse(store.iconDemand, "the dismantled plate kept the icons' frame demand")
+        XCTAssertFalse(store.wantsTicks, "the dismantled plate still wants ticks")
+        XCTAssertTrue(wait(until: { !ticker.isRunning }, seconds: 0.5), "the ticker kept running after the dismantle")
+        XCTAssertTrue(icon.drawingParts, "the dismantle wrote the icon's observed state")
+        let ticks = store.tick
+        let samples = live.probe.iconSamples
+        XCTAssertTrue(wait(until: { !icon.drawingParts }, seconds: 1), "the deferred write never arrived")
+        XCTAssertEqual(icon.timeline.pose(at: AboutTimebase.now()), .rest, "the dismantled icon was not at rest")
+        pump(30)
+        print("ICON-DISMANTLE click ticks \(store.tick - ticks) samples \(live.probe.iconSamples - samples)")
+        XCTAssertEqual(store.tick, ticks, "the plate ticked after the dismantle")
+        XCTAssertEqual(live.probe.iconSamples, samples, "the icon was drawn after the dismantle")
+    }
+
+    /// The bridge the page keeps by reference is dismantled the same way: the
+    /// page ends inside the call, no tick arrives after it, and the icons go
+    /// home on the write that follows it.
+    func testTheHostBridgesDismantleStopsTheTicksAndRestsTheIconsAfterwards() throws {
+        let live = try makeTickingLive()
+        defer { live.window.close() }
+        let store = try XCTUnwrap(live.probe.store)
+        let icon = try XCTUnwrap(store.iconState(0))
+        let ticker = try XCTUnwrap(plateTicker(in: live.hosting), "the plate has no ticker")
+        let presence = try XCTUnwrap(findPresenceView(in: live.hosting), "no bridge view")
+
+        live.probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(wait(until: { icon.drawingParts }, seconds: 2), "the dwell did not start the story")
+        XCTAssertTrue(wait(until: { store.tick > 0 }, seconds: 1), "the story did not tick")
+        XCTAssertTrue(ticker.isRunning, "the story did not run the plate's ticker")
+
+        AboutHostWindow.dismantleNSView(presence, coordinator: ())
+
+        XCTAssertNil(store.loop, "the dismantle left the loop running")
+        XCTAssertFalse(store.iconDemand, "the dismantled page kept the icons' frame demand")
+        XCTAssertFalse(store.wantsTicks, "the dismantled page still wants ticks")
+        XCTAssertTrue(wait(until: { !ticker.isRunning }, seconds: 0.5), "the ticker kept running after the dismantle")
+        XCTAssertTrue(icon.drawingParts, "the dismantle wrote the icon's observed state")
+        let ticks = store.tick
+        let samples = live.probe.iconSamples
+        XCTAssertTrue(wait(until: { !icon.drawingParts }, seconds: 1), "the deferred write never arrived")
+        XCTAssertEqual(icon.timeline.pose(at: AboutTimebase.now()), .rest, "the dismantled icon was not at rest")
+        pump(30)
+        print("ICON-DISMANTLE host ticks \(store.tick - ticks) samples \(live.probe.iconSamples - samples)")
+        XCTAssertEqual(store.tick, ticks, "the plate ticked after the dismantle")
+        XCTAssertEqual(live.probe.iconSamples, samples, "the icon was drawn after the dismantle")
     }
 
     /// Parked, the disc has no leaf in the tree: a ripple animates the plate

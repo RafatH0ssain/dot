@@ -357,7 +357,14 @@ final class AboutPlateClickView: NSView {
         // clearing it here would stop the ticker of the visible plate.
         if let previous,
            previous.tickDemandOwner == nil || previous.tickDemandOwner == ticker.demandOwner {
-            previous.setPresented(false, reason: .detached)
+            if store == nil {
+                // The bridge is dismantled with the view graph: the ticker
+                // stops at once, and the icons' observed state goes back to
+                // rest after the dismantle returns.
+                previous.dismantlePresentation()
+            } else {
+                previous.setPresented(false, reason: .detached)
+            }
         }
         self.store = store
         ticker.bind(store)

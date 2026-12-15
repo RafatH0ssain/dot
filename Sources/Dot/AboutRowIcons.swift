@@ -1002,11 +1002,14 @@ struct AboutIconTimeline: Equatable, Sendable {
     }
 }
 
-/// One row icon's timeline, observed only by that icon's leaf.
+/// One row icon's timeline, drawn only by that icon's leaf.
 @Observable
 @MainActor
 final class AboutIconState {
-    private(set) var timeline: AboutIconTimeline
+    /// The icon's phase and wake. The leaf reads it to draw a moving frame,
+    /// but does not observe it: its redraws come from `drawingParts` and the
+    /// plate's shared tick, so a phase write does not invalidate the row.
+    @ObservationIgnored private(set) var timeline: AboutIconTimeline
     /// Whether the leaf draws moving parts; flips only at a phase change, so
     /// the leaf is invalidated twice per play.
     private(set) var drawingParts = false
@@ -1055,6 +1058,35 @@ extension AboutMotionStore {
             var timeline = state.timeline
             timeline.stop()
             apply(timeline, to: state, at: time)
+        }
+    }
+
+    /// Puts every icon back at rest for a store that is being dismantled with
+    /// the view graph.
+    ///
+    /// The wake is cancelled and the frame demand given back in this call, so
+    /// the ticker stops at once through the store's own state. The timelines
+    /// and drawing flags, which the icon leaves observe, are written after
+    /// the dismantle returns: SwiftUI dismantles a bridge while it invalidates
+    /// the graph, and a write to observed state there is an exclusivity
+    /// violation on macOS 26. Both dismantle paths come through here, the
+    /// plate's click view losing its store and the store detaching from its
+    /// host.
+    func dismantleIcons() {
+        let time = now()
+        var stopped: [(state: AboutIconState, timeline: AboutIconTimeline)] = []
+        for state in iconStates {
+            var timeline = state.timeline
+            timeline.stop()
+            if let token = state.token {
+                iconScheduler.cancel(token)
+                state.token = nil
+            }
+            stopped.append((state, timeline))
+        }
+        setIconDemand(false)
+        Task { @MainActor in
+            for (state, timeline) in stopped { state.set(timeline, at: time) }
         }
     }
 
