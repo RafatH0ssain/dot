@@ -2197,10 +2197,14 @@ enum AboutMotion {
         /// Hands every lit dot of the frame to `body`, in lattice order, without
         /// collecting them: the canvas draws straight from here, so a frame
         /// builds no array of dots.
+        ///
+        /// A frame that already read the companion pose passes it in, so the
+        /// clip, the hole and the dots all read one pose.
         static func forEachDot(
             input: AboutMotionInput,
             plateSize: CGSize,
             knockoutFrames: [String: CGRect],
+            pose givenPose: AboutCompanionPose? = nil,
             _ body: (AboutMatrixDot) -> Void
         ) {
             // Under Reduce Motion only a click's still tint lights the lattice.
@@ -2212,7 +2216,7 @@ enum AboutMotion {
                 ? knockoutWeights(plateSize: plateSize, frames: frames)
                 : nil
             let field = Field(input: input, plateSize: plateSize, frames: frames, weights: weights)
-            let pose = AboutMotion.companionPose(input: input, plateSize: plateSize)
+            let pose = givenPose ?? AboutMotion.companionPose(input: input, plateSize: plateSize)
             let hole = Hole(pose)
             // Under the porcelain face the dots are knocked out and come back
             // as the face clears. Once it has cleared they are in the model

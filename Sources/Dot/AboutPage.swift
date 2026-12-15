@@ -2081,23 +2081,25 @@ private struct AboutMatrixLeaf: View {
         let buckets = buckets
         return Canvas { context, size in
             let start = CFAbsoluteTimeGetCurrent()
+            // The frame has one pose: the clip, the lattice's hole and the
+            // dots this frame skips are all read from it, so the dot and the
+            // hole are one shape in one frame.
+            let pose = AboutMotion.companionPose(input: input, plateSize: size)
             // Away from its corner the disc is white in a difference blend
             // above the plate, so it inverts the plate's own pixels. Nothing
             // this leaf draws may sit under it: the lattice, the sheen and the
             // packet are clipped out of the disc's ellipse, taken from the
-            // same pose the companion leaf draws, so the dot and the hole are
-            // one shape in one frame. The plate and its text are below the
-            // blend and still invert inside the dot.
+            // same pose the companion leaf draws. The plate and its text are
+            // below the blend and still invert inside the dot.
             var plate = context
             if input.companion != nil, !input.reduceMotion {
-                let pose = AboutMotion.companionPose(input: input, plateSize: size)
                 plate.clip(
                     to: AboutMatrixLeaf.outside(pose, size: size),
                     style: FillStyle(eoFill: true, antialiased: true)
                 )
             }
             drawGrazingSheen(&plate, size: size, input: input)
-            drawDots(&plate, input: input, size: size, buckets: buckets)
+            drawDots(&plate, input: input, size: size, buckets: buckets, pose: pose)
             drawPacket(&plate, size: size, opacity: AboutMotion.Matrix.packetOpacity(input))
             // Parked, the porcelain disc is part of the plate. Once it has
             // left, the companion leaf draws it over the white dot instead.
@@ -2108,13 +2110,57 @@ private struct AboutMatrixLeaf: View {
         }
     }
 
+    /// The plate's own rectangle, built once per size: the away clip cuts the
+    /// disc's ellipse out of it every frame.
+    private static let plateRects = OSAllocatedUnfairLock<(size: CGSize, path: Path)?>(initialState: nil)
+
+    private static func plateRect(_ size: CGSize) -> Path {
+        if let cached = plateRects.withLock({ $0 }), cached.size == size { return cached.path }
+        let path = Path(CGRect(origin: .zero, size: size))
+        plateRects.withLock { $0 = (size, path) }
+        return path
+    }
+
     /// The plate's rectangle with the disc's ellipse cut out of it, as an
     /// even-odd path: the matrix leaf draws only outside the disc while the
     /// dot is away, with the clip's own antialiased edge.
     private static func outside(_ pose: AboutCompanionPose, size: CGSize) -> Path {
-        var path = Path(CGRect(origin: .zero, size: size))
+        var path = plateRect(size)
         path.addPath(Path(pose.cgPath))
         return path
+    }
+
+    /// The away dot's ellipse as a cheap test for a lattice dot that lies
+    /// wholly inside it, with the trigonometry done once per frame.
+    private struct AwayEllipse {
+        let x: Double
+        let y: Double
+        let cosine: Double
+        let sine: Double
+        let inverseMajor: Double
+        let inverseMinor: Double
+
+        init(_ pose: AboutCompanionPose) {
+            x = Double(pose.centre.x)
+            y = Double(pose.centre.y)
+            cosine = cos(Double(pose.angle))
+            sine = sin(Double(pose.angle))
+            let a = Double(pose.majorAxis) / 2
+            let b = Double(pose.minorAxis) / 2
+            inverseMajor = a > 0 ? 1 / (a * a) : 0
+            inverseMinor = b > 0 ? 1 / (b * b) : 0
+        }
+
+        /// Whether a disc of `radius` at `centre` lies wholly inside the
+        /// ellipse: adding the radius to each projection bounds the whole
+        /// circle. The clip hides such a dot anyway, so the frame skips it.
+        func holds(_ centre: CGPoint, radius: Double) -> Bool {
+            let dx = Double(centre.x) - x
+            let dy = Double(centre.y) - y
+            let u = abs(dx * cosine + dy * sine) + radius
+            let v = abs(-dx * sine + dy * cosine) + radius
+            return u * u * inverseMajor + v * v * inverseMinor <= 1
+        }
     }
 
     private func drawGrazingSheen(
@@ -2155,17 +2201,29 @@ private struct AboutMatrixLeaf: View {
     /// The bucket slots are the leaf's own and are emptied each frame; only a
     /// bucket that receives a dot allocates a path. The dots are drawn as the
     /// lattice yields them, so no array of dots is built.
+    ///
+    /// Away from its corner the leaf clips the dots out of the disc's ellipse,
+    /// so a dot whose whole circle lies inside that ellipse is not bucketed.
     private func drawDots(
         _ context: inout GraphicsContext,
         input: AboutMotionInput,
         size: CGSize,
-        buckets: AboutDotBuckets
+        buckets: AboutDotBuckets,
+        pose: AboutCompanionPose
     ) {
         let top = AboutDotBuckets.count - 1
         for bucket in 0...top { buckets.paths[bucket] = nil }
-        AboutMotion.Matrix.forEachDot(input: input, plateSize: size, knockoutFrames: frames) { dot in
+        let away = input.companion != nil && !input.reduceMotion ? AwayEllipse(pose) : nil
+        AboutMotion.Matrix.forEachDot(
+            input: input,
+            plateSize: size,
+            knockoutFrames: frames,
+            pose: pose
+        ) { dot in
             let radius = max(0, dot.radius)
             guard radius > 0 else { return }
+            let centre = CGPoint(x: dot.x + dot.offsetX, y: dot.y + dot.offsetY)
+            if let away, away.holds(centre, radius: Double(radius)) { return }
             let level = min(1, max(0, dot.opacity / AboutMotion.Matrix.maxDotOpacity))
             let bucket = min(top, Int((level * Double(top)).rounded()))
             let path: CGMutablePath
@@ -2176,8 +2234,8 @@ private struct AboutMatrixLeaf: View {
                 buckets.paths[bucket] = path
             }
             path.addEllipse(in: CGRect(
-                x: dot.x + dot.offsetX - radius,
-                y: dot.y + dot.offsetY - radius,
+                x: centre.x - radius,
+                y: centre.y - radius,
                 width: radius * 2,
                 height: radius * 2
             ))

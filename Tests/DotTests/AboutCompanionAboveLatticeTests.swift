@@ -103,6 +103,78 @@ final class AboutCompanionAboveLatticeTests: XCTestCase {
         XCTAssertGreaterThan(lit.lit, 1, "the ripple drew no dot outside the dot, so the frame proves nothing")
     }
 
+    // MARK: A dot in motion
+
+    /// A dot carried fast along a diagonal, its ellipse stretched along its
+    /// velocity and turned with it: the lattice under it is hidden just the
+    /// same, across the whole stretched face.
+    func testTheMovingStretchedAwayDotHidesTheLatticeUnderIt() throws {
+        FontFixture.register()
+        let layout = try frames()
+        let point = try plainLatticePoint(layout)
+        let plate = plateSize(layout)
+        let input = movingAwayInput(centre: point, pointer: point)
+
+        let away = Pixels(try UIPreview.aboutMotionBitmap(input: input, size: pageSize))
+        let pose = AboutMotion.companionPose(input: input, plateSize: plate)
+        let face = try plateFace()
+
+        print(String(
+            format: "DOT-MOVING stretch %.3f angle %.3f major %.1f minor %.1f",
+            pose.stretch, pose.angle, pose.majorAxis, pose.minorAxis
+        ))
+        XCTAssertGreaterThan(pose.stretch, 1.1, "the dot is not stretched along its velocity")
+        XCTAssertNotEqual(pose.angle, 0, accuracy: 0.01, "the dot is not turned with its velocity")
+
+        let inside = insideDot(away, pose: pose)
+        print(String(
+            format: "DOT-MOVING-LATTICE centre %.1f %.1f face %.2f %.2f %.2f luminance sd %.3f over %d px, want %.2f %.2f %.2f",
+            point.x, point.y, inside.mean.r, inside.mean.g, inside.mean.b,
+            inside.deviation, inside.count, face.inverted.r, face.inverted.g, face.inverted.b
+        ))
+        XCTAssertEqual(inside.deviation, 0, accuracy: tolerance, "the lattice shows inside the moving dot")
+        XCTAssertEqual(inside.mean.r, face.inverted.r, accuracy: tolerance, "the dot's face is not the inverted plate")
+        XCTAssertEqual(inside.mean.g, face.inverted.g, accuracy: tolerance, "the dot's face is not the inverted plate")
+        XCTAssertEqual(inside.mean.b, face.inverted.b, accuracy: tolerance, "the dot's face is not the inverted plate")
+
+        let lit = try litDots(away, input: input, plate: plate, pose: pose, knockout: layout, from: 18, to: 40)
+        print("DOT-MOVING lit dots: \(lit.lit) on the frame around the dot, \(lit.covered) the dot covers")
+        XCTAssertGreaterThan(lit.covered, 3, "the pointer lit no dot under the dot, so the frame proves nothing")
+        XCTAssertGreaterThan(lit.lit, 3, "no dot was drawn around the dot, so the frame proves nothing")
+    }
+
+    /// The moving dot's edge: the ring just inside the ellipse reads as the
+    /// dot's own fill, so no dark ring runs where the clip meets the lattice.
+    func testTheMovingStretchedAwayDotHasNoDarkRing() throws {
+        FontFixture.register()
+        let layout = try frames()
+        let point = try plainLatticePoint(layout)
+        let plate = plateSize(layout)
+        let input = movingAwayInput(centre: point, pointer: point)
+
+        let away = Pixels(try UIPreview.aboutMotionBitmap(input: input, size: pageSize))
+        let pose = AboutMotion.companionPose(input: input, plateSize: plate)
+        let face = try plateFace()
+
+        let fill = insideDot(away, pose: pose, inset: 0, from: 0, to: 0.5)
+        let ring = insideDot(away, pose: pose, inset: 0, from: 0.75, to: 0.92)
+        print(String(
+            format: "DOT-MOVING-RING fill %.2f %.2f %.2f sd %.3f over %d px; ring %.2f %.2f %.2f sd %.3f over %d px; want %.2f %.2f %.2f",
+            fill.mean.r, fill.mean.g, fill.mean.b, fill.deviation, fill.count,
+            ring.mean.r, ring.mean.g, ring.mean.b, ring.deviation, ring.count,
+            face.inverted.r, face.inverted.g, face.inverted.b
+        ))
+        XCTAssertGreaterThan(ring.count, 100, "the ring sampled too few pixels")
+        XCTAssertGreaterThan(fill.count, 100, "the fill sampled too few pixels")
+        XCTAssertEqual(ring.deviation, 0, accuracy: tolerance, "the edge ring is not flat")
+        XCTAssertEqual(ring.mean.r, fill.mean.r, accuracy: tolerance, "a dark ring runs along the dot's edge")
+        XCTAssertEqual(ring.mean.g, fill.mean.g, accuracy: tolerance, "a dark ring runs along the dot's edge")
+        XCTAssertEqual(ring.mean.b, fill.mean.b, accuracy: tolerance, "a dark ring runs along the dot's edge")
+        XCTAssertEqual(ring.mean.r, face.inverted.r, accuracy: tolerance, "the edge ring is not the inverted plate")
+        XCTAssertEqual(ring.mean.g, face.inverted.g, accuracy: tolerance, "the edge ring is not the inverted plate")
+        XCTAssertEqual(ring.mean.b, face.inverted.b, accuracy: tolerance, "the edge ring is not the inverted plate")
+    }
+
     /// The dot touches nothing outside its own ellipse: away from the disc the
     /// plate is the frame it is with the companion parked.
     func testTheAwayDotChangesNothingOutsideItsEllipse() throws {
@@ -340,6 +412,25 @@ final class AboutCompanionAboveLatticeTests: XCTestCase {
         )
     }
 
+    /// A dot carried fast along a diagonal: its ellipse is stretched along the
+    /// velocity, turned with it, and the spring has not settled.
+    private func movingAwayInput(
+        centre: CGPoint,
+        pointer: CGPoint? = nil,
+        velocity: CGVector = CGVector(dx: 460, dy: 380)
+    ) -> AboutMotionInput {
+        AboutMotionInput(
+            pointer: pointer,
+            companion: AboutCompanionState(
+                centre: centre,
+                velocity: velocity,
+                smoothedVelocity: velocity,
+                axis: atan2(velocity.dy, velocity.dx)
+            ),
+            companionSettled: false
+        )
+    }
+
     private struct Readings {
         var count = 0
         var mean = (r: 0.0, g: 0.0, b: 0.0)
@@ -347,10 +438,22 @@ final class AboutCompanionAboveLatticeTests: XCTestCase {
         var inverted = (r: 0.0, g: 0.0, b: 0.0)
     }
 
-    /// The dot's face measured two pixels inside its edge.
-    private func insideDot(_ pixels: Pixels, pose: AboutCompanionPose) -> Readings {
+    /// The dot's face, measured `inset` pixels inside the ellipse's edge and
+    /// between two ellipse-normalised radii (1 is the edge, 0 the centre).
+    /// The default is the whole face two pixels inside its edge.
+    private func insideDot(
+        _ pixels: Pixels,
+        pose: AboutCompanionPose,
+        inset: Double = 2,
+        from inner: Double = 0,
+        to outer: Double = 1
+    ) -> Readings {
+        let a = Double(pose.majorAxis) - inset
+        let b = Double(pose.minorAxis) - inset
+        guard a > 0, b > 0 else { return Readings() }
         let centre = (x: Double(pose.centre.x) * 2, y: Double(pose.centre.y) * 2)
-        let radius = Double(pose.minorAxis) - 2
+        let cosine = cos(Double(pose.angle))
+        let sine = sin(Double(pose.angle))
         var readings = Readings()
         var sum = (r: 0.0, g: 0.0, b: 0.0)
         var squares = 0.0
@@ -358,7 +461,10 @@ final class AboutCompanionAboveLatticeTests: XCTestCase {
             for px in 0..<pixels.width {
                 let dx = Double(px) - centre.x
                 let dy = Double(py) - centre.y
-                guard dx * dx + dy * dy <= radius * radius else { continue }
+                let u = dx * cosine + dy * sine
+                let v = -dx * sine + dy * cosine
+                let rho = (u * u / (a * a) + v * v / (b * b)).squareRoot()
+                guard rho <= outer, rho >= inner else { continue }
                 let colour = pixels[px, py]
                 sum.r += colour.r
                 sum.g += colour.g
