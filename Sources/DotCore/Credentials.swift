@@ -367,19 +367,73 @@ public final class CredentialBundleStore: @unchecked Sendable {
 
     /// Writes one key into the bundle.
     public func write(_ secret: String, providerID: String) throws {
+        try write(secret, providerID: providerID, endpointOrigin: nil)
+    }
+
+    /// Writes one key into the bundle and, when one is given, the origin it is
+    /// bound to, in the same Keychain write.
+    ///
+    /// Saving a key in Settings is an explicit act with the address on screen,
+    /// so the new key is bound to the address the configuration names then.
+    ///
+    /// - Parameters:
+    ///   - secret: the key.
+    ///   - providerID: the provider the key belongs to.
+    ///   - endpointOrigin: the stored spelling of the origin, when the key is
+    ///     bound as it is saved.
+    public func write(
+        _ secret: String,
+        providerID: String,
+        endpointOrigin: String?
+    ) throws {
         let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         transaction.lock()
         defer { transaction.unlock() }
-        try writeLocked(trimmed, providerID: providerID)
+        try writeLocked(trimmed, providerID: providerID, endpointOrigin: endpointOrigin)
     }
 
-    private func writeLocked(_ trimmed: String, providerID: String) throws {
+    private func writeLocked(
+        _ trimmed: String,
+        providerID: String,
+        endpointOrigin: String?
+    ) throws {
         // An explicit save is a new decision and may retry a refusal; it must
         // never bypass an unreadable bundle.
         try ensureLoadedLocked(allowRetry: true)
         var updated = snapshot().keys ?? [:]
         updated[providerID] = trimmed
+        if let endpointOrigin {
+            updated[CredentialEndpointBinding.reservedKey(for: providerID)] = endpointOrigin
+        }
+        try saveLocked(updated)
+    }
+
+    /// The origin the key of `providerID` is bound to, when it is bound.
+    ///
+    /// Answers from the copy the store already holds, like ``key(for:)`` does:
+    /// a store that has read the bundle answers without another Keychain read.
+    ///
+    /// - Parameter providerID: the provider whose binding is read.
+    /// - Returns: the stored origin spelling, or `nil` when the key is unbound.
+    public func endpointOrigin(for providerID: String) throws -> String? {
+        transaction.lock()
+        defer { transaction.unlock() }
+        try ensureLoadedLocked(allowRetry: false)
+        return snapshot().keys?[CredentialEndpointBinding.reservedKey(for: providerID)]
+    }
+
+    /// Binds the key of `providerID` to one origin.
+    ///
+    /// - Parameters:
+    ///   - origin: the stored spelling, `scheme://host:port`.
+    ///   - providerID: the provider whose key is bound.
+    public func setEndpointOrigin(_ origin: String, for providerID: String) throws {
+        transaction.lock()
+        defer { transaction.unlock() }
+        try ensureLoadedLocked(allowRetry: true)
+        var updated = snapshot().keys ?? [:]
+        updated[CredentialEndpointBinding.reservedKey(for: providerID)] = origin
         try saveLocked(updated)
     }
 
@@ -397,7 +451,11 @@ public final class CredentialBundleStore: @unchecked Sendable {
         try ensureLoadedLocked(allowRetry: true)
         try markMigratedLocked(for: providerID)
         var updated = snapshot().keys ?? [:]
-        if updated.removeValue(forKey: providerID) != nil {
+        let removedKey = updated.removeValue(forKey: providerID) != nil
+        let removedBinding = updated.removeValue(
+            forKey: CredentialEndpointBinding.reservedKey(for: providerID)
+        ) != nil
+        if removedKey || removedBinding {
             try saveLocked(updated)
         }
         deleteLegacyItemsLocked(for: providerID)
@@ -716,7 +774,17 @@ public final class CredentialBundleStore: @unchecked Sendable {
         } catch {
             throw CredentialError.unexpectedStatus(errSecParam)
         }
-        let generic = Data(updated.keys.sorted().joined(separator: ",").utf8)
+        // The attribute list names the providers that have a key. A binding is
+        // stored in the same map under a reserved key and is not a provider:
+        // listing it would make an attribute-only probe report an id no row,
+        // migration or check knows.
+        let generic = Data(
+            updated.keys
+                .filter { !CredentialEndpointBinding.isReservedKey($0) }
+                .sorted()
+                .joined(separator: ",")
+                .utf8
+        )
         let base: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -777,6 +845,34 @@ public enum CredentialStore {
     /// Writes a key into the bundle, off the main actor.
     public static func write(_ secret: String, providerID: String) async throws {
         try await bundle.writeAsync(secret, providerID: providerID)
+    }
+
+    /// Writes a key and the origin it is bound to, in one Keychain write.
+    ///
+    /// Saving a key in Settings is an explicit act with the address on screen.
+    ///
+    /// - Parameters:
+    ///   - secret: the key.
+    ///   - providerID: the provider the key belongs to.
+    ///   - endpoint: the address the provider sends to now. Its origin is
+    ///     stored beside the key.
+    public static func write(
+        _ secret: String,
+        providerID: String,
+        endpoint: URL
+    ) async throws {
+        guard let origin = EndpointOrigin(url: endpoint)?.description else {
+            try await write(secret, providerID: providerID)
+            return
+        }
+        try await Task.detached(priority: .userInitiated) {
+            try CredentialStore.bundle.write(secret, providerID: providerID, endpointOrigin: origin)
+        }.value
+    }
+
+    /// The stored origin the key of `providerID` is bound to, when it is bound.
+    public static func endpointOrigin(for providerID: String) throws -> String? {
+        try bundle.endpointOrigin(for: providerID)
     }
 
     /// Removes a key from the bundle, off the main actor.
