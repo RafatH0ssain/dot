@@ -20,6 +20,12 @@ enum DotMain {
         // binary refuses to start unless the launcher also passed the
         // explicit flag. This is checked before AppKit is even created, so
         // nothing can appear on screen.
+        //
+        // The trigger is a developer tool and exists only in a debug build. A
+        // release build ignores the variable instead of refusing to launch,
+        // so a variable set for every process (`launchctl setenv`) cannot stop
+        // Dot from starting.
+        #if DEBUG
         if DotMigration.environment("TEST_TRIGGER") != nil,
            !CommandLine.arguments.contains("--allow-test-trigger") {
             FileHandle.standardError.write(
@@ -27,6 +33,13 @@ enum DotMain {
             )
             exit(2)
         }
+        #else
+        if DotMigration.environment("TEST_TRIGGER") != nil {
+            FileHandle.standardError.write(
+                Data("Dot: ignoring DOT_TEST_TRIGGER; the test trigger is not part of a release build\n".utf8)
+            )
+        }
+        #endif
 
         let application = NSApplication.shared
 

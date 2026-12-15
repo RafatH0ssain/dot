@@ -45,8 +45,6 @@ done
 # The environment variables are named after the product. The old spelling is
 # still accepted so an existing shell snippet keeps working.
 DOT_CAPTURE_DIR="${DOT_CAPTURE_DIR:-${ION_CAPTURE_DIR:-}}"
-DOT_TEST_TRIGGER="${DOT_TEST_TRIGGER:-${ION_TEST_TRIGGER:-}}"
-DOT_ALLOW_TEST_TRIGGER="${DOT_ALLOW_TEST_TRIGGER:-${ION_ALLOW_TEST_TRIGGER:-0}}"
 
 log "installing $INSTALLED_APP"
 rm -rf -- "$INSTALLED_APP"
@@ -55,19 +53,9 @@ cp -R -- "$PROJECT_DIR/build/$APP_NAME.app" "$INSTALLED_APP"
 log "installing the LaunchAgent"
 mkdir -p -- "$HOME/Library/LaunchAgents" "$LOG_DIR"
 EXTRA_ENVIRONMENT=""
-EXTRA_ARGUMENTS=""
 if [ -n "${DOT_CAPTURE_DIR:-}" ]; then
   EXTRA_ENVIRONMENT="$EXTRA_ENVIRONMENT		<key>DOT_CAPTURE_DIR</key>
 		<string>$DOT_CAPTURE_DIR</string>
-"
-fi
-# The test trigger can start a recording without the user asking. It is only
-# installed when the person running the install asks for it explicitly.
-if [ -n "${DOT_TEST_TRIGGER:-}" ] && [ "${DOT_ALLOW_TEST_TRIGGER:-0}" = "1" ]; then
-  EXTRA_ENVIRONMENT="$EXTRA_ENVIRONMENT		<key>DOT_TEST_TRIGGER</key>
-		<string>$DOT_TEST_TRIGGER</string>
-"
-  EXTRA_ARGUMENTS="		<string>--allow-test-trigger</string>
 "
 fi
 cat > "$AGENT" <<PLIST
@@ -87,7 +75,7 @@ $EXTRA_ENVIRONMENT	</dict>
 	<key>ProgramArguments</key>
 	<array>
 		<string>$INSTALLED_APP/Contents/MacOS/Dot</string>
-$EXTRA_ARGUMENTS	</array>
+	</array>
 	<key>RunAtLoad</key>
 	<true/>
 	<key>StandardErrorPath</key>
