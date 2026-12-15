@@ -3012,9 +3012,15 @@ final class HUD {
     /// What is written is the position the person last gave the rail, not zero,
     /// and it is a position the rail itself held, so it is inside the document's
     /// travel already. The rail scrolls sideways only, so the vertical travel is
-    /// zero and the origin is written flat. A write the card is following as the
-    /// person's reveal is already the clip's origin, so a reveal's steps are left
-    /// alone.
+    /// zero and the origin is written flat.
+    ///
+    /// A reveal's steps are left alone only once the follower is armed: every
+    /// write is the person's then (see ``recordTheRailsOrigin(_:)``), so each
+    /// step has already set the position this writes and nothing is written.
+    /// While the follower is armed it takes the appearance's residue the same
+    /// way, so a revealed position can drift by the residue the arrival leaves
+    /// after the reveal starts. That is the follower's own limit, it predates
+    /// this write, and a write here cannot tell that residue from a step.
     ///
     /// Only the window's reach is written back. A clip further than that from
     /// the position is a position of its own and is left where it is, the same
