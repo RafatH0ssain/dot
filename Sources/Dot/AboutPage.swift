@@ -2106,7 +2106,7 @@ private struct AboutMatrixLeaf: View {
             // Parked, the porcelain disc is part of the plate. Once it has
             // left, the companion leaf draws it over the white dot instead.
             if input.reduceMotion || input.companion == nil {
-                AboutDiscDrawing.porcelain(&context, size: size, input: input, opacity: 1)
+                AboutDiscDrawing.porcelain(&context, size: size, input: input, opacity: 1, pose: pose)
             }
             onCanvasDraw?((CFAbsoluteTimeGetCurrent() - start) * 1000)
         }
@@ -2310,13 +2310,16 @@ enum AboutDiscDrawing {
     /// The sculpted porcelain resonator dome, drawn from the same pose as the
     /// lattice hole so the two stay locked together. Parked it is drawn
     /// exactly as it always was.
+    ///
+    /// The caller passes the frame's pose, so a frame reads the companion's
+    /// geometry once and the disc, the hole and the dot cannot disagree.
     static func porcelain(
         _ context: inout GraphicsContext,
         size: CGSize,
         input: AboutMotionInput,
-        opacity: Double
+        opacity: Double,
+        pose: AboutCompanionPose
     ) {
-        let pose = AboutMotion.companionPose(input: input, plateSize: size)
         guard opacity > 0.001 else { return }
         var disc = context
         if opacity < 1 { disc.opacity = opacity }
@@ -2456,27 +2459,54 @@ private struct AboutCompanionLeaf: View {
     /// The white dot at full strength under the porcelain face, which fades
     /// out over the first 24 points alone. Crossfading two half-opaque layers,
     /// one of them a difference, would pass through a grey disc.
+    ///
+    /// The leaf reads the frame's pose once, from the plate's size, and both
+    /// canvases and the porcelain dome take that one pose: the white dot and
+    /// the disc drawn over it cannot disagree.
     private func canvas(input: AboutMotionInput) -> some View {
         probe?.companionSamples += 1
-        return ZStack {
-            Canvas { context, size in
-                guard !input.reduceMotion, input.companion != nil else { return }
-                context.clip(to: Self.plateShape(size))
-                let pose = AboutMotion.companionPose(input: input, plateSize: size)
-                context.fill(Path(pose.cgPath), with: .color(.white))
-            }
-            .blendMode(AboutMeasurement.companionBlend)
-            Canvas { context, size in
-                guard !input.reduceMotion, input.companion != nil else { return }
-                context.clip(to: Self.plateShape(size))
-                let pose = AboutMotion.companionPose(input: input, plateSize: size)
-                AboutDiscDrawing.porcelain(&context, size: size, input: input, opacity: 1 - pose.inversion)
+        return GeometryReader { geometry in
+            let pose = AboutMotion.companionPose(input: input, plateSize: geometry.size)
+            ZStack {
+                Canvas { context, size in
+                    guard !input.reduceMotion, input.companion != nil else { return }
+                    context.clip(to: Self.plateShape(size))
+                    context.fill(Self.dotPath(pose), with: .color(.white))
+                }
+                .blendMode(AboutMeasurement.companionBlend)
+                Canvas { context, size in
+                    guard !input.reduceMotion, input.companion != nil else { return }
+                    context.clip(to: Self.plateShape(size))
+                    AboutDiscDrawing.porcelain(
+                        &context,
+                        size: size,
+                        input: input,
+                        opacity: 1 - pose.inversion,
+                        pose: pose
+                    )
+                }
             }
         }
     }
 
-    /// The plate's outline. The canvases clip to it themselves, so the
-    /// blended view itself carries no clip modifier.
+    /// The dot's ellipse as one lazily built path: the pose's axes and angle
+    /// under `Path(ellipseIn:)`, applied in place. One allocation a frame
+    /// against the two of a CGPath and a `Path(cgPath:)` copy.
+    private static func dotPath(_ pose: AboutCompanionPose) -> Path {
+        let halfMajor = pose.majorAxis / 2
+        let halfMinor = pose.minorAxis / 2
+        return Path(ellipseIn: CGRect(
+            x: -halfMajor,
+            y: -halfMinor,
+            width: halfMajor * 2,
+            height: halfMinor * 2
+        ))
+        .applying(
+            CGAffineTransform(translationX: pose.centre.x, y: pose.centre.y)
+                .rotated(by: pose.angle)
+        )
+    }
+
     /// The plate's outline, built once per size: both companion canvases
     /// clip to it on every frame.
     private static let plateShapes = OSAllocatedUnfairLock<(size: CGSize, path: Path)?>(initialState: nil)
