@@ -611,6 +611,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem.tearDown()
         heartbeat.stop()
         FrameDropMonitor.shared.stop()
+        // A visit still open writes its line on the log's own queue, and
+        // AppKit posts its termination notice only after this method returns,
+        // when the flush below has already run.
+        NotificationCenter.default.post(name: .dotWillTerminate, object: self)
         Log.shared.info("app.stopped")
         HistoryStore.flush()
         // The lines are written on a queue of their own, and this is the last
