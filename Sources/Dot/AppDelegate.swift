@@ -368,6 +368,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The explanation and the read it started. A second keyed press is a no-op
     /// until this action has finished.
     private var credentialAccessBusy = false
+    /// A press's endpoint confirmation, from the moment the press hands it to
+    /// its task until the answer arrives. A press made while one waits is
+    /// ignored, so no second alert stacks on the first.
+    private var endpointPressBusy = false
+    /// Whether an endpoint confirmation is on screen, or a press is about to
+    /// put one there. The stop and cancel paths never read this.
+    private var endpointConfirmationPending: Bool {
+        endpointPressBusy || endpoints.control.hasPendingQuestion
+    }
     private var credentialReadObserver: NotificationObserverBox?
     /// What the launch correction did, so a key that arrives later in the same
     /// launch can still move the app onto the service that key belongs to.
@@ -1320,12 +1329,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func refreshReadyCard() {
         // The hint names the key the next request would carry: a key bound to
         // another address, or one a passive check may not send, is not shown.
-        let endpoint = ProviderRegistry.requestEndpoint(for: config.provider, config: config)
+        let requestEndpoints = ProviderRegistry.requestEndpoints(for: config.provider, config: config)
         let key: String?
-        if let endpoint,
+        if !requestEndpoints.isEmpty,
            case .allowed(let allowed) = CredentialEndpointBinding.authorize(
             providerID: config.provider,
-            endpoint: endpoint,
+            endpoints: requestEndpoints,
             purpose: .passive,
             credentials: resolvedCredentialCache,
             bundle: endpoints.bundle
@@ -1537,6 +1546,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Log.shared.info("credential.access.busy")
                 return
             }
+            guard !endpointConfirmationPending else {
+                Log.shared.info("credential.endpoint.busy", ["provider": .string(config.provider)])
+                return
+            }
             startRecording()
         case .working:
             startRecording()
@@ -1570,6 +1583,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .start:
             guard !credentialAccessBusy else {
                 Log.shared.info("credential.access.busy")
+                return
+            }
+            guard !endpointConfirmationPending else {
+                Log.shared.info("credential.endpoint.busy", ["provider": .string(config.provider)])
                 return
             }
             if trigger == .keyboard {
@@ -1649,6 +1666,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // a moment later, after asking the system for a microphone.
         guard !quitPending else { return }
         guard state == .idle else { return }
+        // A press made while an endpoint confirmation waits is ignored: the
+        // alert is the answer to the press that asked for it, and a second
+        // press must not stack another alert on top.
+        guard !endpointConfirmationPending else {
+            Log.shared.info("credential.endpoint.busy", ["provider": .string(config.provider)])
+            return
+        }
         let selectedID = config.provider
         let signature = providerSignature
         if ProviderPreset.requiresKey(for: selectedID),
@@ -3482,13 +3506,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///   - signature: the configuration the press was made under.
     /// - Returns: whether the confirmation took the press.
     private func confirmEndpointForPress(providerID: String, signature: ProviderSignature?) -> Bool {
+        guard !endpointConfirmationPending else {
+            Log.shared.info("credential.endpoint.busy", ["provider": .string(providerID)])
+            return true
+        }
         guard ProviderPreset.requiresKey(for: providerID),
-              config.provider == providerID,
-              let endpoint = ProviderRegistry.requestEndpoint(for: providerID, config: config)
+              config.provider == providerID
         else { return false }
+        let requestEndpoints = ProviderRegistry.requestEndpoints(for: providerID, config: config)
+        guard !requestEndpoints.isEmpty else { return false }
         let decision = CredentialEndpointBinding.authorize(
             providerID: providerID,
-            endpoint: endpoint,
+            endpoints: requestEndpoints,
             purpose: .active,
             credentials: resolvedCredentialCache,
             bundle: endpoints.bundle
@@ -3498,6 +3527,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         credentialPressSignature = signature
         if provider != nil { credentialRebuildGate.forget(providerID) }
         Log.shared.info("credential.endpoint.explain", ["provider": .string(providerID)])
+        endpointPressBusy = true
         let control = endpoints.control
         let bundle = endpoints.bundle
         let cache = resolvedCredentialCache
@@ -3505,13 +3535,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let answer = await CredentialEndpointFlow.continuing(
                 decision,
                 providerID: providerID,
-                endpoint: endpoint,
+                endpoints: requestEndpoints,
                 purpose: .active,
                 control: control,
                 credentials: cache,
                 bundle: bundle
             )
             guard let self else { return }
+            self.endpointPressBusy = false
             switch answer {
             case .allowed:
                 Log.shared.info("credential.endpoint.bound", ["provider": .string(providerID)])

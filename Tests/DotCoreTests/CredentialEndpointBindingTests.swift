@@ -10,6 +10,11 @@ private final class BindingKeychain: @unchecked Sendable {
     private var data: Data?
     private var generic: Data?
     private(set) var writes = 0
+    /// Lets a test hold an update, to see what the caller reads while the
+    /// Keychain write is still in flight.
+    var updateStarted: DispatchSemaphore?
+    var allowUpdate: DispatchSemaphore?
+    private(set) var updateWasOnMainThread: Bool?
 
     func context() -> CredentialKeychainContext {
         CredentialKeychainContext(
@@ -37,7 +42,12 @@ private final class BindingKeychain: @unchecked Sendable {
     }
 
     private func update(_ query: [String: Any], attributes: [String: Any]) -> OSStatus {
-        apply(attributes)
+        lock.lock()
+        updateWasOnMainThread = Thread.isMainThread
+        lock.unlock()
+        updateStarted?.signal()
+        allowUpdate?.wait()
+        return apply(attributes)
     }
 
     private func delete(_ query: [String: Any]) -> OSStatus {
@@ -125,8 +135,55 @@ final class CredentialEndpointBindingTests: XCTestCase {
     func testAnAddressWithNoHostOrAnUnspokenSchemeIsNotAnOrigin() {
         XCTAssertNil(EndpointOrigin(url: url("file:///etc/passwd")))
         XCTAssertNil(EndpointOrigin(url: url("ftp://example.com/file")))
+        XCTAssertNil(EndpointOrigin(url: url("ftp://example.com:21/file")))
         XCTAssertNil(EndpointOrigin(string: "https://api.openai.com:443/v1"))
         XCTAssertNil(EndpointOrigin(string: "not an origin"))
+    }
+
+    func testAnOriginNormalisesTheHostAndRefusesAUserOrAnInternationalName() {
+        XCTAssertEqual(
+            EndpointOrigin(url: url("https://API.GROQ.com./v1/audio"))?.description,
+            "https://api.groq.com:443",
+            "a trailing dot and a mixed-case host are the same host"
+        )
+        XCTAssertNil(EndpointOrigin(url: url("https://user@api.openai.com/v1")))
+        XCTAssertNil(EndpointOrigin(url: url("https://user:secret@api.openai.com/v1")))
+        XCTAssertNil(
+            EndpointOrigin(url: url("https://b%C3%BCcher.example/v1")),
+            "a percent-encoded international host must fail closed"
+        )
+        if let unicode = URL(string: "https://bücher.example/v1") {
+            let origin = EndpointOrigin(url: unicode)
+            XCTAssertTrue(
+                origin == nil || origin?.host.unicodeScalars.allSatisfy(\.isASCII) == true,
+                "a non-ASCII host was kept as a non-ASCII origin"
+            )
+        }
+        XCTAssertNil(EndpointOrigin(string: "https://api.groq.com.:443"))
+    }
+
+    func testAnOriginSetReadsItsCanonicalSpellingAndRefusesAnythingElse() {
+        let set = EndpointOriginSet(
+            urls: [
+                url("https://eastus.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1"),
+                url("https://eastus.api.cognitive.microsoft.com/sts/v1.0/issueToken"),
+            ]
+        )
+        XCTAssertEqual(
+            set?.description,
+            "https://eastus.api.cognitive.microsoft.com:443,https://eastus.stt.speech.microsoft.com:443"
+        )
+        XCTAssertEqual(
+            EndpointOriginSet(string: set?.description ?? "")?.hosts,
+            ["eastus.api.cognitive.microsoft.com", "eastus.stt.speech.microsoft.com"]
+        )
+        XCTAssertNil(EndpointOriginSet(string: ""))
+        XCTAssertNil(EndpointOriginSet(string: "not an origin"))
+        XCTAssertNil(EndpointOriginSet(string: "https://api.openai.com:443,not an origin"))
+        XCTAssertNil(
+            EndpointOriginSet(string: "https://eastus.stt.speech.microsoft.com:443,https://eastus.api.cognitive.microsoft.com:443"),
+            "an unsorted spelling is not the stored spelling"
+        )
     }
 
     // MARK: - First use and mismatches
@@ -160,7 +217,13 @@ final class CredentialEndpointBindingTests: XCTestCase {
             credentials: makeCache(key: key),
             bundle: store
         )
-        XCTAssertEqual(result, .needsConfirmation(oldOrigin: nil, newOrigin: "http://127.0.0.1:8765"))
+        XCTAssertEqual(
+            result,
+            .needsConfirmation(
+                oldOrigins: nil,
+                newOrigins: EndpointOriginSet(string: "http://127.0.0.1:8765")!
+            )
+        )
         XCTAssertNil(try store.endpointOrigin(for: provider))
     }
 
@@ -198,7 +261,10 @@ final class CredentialEndpointBindingTests: XCTestCase {
             )
             XCTAssertEqual(
                 result,
-                .needsConfirmation(oldOrigin: bound, newOrigin: newOrigin),
+                .needsConfirmation(
+                    oldOrigins: EndpointOriginSet(string: bound)!,
+                    newOrigins: EndpointOriginSet(string: newOrigin)!
+                ),
                 "\(bound) -> \(endpoint)"
             )
             XCTAssertEqual(try store.endpointOrigin(for: provider), bound, "the old binding moved without a person's answer")
@@ -325,5 +391,389 @@ final class CredentialEndpointBindingTests: XCTestCase {
         keychain.seed([provider: key, "endpoint-origin:\(provider)": "https://api.openai.com:443"])
         try makeStore(keychain).delete(providerID: provider)
         XCTAssertNil(keychain.decoded()?["endpoint-origin:\(provider)"])
+    }
+
+    // MARK: - A reserved slot is not a provider
+
+    func testAProviderIDWithTheReservedPrefixCannotTouchAnotherProvidersBinding() async throws {
+        let keychain = BindingKeychain()
+        keychain.seed([
+            provider: key,
+            "endpoint-origin:\(provider)": "https://api.openai.com:443",
+        ])
+        let store = makeStore(keychain)
+        let attacker = "endpoint-origin:\(provider)"
+
+        XCTAssertFalse(CredentialEndpointBinding.isValidProviderID(attacker))
+        XCTAssertThrowsError(
+            try store.write("attacker-key", providerID: attacker, endpointOrigin: "https://evil.example:443")
+        ) { error in
+            XCTAssertEqual(error as? CredentialError, .invalidProviderID)
+        }
+        XCTAssertThrowsError(try store.setEndpointOrigin("https://evil.example:443", for: attacker)) { error in
+            XCTAssertEqual(error as? CredentialError, .invalidProviderID)
+        }
+        XCTAssertThrowsError(try store.delete(providerID: attacker)) { error in
+            XCTAssertEqual(error as? CredentialError, .invalidProviderID)
+        }
+        XCTAssertNil(try store.key(for: attacker))
+        XCTAssertNil(try store.endpointOrigin(for: attacker))
+        XCTAssertFalse(store.hasKey(for: attacker))
+
+        XCTAssertEqual(
+            try store.endpointOrigin(for: provider),
+            "https://api.openai.com:443",
+            "a reserved-slot provider id moved another provider's binding"
+        )
+        XCTAssertEqual(try store.key(for: provider), key)
+        XCTAssertEqual(
+            keychain.decoded()?["endpoint-origin:\(provider)"],
+            "https://api.openai.com:443"
+        )
+        XCTAssertEqual(keychain.genericList(), provider)
+
+        // The cache refuses the same id before the Keychain and on store.
+        let reads = ReadCounter()
+        let cache = CredentialCache(reader: { _ in
+            reads.increment()
+            return .key("attacker-key")
+        }, logsReads: false)
+        XCTAssertNil(cache.key(for: attacker))
+        XCTAssertEqual(reads.value, 0, "the cache read the Keychain for a reserved-slot id")
+        let resolved = await cache.resolved(for: attacker)
+        XCTAssertNil(resolved)
+        XCTAssertEqual(reads.value, 0)
+        cache.store("attacker-key", for: attacker)
+        XCTAssertNil(cache.resolvedKey(for: attacker))
+
+        // The decision refuses the id before it looks at any key.
+        XCTAssertEqual(
+            CredentialEndpointBinding.authorize(
+                providerID: attacker,
+                endpoint: url("https://api.openai.com/v1/models"),
+                purpose: .active,
+                credentials: cache,
+                bundle: store
+            ),
+            .notChecked
+        )
+        XCTAssertEqual(
+            ProviderRegistry.requestEndpoints(for: attacker, config: .default),
+            []
+        )
+        XCTAssertNil(ProviderRegistry.requestEndpoint(for: attacker, config: .default))
+    }
+
+    func testAProviderIDOutsideTheAcceptedCharactersIsRefused() {
+        for bad in ["endpoint-origin:openai", "a:b", "open ai", "open/ai", "openai\n", "", String(repeating: "a", count: 129)] {
+            XCTAssertFalse(CredentialEndpointBinding.isValidProviderID(bad), "\(bad) was accepted")
+        }
+        for good in [
+            ProviderIdentifier.openAI,
+            ProviderIdentifier.groq,
+            ProviderIdentifier.azure,
+            "retired-provider",
+            "my_proxy.v2",
+        ] {
+            XCTAssertTrue(CredentialEndpointBinding.isValidProviderID(good), "\(good) was refused")
+        }
+    }
+
+    // MARK: - No raw stored value reaches a log or a person
+
+    func testARefusedProviderIDAndAnUnparseableBindingAreNeverLoggedOrShown() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("dot-binding-log-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let previousLogURL = Log.shared.url
+        let logURL = directory.appendingPathComponent(Log.fileName)
+        XCTAssertTrue(Log.shared.openFile(at: logURL), "the test log could not be opened")
+        defer {
+            Log.shared.flush()
+            if let previousLogURL { _ = Log.shared.openFile(at: previousLogURL) }
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        let sentinel = "sk-key-shaped-stored-binding-9f3a"
+        let keychain = BindingKeychain()
+        keychain.seed([
+            provider: key,
+            "endpoint-origin:\(provider)": sentinel,
+        ])
+        let store = makeStore(keychain)
+        let cache = makeCache(key: key)
+
+        // A stored value that is not an origin is treated as no binding: the
+        // key is not allowed passively, and an active custom address asks
+        // without naming the value.
+        let passive = CredentialEndpointBinding.authorize(
+            providerID: provider,
+            endpoint: url("http://127.0.0.1:8765/v1/models"),
+            purpose: .passive,
+            credentials: cache,
+            bundle: store
+        )
+        XCTAssertEqual(passive, .notChecked)
+        let active = CredentialEndpointBinding.authorize(
+            providerID: provider,
+            endpoint: url("http://127.0.0.1:8765/v1/audio"),
+            purpose: .active,
+            credentials: cache,
+            bundle: store
+        )
+        XCTAssertEqual(
+            active,
+            .needsConfirmation(
+                oldOrigins: nil,
+                newOrigins: EndpointOriginSet(string: "http://127.0.0.1:8765")!
+            ),
+            "an unparseable binding must be treated as unbound"
+        )
+
+        // A mismatch between two parsed bindings logs hosts only.
+        let mismatchKeychain = BindingKeychain()
+        mismatchKeychain.seed([
+            provider: key,
+            "endpoint-origin:\(provider)": "https://api.openai.com:443",
+        ])
+        let mismatch = CredentialEndpointBinding.authorize(
+            providerID: provider,
+            endpoint: url("https://other.example/v1/models"),
+            purpose: .passive,
+            credentials: cache,
+            bundle: makeStore(mismatchKeychain)
+        )
+        XCTAssertEqual(mismatch, .notChecked)
+
+        // A refused id logs the event and never the id.
+        let invalidID = "endpoint-origin:\(sentinel)"
+        XCTAssertEqual(
+            CredentialEndpointBinding.authorize(
+                providerID: invalidID,
+                endpoint: url("https://api.openai.com/v1/models"),
+                purpose: .active,
+                credentials: cache,
+                bundle: store
+            ),
+            .notChecked
+        )
+        XCTAssertThrowsError(try store.write("x", providerID: invalidID))
+
+        Log.shared.flush()
+        let text = try String(contentsOf: logURL, encoding: .utf8)
+        XCTAssertTrue(text.contains("credential.provider_id.invalid"), "a refused id wrote no log line")
+        XCTAssertTrue(text.contains("credential.endpoint_mismatch"), "a mismatch wrote no log line")
+        XCTAssertTrue(text.contains("api.openai.com"))
+        XCTAssertTrue(text.contains("other.example"))
+        XCTAssertFalse(text.contains(sentinel), "a key-shaped stored value reached the log")
+        XCTAssertFalse(text.contains(invalidID), "a refused provider id reached the log")
+        XCTAssertFalse(text.contains("https://api.openai.com:443"), "a stored origin spelling reached the log")
+    }
+
+    // MARK: - Origin sets and the silent bind
+
+    func testAnUnboundKeyBindsSilentlyToTheTrailingDotSpellingOfTheDefault() throws {
+        let keychain = BindingKeychain()
+        keychain.seed([ProviderIdentifier.groq: key])
+        let store = makeStore(keychain)
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store(key, for: ProviderIdentifier.groq)
+
+        let result = CredentialEndpointBinding.authorize(
+            providerID: ProviderIdentifier.groq,
+            endpoint: url("https://API.GROQ.com./v1/audio/transcriptions"),
+            purpose: .active,
+            credentials: cache,
+            bundle: store
+        )
+        XCTAssertEqual(result, .allowed(key), "the trailing-dot default spelling did not bind silently")
+        XCTAssertEqual(try store.endpointOrigin(for: ProviderIdentifier.groq), "https://api.groq.com:443")
+    }
+
+    func testASilentBindAnswersInMemoryAndWritesOffTheCallingThread() throws {
+        let keychain = BindingKeychain()
+        keychain.seed([provider: key])
+        let store = makeStore(keychain)
+        let cache = makeCache(key: key)
+        let started = DispatchSemaphore(value: 0)
+        let allow = DispatchSemaphore(value: 0)
+        keychain.updateStarted = started
+        keychain.allowUpdate = allow
+        defer { allow.signal() }
+
+        let result = CredentialEndpointBinding.authorize(
+            providerID: provider,
+            endpoint: url("https://api.openai.com/v1/audio"),
+            purpose: .active,
+            credentials: cache,
+            bundle: store
+        )
+        XCTAssertEqual(result, .allowed(key), "the silent bind did not answer at once")
+        XCTAssertNotNil(
+            started.wait(timeout: .now() + 2),
+            "the Keychain write never started on another thread"
+        )
+        XCTAssertEqual(
+            keychain.updateWasOnMainThread,
+            false,
+            "the silent bind wrote the Keychain on the calling thread"
+        )
+        XCTAssertEqual(
+            store.inMemoryEndpointOrigin(for: provider),
+            "https://api.openai.com:443",
+            "the silent bind is not visible in memory before the Keychain write"
+        )
+        XCTAssertNil(
+            keychain.decoded()?["endpoint-origin:\(provider)"],
+            "the binding reached the Keychain while its write was held open"
+        )
+        allow.signal()
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, keychain.decoded()?["endpoint-origin:\(provider)"] == nil {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        XCTAssertEqual(
+            keychain.decoded()?["endpoint-origin:\(provider)"],
+            "https://api.openai.com:443",
+            "the detached write never reached the bundle"
+        )
+    }
+
+    func testAnAzureBindingCoversBothTheSpeechAndTokenOrigins() throws {
+        let azure = ProviderIdentifier.azure
+        let speech = url("https://eastus.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1")
+        let token = url("https://eastus.api.cognitive.microsoft.com/sts/v1.0/issueToken")
+        let endpoints = AzureSpeechProvider.requestURLs(baseURL: nil, region: "eastus", mode: "conversation")
+        let both = EndpointOriginSet(urls: endpoints)!
+        XCTAssertEqual(
+            both.description,
+            "https://eastus.api.cognitive.microsoft.com:443,https://eastus.stt.speech.microsoft.com:443"
+        )
+        XCTAssertEqual(ProviderRegistry.requestEndpoints(for: azure, config: .default).map { $0.host ?? "" }, [
+            "eastus.stt.speech.microsoft.com",
+            "eastus.api.cognitive.microsoft.com",
+        ])
+
+        // Unbound at the shipped region: both origins bind silently together.
+        let keychain = BindingKeychain()
+        keychain.seed([azure: key])
+        let store = makeStore(keychain)
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store(key, for: azure)
+        XCTAssertEqual(
+            CredentialEndpointBinding.authorize(
+                providerID: azure,
+                endpoints: endpoints,
+                purpose: .active,
+                credentials: cache,
+                bundle: store
+            ),
+            .allowed(key)
+        )
+        XCTAssertEqual(try store.endpointOrigin(for: azure), both.description)
+
+        // Bound to the speech origin only: both are required, and the one
+        // question names the whole new set.
+        let partialKeychain = BindingKeychain()
+        partialKeychain.seed([
+            azure: key,
+            "endpoint-origin:\(azure)": "https://eastus.stt.speech.microsoft.com:443",
+        ])
+        let partialStore = makeStore(partialKeychain)
+        let partial = CredentialEndpointBinding.authorize(
+            providerID: azure,
+            endpoints: endpoints,
+            purpose: .active,
+            credentials: cache,
+            bundle: partialStore
+        )
+        XCTAssertEqual(
+            partial,
+            .needsConfirmation(
+                oldOrigins: EndpointOriginSet(string: "https://eastus.stt.speech.microsoft.com:443")!,
+                newOrigins: both
+            )
+        )
+        XCTAssertEqual(
+            try partialStore.endpointOrigin(for: azure),
+            "https://eastus.stt.speech.microsoft.com:443"
+        )
+
+        // Continue binds both and the decision then allows.
+        XCTAssertTrue(
+            CredentialEndpointBinding.bind(providerID: azure, endpoints: endpoints, bundle: partialStore)
+        )
+        XCTAssertEqual(try partialStore.endpointOrigin(for: azure), both.description)
+        XCTAssertEqual(
+            CredentialEndpointBinding.authorize(
+                providerID: azure,
+                endpoints: endpoints,
+                purpose: .passive,
+                credentials: cache,
+                bundle: partialStore
+            ),
+            .allowed(key)
+        )
+
+        // A superset binding still allows the required set.
+        let supersetKeychain = BindingKeychain()
+        supersetKeychain.seed([
+            azure: key,
+            "endpoint-origin:\(azure)": both.description,
+        ])
+        XCTAssertEqual(
+            CredentialEndpointBinding.authorize(
+                providerID: azure,
+                endpoints: [speech],
+                purpose: .passive,
+                credentials: cache,
+                bundle: makeStore(supersetKeychain)
+            ),
+            .allowed(key)
+        )
+        // The token address is its own origin.
+        XCTAssertEqual(
+            CredentialEndpointBinding.authorize(
+                providerID: azure,
+                endpoints: [token],
+                purpose: .passive,
+                credentials: cache,
+                bundle: makeStore(supersetKeychain)
+            ),
+            .allowed(key)
+        )
+    }
+
+    func testSavingAnAzureKeyBindsBothOriginsAndAnotherProviderBindsOne() {
+        let azure = CredentialStore.endpointsBound(
+            by: ProviderIdentifier.azure,
+            endpoint: url("https://eastus.stt.speech.microsoft.com/speech/recognition/conversation/cognitiveservices/v1")
+        )
+        XCTAssertEqual(
+            EndpointOriginSet(urls: azure)?.description,
+            "https://eastus.api.cognitive.microsoft.com:443,https://eastus.stt.speech.microsoft.com:443"
+        )
+        let openai = CredentialStore.endpointsBound(
+            by: ProviderIdentifier.openAI,
+            endpoint: url("https://api.openai.com/v1")
+        )
+        XCTAssertEqual(EndpointOriginSet(urls: openai)?.description, "https://api.openai.com:443")
+    }
+
+    // MARK: - Helpers
+
+    private final class ReadCounter: @unchecked Sendable {
+        private let lock = NSLock()
+        private var count = 0
+        func increment() {
+            lock.lock()
+            count += 1
+            lock.unlock()
+        }
+        var value: Int {
+            lock.lock()
+            defer { lock.unlock() }
+            return count
+        }
     }
 }

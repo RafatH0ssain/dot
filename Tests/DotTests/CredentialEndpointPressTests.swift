@@ -100,7 +100,7 @@ final class CredentialEndpointPressTests: XCTestCase {
         let cache: CredentialCache
         let keychain: MemoryCredentialKeychain
         let bundle: CredentialBundleStore
-        let asked: Sink<(String, String?, String)>
+        let asked: Sink<CredentialEndpointQuestion>
 
         func cleanUp() {
             try? FileManager.default.removeItem(at: root)
@@ -110,7 +110,8 @@ final class CredentialEndpointPressTests: XCTestCase {
     private func makePressHarness(
         config: DotConfig,
         bound: String?,
-        answer: Bool
+        answer: Bool,
+        control: CredentialEndpointControl? = nil
     ) throws -> PressHarness {
         let root = URL(fileURLWithPath: NSTemporaryDirectory())
             .appendingPathComponent("dot-endpoint-press-\(UUID().uuidString)", isDirectory: true)
@@ -118,10 +119,8 @@ final class CredentialEndpointPressTests: XCTestCase {
         let marker = AccessSignatureStore(directory: root, now: { Date(timeIntervalSince1970: 1_800_000_000) })
         let (keychain, bundle) = boundBundle(bound)
         let cache = seededCache()
-        let asked = Sink<(String, String?, String)>()
-        let control = CredentialEndpointControl.answering(answer) { providerID, oldHost, newHost in
-            asked.append((providerID, oldHost, newHost))
-        }
+        let asked = Sink<CredentialEndpointQuestion>()
+        let control = control ?? CredentialEndpointControl.answering(answer) { asked.append($0) }
         let running = signature
         let providerID = provider
         let environment = CredentialAccessEnvironment(
@@ -171,9 +170,9 @@ final class CredentialEndpointPressTests: XCTestCase {
         harness.delegate.recordPressed(from: .keyboard)
         let asked = await waitUntil { harness.asked.values.count == 1 }
         XCTAssertTrue(asked, "the press sent the key to the new address without asking")
-        XCTAssertEqual(harness.asked.values.first?.0, provider)
-        XCTAssertEqual(harness.asked.values.first?.1, "api.openai.com")
-        XCTAssertEqual(harness.asked.values.first?.2, "127.0.0.1")
+        XCTAssertEqual(harness.asked.values.first?.providerID, provider)
+        XCTAssertEqual(harness.asked.values.first?.oldHosts, ["api.openai.com"])
+        XCTAssertEqual(harness.asked.values.first?.newHosts, ["127.0.0.1"])
         XCTAssertTrue(server.requests.isEmpty, "a request went out before the person answered")
 
         let answered = await waitUntil { harness.delegate.debugEndpointAnswers == 1 }
@@ -268,10 +267,8 @@ final class CredentialEndpointPressTests: XCTestCase {
         let config = loopbackConfig(port: server.port)
         let cache = seededCache()
         let (_, bundle) = boundBundle("https://api.openai.com:443")
-        let asked = Sink<(String, String?, String)>()
-        let control = CredentialEndpointControl.answering(true) { providerID, oldHost, newHost in
-            asked.append((providerID, oldHost, newHost))
-        }
+        let asked = Sink<CredentialEndpointQuestion>()
+        let control = CredentialEndpointControl.answering(true) { asked.append($0) }
         let checks = SpeechCredentialChecks(cache: cache, checkCache: NoChecks(), bundle: bundle)
         checks.endpointControl = control
 
@@ -286,9 +283,9 @@ final class CredentialEndpointPressTests: XCTestCase {
         )
         let askedOnce = await waitUntil { asked.values.count == 1 }
         XCTAssertTrue(askedOnce, "the Check the person pressed did not ask")
-        XCTAssertEqual(asked.values.first?.0, provider)
-        XCTAssertEqual(asked.values.first?.1, "api.openai.com")
-        XCTAssertEqual(asked.values.first?.2, "127.0.0.1")
+        XCTAssertEqual(asked.values.first?.providerID, provider)
+        XCTAssertEqual(asked.values.first?.oldHosts, ["api.openai.com"])
+        XCTAssertEqual(asked.values.first?.newHosts, ["127.0.0.1"])
 
         let sent = await waitUntil {
             server.requests.contains { $0.header("Authorization") == "Bearer \(self.key)" }
@@ -304,10 +301,8 @@ final class CredentialEndpointPressTests: XCTestCase {
         let config = loopbackConfig(port: server.port)
         let cache = seededCache()
         let (_, bundle) = boundBundle("https://api.openai.com:443")
-        let asked = Sink<(String, String?, String)>()
-        let control = CredentialEndpointControl.answering(false) { providerID, oldHost, newHost in
-            asked.append((providerID, oldHost, newHost))
-        }
+        let asked = Sink<CredentialEndpointQuestion>()
+        let control = CredentialEndpointControl.answering(false) { asked.append($0) }
         let checks = SpeechCredentialChecks(cache: cache, checkCache: NoChecks(), bundle: bundle)
         checks.endpointControl = control
 
@@ -344,10 +339,8 @@ final class CredentialEndpointPressTests: XCTestCase {
         let config = loopbackConfig(port: server.port)
         let cache = seededCache()
         let (_, bundle) = boundBundle(nil)
-        let asked = Sink<(String, String?, String)>()
-        let control = CredentialEndpointControl.answering(true) { providerID, oldHost, newHost in
-            asked.append((providerID, oldHost, newHost))
-        }
+        let asked = Sink<CredentialEndpointQuestion>()
+        let control = CredentialEndpointControl.answering(true) { asked.append($0) }
         let checks = SpeechCredentialChecks(cache: cache, checkCache: NoChecks(), bundle: bundle)
         checks.endpointControl = control
 
@@ -445,5 +438,131 @@ final class CredentialEndpointPressTests: XCTestCase {
         let fetched = await waitUntil { seen.values.count >= 1 }
         XCTAssertTrue(fetched, "the model refresh never ran")
         XCTAssertEqual(seen.values.first ?? nil, key)
+    }
+
+    // MARK: - One confirmation at a time
+
+    /// Two presses and a Check while one confirmation is on screen share its
+    /// answer: exactly one alert is shown, nothing is sent before the person
+    /// answers, and each request that waited acts on the same answer.
+    func testTwoPressesAndACheckDuringOneConfirmationShowOneAlertAndSendNothingBeforeConsent() async throws {
+        let server = try LoopbackStub(status: 200)
+        let config = loopbackConfig(port: server.port)
+        let probe = CredentialEndpointProbe()
+        let harness = try makePressHarness(
+            config: config,
+            bound: "https://api.openai.com:443",
+            answer: true,
+            control: probe.control
+        )
+        defer { harness.cleanUp() }
+
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("dot-endpoint-busy-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let previousLogURL = Log.shared.url
+        let logURL = directory.appendingPathComponent(Log.fileName)
+        XCTAssertTrue(Log.shared.openFile(at: logURL), "the test log could not be opened")
+        defer {
+            Log.shared.flush()
+            if let previousLogURL { _ = Log.shared.openFile(at: previousLogURL) }
+            try? FileManager.default.removeItem(at: directory)
+        }
+
+        // The press starts the one alert.
+        harness.delegate.recordPressed(from: .keyboard)
+        let askedOnce = await waitUntil { probe.askCount == 1 }
+        XCTAssertTrue(askedOnce, "the press did not ask")
+        XCTAssertTrue(probe.control.hasPendingQuestion)
+
+        // A second press while the alert is up is ignored: no second alert and
+        // no request.
+        harness.delegate.recordPressed(from: .keyboard)
+        try? await Task.sleep(for: .milliseconds(150))
+        XCTAssertEqual(probe.askCount, 1, "a second press stacked a second alert")
+        XCTAssertTrue(server.requests.isEmpty, "a press sent a request before the person answered")
+
+        // A Check the person pressed asks the same question: it waits for the
+        // same answer instead of showing a second alert, and sends nothing yet.
+        let checks = SpeechCredentialChecks(
+            cache: harness.cache,
+            checkCache: NoChecks(),
+            bundle: harness.bundle
+        )
+        checks.endpointControl = probe.control
+        checks.check(
+            providerID: provider,
+            config: config,
+            typedKey: nil,
+            serviceName: "OpenAI",
+            requiresKey: true,
+            immediate: true,
+            userInitiated: true
+        )
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(probe.askCount, 1, "the Check stacked a second alert")
+        XCTAssertEqual(checks.status, .checking, "the Check settled without a person's answer")
+        XCTAssertTrue(
+            !server.requests.contains { $0.header("Authorization") == "Bearer \(self.key)" },
+            "the Check sent the key before the person answered"
+        )
+
+        probe.answer(true)
+        let answered = await waitUntil { harness.delegate.debugEndpointAnswers == 1 }
+        XCTAssertTrue(answered, "Continue never finished the press flow")
+        let sent = await waitUntil {
+            server.requests.contains { $0.header("Authorization") == "Bearer \(self.key)" }
+        }
+        XCTAssertTrue(sent, "Continue did not let the Check send the key")
+        XCTAssertEqual(
+            try harness.bundle.endpointOrigin(for: provider),
+            "http://127.0.0.1:\(server.port)"
+        )
+        XCTAssertEqual(probe.askCount, 1, "a second alert appeared after Continue")
+
+        try? await Task.sleep(for: .milliseconds(200))
+        XCTAssertEqual(harness.delegate.debugEndpointAnswers, 1, "a queued press answered twice")
+        Log.shared.flush()
+        let text = try String(contentsOf: logURL, encoding: .utf8)
+        XCTAssertTrue(
+            text.contains("credential.endpoint.busy"),
+            "a press while the alert was up was not logged"
+        )
+    }
+
+    /// Launching with a stored key and a custom endpoint that has never been
+    /// bound asks nothing and sends nothing: the alert belongs to a press, and
+    /// the passive launch reads never bind.
+    func testLaunchingWithAnUnboundCustomEndpointShowsNoAlertAndSendsNothing() async throws {
+        var config = DotConfig.default
+        config.provider = provider
+        config.providers[provider] = ProviderConfig(
+            model: "whisper-1",
+            baseURL: "https://custom.example/v1"
+        )
+        let probe = CredentialEndpointProbe()
+        let harness = try makePressHarness(
+            config: config,
+            bound: nil,
+            answer: true,
+            control: probe.control
+        )
+        defer { harness.cleanUp() }
+
+        harness.delegate.applicationDidFinishLaunching(
+            Notification(name: NSApplication.didFinishLaunchingNotification)
+        )
+        let launchLogDirectory = AppDelegate.launchLogURL().deletingLastPathComponent()
+        addTeardownBlock { try? FileManager.default.removeItem(at: launchLogDirectory) }
+
+        try? await Task.sleep(for: .milliseconds(400))
+        XCTAssertEqual(probe.askCount, 0, "launching asked about an unbound custom endpoint")
+        XCTAssertEqual(harness.delegate.debugEndpointAnswers, 0)
+        XCTAssertNil(
+            try harness.bundle.endpointOrigin(for: provider),
+            "a launch read bound the key"
+        )
+        XCTAssertFalse(probe.control.hasPendingQuestion)
+        XCTAssertNil(harness.delegate.debugBuiltProviderKey, "launch built a provider carrying the unbound key")
     }
 }

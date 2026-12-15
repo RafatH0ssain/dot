@@ -1413,7 +1413,7 @@ struct SettingsView: View {
         let baseURLStr = config.settings(for: providerID).baseURL
         let baseURL = (baseURLStr != nil && !baseURLStr!.isEmpty) ? URL(string: baseURLStr!) : nil
         let authStyle = config.settings(for: providerID).authStyle
-        let endpoint = ProviderRegistry.requestEndpoint(for: providerID, config: config)
+        let requestEndpoints = ProviderRegistry.requestEndpoints(for: providerID, config: config)
 
         Task {
             let key: String?
@@ -1424,10 +1424,10 @@ struct SettingsView: View {
                 _ = await CredentialFirstUse.resolve(providerID, cache: credentialCache)
                 // The model list is a passive question: a key bound elsewhere,
                 // or never bound at a custom address, is not sent to read it.
-                if let endpoint,
+                if !requestEndpoints.isEmpty,
                    case .allowed(let allowed) = CredentialEndpointBinding.authorize(
                     providerID: providerID,
-                    endpoint: endpoint,
+                    endpoints: requestEndpoints,
                     purpose: .passive,
                     credentials: credentialCache,
                     bundle: credentialBundle

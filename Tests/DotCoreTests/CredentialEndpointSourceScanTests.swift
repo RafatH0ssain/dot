@@ -27,9 +27,26 @@ final class CredentialEndpointSourceScanTests: XCTestCase {
         ),
         ("the cache's resolved key accessor", #"\.resolvedKey\(for:"#),
         ("the cache's async resolved read", #"\.resolved\(for:"#),
+        ("the shared cache's decrypting key accessor", #"\bCredentialCache\.shared\.key\(for:"#),
+        ("the bundle store's decrypting key accessor", #"\bCredentialStore\.bundle\.key\(for:"#),
         ("the bundle store's read-only entry point", #"CredentialStore\.read\("#),
         ("the assistant credential wrappers", #"AssistantCredentials\.(key|cachedKey|resolvedKey)\("#),
     ]
+
+    private func scanViolations(relative: String, text: String) throws -> [String] {
+        var violations: [String] = []
+        let lines = text.components(separatedBy: .newlines)
+        for (name, pattern) in accessors {
+            let regex = try NSRegularExpression(pattern: pattern)
+            for (index, line) in lines.enumerated() {
+                let range = NSRange(line.startIndex..., in: line)
+                if regex.firstMatch(in: line, range: range) != nil {
+                    violations.append("\(relative):\(index + 1): \(name)")
+                }
+            }
+        }
+        return violations
+    }
 
     private func sourcesRoot() -> URL {
         URL(fileURLWithPath: #filePath)
@@ -62,22 +79,49 @@ final class CredentialEndpointSourceScanTests: XCTestCase {
             guard !allowed.contains(relative) else { continue }
             scanned += 1
             let text = try String(contentsOf: file, encoding: .utf8)
-            let lines = text.components(separatedBy: .newlines)
-            for (name, pattern) in accessors {
-                let regex = try NSRegularExpression(pattern: pattern)
-                for (index, line) in lines.enumerated() {
-                    let range = NSRange(line.startIndex..., in: line)
-                    if regex.firstMatch(in: line, range: range) != nil {
-                        violations.append("\(relative):\(index + 1): \(name)")
-                    }
-                }
-            }
+            violations.append(contentsOf: try scanViolations(relative: relative, text: text))
         }
         XCTAssertGreaterThan(scanned, 40, "the scan checked almost no sources")
         XCTAssertTrue(
             violations.isEmpty,
             "a stored key can be read without asking the endpoint binding:\n"
                 + violations.joined(separator: "\n")
+        )
+    }
+
+    /// The scan reports a planted unguarded read through every shape a consumer
+    /// could write, and passes a read that goes through the binding.
+    func testTheScanFindsAPlantedUnguardedRead() throws {
+        let planted = [
+            "let cacheKey = CredentialCache.shared.key(for: providerID)",
+            "let bundledKey = CredentialStore.bundle.key(for: providerID)",
+            "let localKey = credentialCache.key(for: providerID)",
+        ].joined(separator: "\n")
+        let found = try scanViolations(relative: "Sources/Dot/Planted.swift", text: planted)
+        let reportedLines = Set(
+            found.compactMap { $0.split(separator: ":").dropFirst().first.map(String.init) }
+        )
+        XCTAssertEqual(
+            reportedLines,
+            ["1", "2", "3"],
+            "the scan missed a planted raw read:\n" + found.joined(separator: "\n")
+        )
+
+        let guarded = """
+            let endpoints = ProviderRegistry.requestEndpoints(for: providerID, config: config)
+            if case .allowed(let allowed) = CredentialEndpointBinding.authorize(
+                providerID: providerID,
+                endpoints: endpoints,
+                purpose: .passive,
+                credentials: cache,
+                bundle: bundle
+            ) {
+                _ = allowed
+            }
+            """
+        XCTAssertTrue(
+            try scanViolations(relative: "Sources/Dot/Guarded.swift", text: guarded).isEmpty,
+            "the scan flagged a read that goes through the binding"
         )
     }
 

@@ -301,6 +301,222 @@ final class CredentialEndpointConsumerTests: XCTestCase {
             "Bearer \(key)"
         )
     }
+
+    // MARK: - The full set of origins a provider contacts
+
+    /// Azure sends a check to its token host and a transcription to its speech
+    /// host. A key bound to one of them is not built into the provider.
+    func testAnAzureProviderCarriesNoKeyWhenOnlyOneOriginIsBound() throws {
+        let azure = ProviderIdentifier.azure
+        let config = DotConfig.default
+        let endpoints = ProviderRegistry.requestEndpoints(for: azure, config: config)
+        XCTAssertEqual(endpoints.count, 2)
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store(key, for: azure)
+
+        let (_, oneStore) = makeBundle([
+            azure: key,
+            "endpoint-origin:\(azure)": EndpointOriginSet(urls: [endpoints[0]])!.description,
+        ])
+        let one = try ProviderRegistry.makeProvider(
+            id: azure,
+            config: config,
+            credentials: cache,
+            purpose: .active,
+            bundle: oneStore
+        )
+        XCTAssertNil(
+            (one as? AzureSpeechProvider)?.apiKey,
+            "a key bound to one Azure origin was built into the provider"
+        )
+
+        let (_, bothStore) = makeBundle([
+            azure: key,
+            "endpoint-origin:\(azure)": EndpointOriginSet(urls: endpoints)!.description,
+        ])
+        let both = try ProviderRegistry.makeProvider(
+            id: azure,
+            config: config,
+            credentials: cache,
+            purpose: .active,
+            bundle: bothStore
+        )
+        XCTAssertEqual((both as? AzureSpeechProvider)?.apiKey, key)
+    }
+
+    /// Every request an Azure check and transcription send carries the key and
+    /// goes to an origin of the set the decision authorized.
+    func testEveryAzureCheckAndTranscriptionRequestStaysInTheAuthorizedSet() async throws {
+        let azure = ProviderIdentifier.azure
+        let config = DotConfig.default
+        let endpoints = ProviderRegistry.requestEndpoints(for: azure, config: config)
+        let authorized = try XCTUnwrap(EndpointOriginSet(urls: endpoints))
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store(key, for: azure)
+        let (_, store) = makeBundle([
+            azure: key,
+            "endpoint-origin:\(azure)": authorized.description,
+        ])
+        let allowed = try XCTUnwrap(
+            ProviderRegistry.apiKey(
+                for: azure,
+                endpoints: endpoints,
+                credentials: cache,
+                purpose: .active,
+                bundle: store
+            )
+        )
+        XCTAssertEqual(allowed, key)
+
+        let provider = AzureSpeechProvider(
+            baseURL: nil,
+            region: AzureSpeechProvider.defaultRegion,
+            recognitionMode: AzureSpeechProvider.defaultRecognitionMode,
+            apiKey: allowed,
+            session: RecordingURLProtocol.session()
+        )
+        RecordingURLProtocol.book.reset()
+        let check = await provider.verifyCredentials()
+        XCTAssertEqual(check, .verified)
+        _ = try? await provider.transcribe(wav: makeWAV(), model: nil, language: "en")
+
+        let requests = RecordingURLProtocol.book.requests
+        XCTAssertEqual(requests.count, 2, "the check and the transcription did not both send")
+        XCTAssertEqual(
+            Set(requests.compactMap { $0.url?.host }),
+            [
+                "eastus.api.cognitive.microsoft.com",
+                "eastus.stt.speech.microsoft.com",
+            ]
+        )
+        for request in requests {
+            let url = try XCTUnwrap(request.url)
+            let origin = try XCTUnwrap(EndpointOrigin(url: url), "a request went to an origin Dot cannot name")
+            XCTAssertTrue(
+                authorized.contains(origin),
+                "a request went to \(origin), outside the authorized set"
+            )
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Ocp-Apim-Subscription-Key"), key)
+        }
+    }
+
+    /// The same check for an OpenAI-compatible provider: the address the
+    /// decision authorized is the one every request goes to.
+    func testEveryOpenAICheckAndTranscriptionRequestStaysInTheAuthorizedSet() async throws {
+        let config = DotConfig.default
+        let endpoints = ProviderRegistry.requestEndpoints(for: provider, config: config)
+        let authorized = try XCTUnwrap(EndpointOriginSet(urls: endpoints))
+        XCTAssertEqual(authorized.description, "https://api.openai.com:443")
+        let (_, store) = makeBundle([
+            provider: key,
+            "endpoint-origin:\(provider)": authorized.description,
+        ])
+        let allowed = try XCTUnwrap(
+            ProviderRegistry.apiKey(
+                for: provider,
+                endpoints: endpoints,
+                credentials: seededCache(),
+                purpose: .active,
+                bundle: store
+            )
+        )
+        let built = OpenAICompatibleProvider(
+            baseURL: try XCTUnwrap(endpoints.first),
+            apiKey: allowed,
+            session: RecordingURLProtocol.session()
+        )
+        RecordingURLProtocol.book.reset()
+        let check = await built.verifyCredentials()
+        XCTAssertEqual(check, .verified)
+        _ = try? await built.transcribe(wav: makeWAV(), model: "whisper-1", language: "en")
+
+        let requests = RecordingURLProtocol.book.requests
+        XCTAssertEqual(requests.count, 2, "the check and the transcription did not both send")
+        XCTAssertTrue(requests.contains { $0.url?.path.hasSuffix("/models") == true })
+        XCTAssertTrue(requests.contains { $0.url?.path.hasSuffix("/audio/transcriptions") == true })
+        for request in requests {
+            let url = try XCTUnwrap(request.url)
+            let origin = try XCTUnwrap(EndpointOrigin(url: url), "a request went to an origin Dot cannot name")
+            XCTAssertTrue(
+                authorized.contains(origin),
+                "a request went to \(origin), outside the authorized set"
+            )
+            XCTAssertEqual(request.value(forHTTPHeaderField: "Authorization"), "Bearer \(key)")
+        }
+    }
+
+    // MARK: - The Azure region
+
+    /// A region becomes a label of the speech and token hosts, so it is held to
+    /// lowercase letters and digits of a bounded length.
+    func testAnAzureRegionIsLowercaseLettersAndDigitsOfBoundedLength() {
+        for good in ["eastus", "westus2", "us", String(repeating: "a", count: 32)] {
+            XCTAssertTrue(AzureSpeechProvider.isValidRegion(good), "\(good) was refused")
+        }
+        for bad in [
+            "",
+            "a",
+            "EastUS",
+            "east-us",
+            "east.us",
+            "eastus/evil",
+            "eastus:443",
+            "eastus ",
+            "eastus\n",
+            String(repeating: "a", count: 33),
+        ] {
+            XCTAssertFalse(AzureSpeechProvider.isValidRegion(bad), "\(bad) was accepted")
+        }
+        XCTAssertEqual(
+            AzureSpeechProvider.endpointURL(region: "eastus/evil", mode: "conversation").host,
+            "eastus.stt.speech.microsoft.com",
+            "a refused region built a host"
+        )
+        XCTAssertEqual(
+            AzureSpeechProvider.tokenURL(baseURL: nil, region: "eastus.evil").host,
+            "eastus.api.cognitive.microsoft.com",
+            "a refused region built a token host"
+        )
+    }
+
+    /// A configuration whose Azure region is not a region name names no
+    /// address: the factory refuses it, the check needs setup, and nothing is
+    /// sent to a host built from it.
+    func testAnInvalidAzureRegionSendsNothingAndNeedsSetup() async throws {
+        let azure = ProviderIdentifier.azure
+        let server = try StubServer(responses: [.init(status: 200, json: #"{"ok":true}"#)])
+        var config = DotConfig.default
+        config.provider = azure
+        config.providers[azure] = ProviderConfig(
+            baseURL: "http://127.0.0.1:\(server.port)/v1",
+            azureRegion: "bad.region/evil"
+        )
+        XCTAssertEqual(ProviderRegistry.requestEndpoints(for: azure, config: config), [])
+        XCTAssertNil(ProviderRegistry.requestEndpoint(for: azure, config: config))
+
+        let (_, store) = makeBundle([azure: key])
+        XCTAssertThrowsError(
+            try ProviderRegistry.makeProvider(
+                id: azure,
+                config: config,
+                credentials: seededCache(),
+                purpose: .active,
+                bundle: store
+            )
+        ) { error in
+            XCTAssertEqual(error as? ProviderRegistryError, .invalidRegion(azure))
+        }
+
+        let result = await ProviderRegistry.verifyCredentials(id: azure, config: config, apiKey: key)
+        guard case .needsSetup = result else {
+            return XCTFail("an invalid Azure region was not refused: \(result)")
+        }
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertTrue(
+            server.requests.isEmpty,
+            "a configuration with an invalid Azure region sent a request"
+        )
+    }
 }
 
 /// The requests a stubbed session sent, held for the test.

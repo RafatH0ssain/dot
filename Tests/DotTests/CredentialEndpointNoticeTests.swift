@@ -98,8 +98,8 @@ final class CredentialEndpointNoticeTests: XCTestCase {
     func testTheAlertCarriesTheExactCopyAndTwoButtons() throws {
         let alert = CredentialEndpointAlertFactory.make(
             providerID: provider,
-            oldHost: "api.openai.com",
-            newHost: "other.example"
+            oldHosts: ["api.openai.com"],
+            newHosts: ["other.example"]
         )
         XCTAssertEqual(alert.alertStyle, .warning)
         XCTAssertEqual(alert.messageText, "Send your OpenAI key to other.example?")
@@ -116,8 +116,8 @@ final class CredentialEndpointNoticeTests: XCTestCase {
     func testAnUnboundCustomAddressNamesNoOldHost() {
         let alert = CredentialEndpointAlertFactory.make(
             providerID: provider,
-            oldHost: nil,
-            newHost: "127.0.0.1"
+            oldHosts: [],
+            newHosts: ["127.0.0.1"]
         )
         XCTAssertEqual(alert.messageText, "Send your OpenAI key to 127.0.0.1?")
         XCTAssertEqual(
@@ -126,14 +126,47 @@ final class CredentialEndpointNoticeTests: XCTestCase {
         )
     }
 
+    /// An Azure key goes to two hosts, and one alert names both of them.
+    func testTwoHostsAreNamedTogetherInOneSentence() throws {
+        let azure = ProviderIdentifier.azure
+        let alert = CredentialEndpointAlertFactory.make(
+            providerID: azure,
+            oldHosts: ["eastus.stt.speech.microsoft.com"],
+            newHosts: ["eastus.api.cognitive.microsoft.com", "eastus.stt.speech.microsoft.com"]
+        )
+        XCTAssertEqual(
+            alert.messageText,
+            "Send your Azure Speech key to eastus.api.cognitive.microsoft.com and eastus.stt.speech.microsoft.com?"
+        )
+        XCTAssertEqual(
+            alert.informativeText,
+            "This provider's address changed from eastus.stt.speech.microsoft.com to eastus.api.cognitive.microsoft.com and eastus.stt.speech.microsoft.com. Only continue if you made this change."
+        )
+
+        let unbound = CredentialEndpointAlertFactory.make(
+            providerID: azure,
+            oldHosts: [],
+            newHosts: ["eastus.api.cognitive.microsoft.com", "eastus.stt.speech.microsoft.com"]
+        )
+        XCTAssertEqual(
+            unbound.informativeText,
+            "Dot has not sent this key to eastus.api.cognitive.microsoft.com and eastus.stt.speech.microsoft.com before. Only continue if those are the addresses you set."
+        )
+    }
+
+    func testAHostListNamesItsHostsOrFallsBackToADifferentAddress() {
+        XCTAssertEqual(CredentialEndpointNotice.hostList([]), "a different address")
+        XCTAssertEqual(CredentialEndpointNotice.hostList(["a"]), "a")
+        XCTAssertEqual(CredentialEndpointNotice.hostList(["a", "b"]), "a and b")
+        XCTAssertEqual(CredentialEndpointNotice.hostList(["a", "b", "c"]), "a, b and c")
+    }
+
     /// The key is bound to api.openai.com and the configuration now names
     /// another host: the alert names it and Continue binds the key there.
     func testAChangedHostAsksAndContinueRebindsAndAllows() async throws {
         let flow = makeFlow(bound: "https://api.openai.com:443", endpoint: "https://other.example/v1/audio")
-        var asked: [(String, String?, String)] = []
-        let control = CredentialEndpointControl.answering(true) { providerID, oldHost, newHost in
-            asked.append((providerID, oldHost, newHost))
-        }
+        var asked: [CredentialEndpointQuestion] = []
+        let control = CredentialEndpointControl.answering(true) { asked.append($0) }
 
         let result = await CredentialEndpointFlow.authorize(
             providerID: provider,
@@ -146,9 +179,9 @@ final class CredentialEndpointNoticeTests: XCTestCase {
 
         XCTAssertEqual(result, .allowed(key))
         XCTAssertEqual(asked.count, 1)
-        XCTAssertEqual(asked.first?.0, provider)
-        XCTAssertEqual(asked.first?.1, "api.openai.com")
-        XCTAssertEqual(asked.first?.2, "other.example")
+        XCTAssertEqual(asked.first?.providerID, provider)
+        XCTAssertEqual(asked.first?.oldHosts, ["api.openai.com"])
+        XCTAssertEqual(asked.first?.newHosts, ["other.example"])
         XCTAssertEqual(try flow.store.endpointOrigin(for: provider), "https://other.example:443")
     }
 
@@ -156,7 +189,7 @@ final class CredentialEndpointNoticeTests: XCTestCase {
     func testNotNowReturnsNoKeyAndKeepsTheOldBinding() async throws {
         let flow = makeFlow(bound: "https://api.openai.com:443", endpoint: "http://127.0.0.1:8765/v1/audio")
         var asked = 0
-        let control = CredentialEndpointControl.answering(false) { _, _, _ in asked += 1 }
+        let control = CredentialEndpointControl.answering(false) { _ in asked += 1 }
 
         let result = await CredentialEndpointFlow.authorize(
             providerID: provider,
@@ -177,7 +210,7 @@ final class CredentialEndpointNoticeTests: XCTestCase {
     func testAPassiveRequestAsksNothingAndGetsNoKey() async throws {
         let flow = makeFlow(bound: "https://api.openai.com:443", endpoint: "http://127.0.0.1:8765/v1/models")
         var asked = 0
-        let control = CredentialEndpointControl.answering(true) { _, _, _ in asked += 1 }
+        let control = CredentialEndpointControl.answering(true) { _ in asked += 1 }
 
         let result = await CredentialEndpointFlow.authorize(
             providerID: provider,
@@ -196,7 +229,7 @@ final class CredentialEndpointNoticeTests: XCTestCase {
     func testTheSameOriginAllowsWithNoAlert() async throws {
         let flow = makeFlow(bound: "https://api.openai.com:443", endpoint: "https://api.openai.com/v1/audio")
         var asked = 0
-        let control = CredentialEndpointControl.answering(true) { _, _, _ in asked += 1 }
+        let control = CredentialEndpointControl.answering(true) { _ in asked += 1 }
 
         let result = await CredentialEndpointFlow.authorize(
             providerID: provider,
@@ -210,4 +243,222 @@ final class CredentialEndpointNoticeTests: XCTestCase {
         XCTAssertEqual(result, .allowed(key))
         XCTAssertEqual(asked, 0)
     }
+
+    // MARK: - A raw stored value never reaches the alert
+
+    /// A stored binding that is not an origin is treated as no binding: the
+    /// alert names no old host and never shows the stored value, which may be
+    /// key-shaped.
+    func testAnUnparseableBindingIsNeverShownAsAnAddress() async throws {
+        let sentinel = "sk-key-shaped-stored-binding-9f3a"
+        let keychain = FlowKeychain()
+        keychain.seed([provider: key, "endpoint-origin:\(provider)": sentinel])
+        let store = CredentialBundleStore(
+            context: keychain.context(),
+            account: "com.anandlo.dot.flow-test",
+            legacyAccount: "anandlo-test"
+        )
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store(key, for: provider)
+        var asked: [CredentialEndpointQuestion] = []
+        let control = CredentialEndpointControl.answering(true) { asked.append($0) }
+
+        let result = await CredentialEndpointFlow.authorize(
+            providerID: provider,
+            endpoint: URL(string: "https://other.example/v1/audio")!,
+            purpose: .active,
+            control: control,
+            credentials: cache,
+            bundle: store
+        )
+
+        XCTAssertEqual(result, .allowed(key))
+        let question = try XCTUnwrap(asked.first)
+        XCTAssertNil(question.oldOrigins, "an unparseable binding was read as an origin")
+        XCTAssertEqual(question.oldHosts, [])
+        XCTAssertEqual(question.newHosts, ["other.example"])
+        let alert = CredentialEndpointAlertFactory.make(
+            providerID: question.providerID,
+            oldHosts: question.oldHosts,
+            newHosts: question.newHosts
+        )
+        XCTAssertFalse(alert.messageText.contains(sentinel), "a key-shaped stored value reached the alert title")
+        XCTAssertFalse(alert.informativeText.contains(sentinel), "a key-shaped stored value reached the alert body")
+        XCTAssertEqual(alert.messageText, "Send your OpenAI key to other.example?")
+        XCTAssertEqual(
+            alert.informativeText,
+            "Dot has not sent this key to other.example before. Only continue if that is the address you set."
+        )
+        XCTAssertEqual(try store.endpointOrigin(for: provider), "https://other.example:443")
+    }
+
+    // MARK: - One alert for every surface
+
+    /// Azure posts a check to one host and a transcription to another. A key
+    /// bound to one of them asks about the whole new set in one alert, naming
+    /// both hosts, and Continue binds both.
+    func testAnAzureQuestionNamesBothHostsAndContinueBindsBoth() async throws {
+        let azure = ProviderIdentifier.azure
+        let endpoints = ProviderRegistry.requestEndpoints(for: azure, config: .default)
+        let both = try XCTUnwrap(EndpointOriginSet(urls: endpoints))
+        let keychain = FlowKeychain()
+        keychain.seed([
+            azure: key,
+            "endpoint-origin:\(azure)": "https://eastus.stt.speech.microsoft.com:443",
+        ])
+        let store = CredentialBundleStore(
+            context: keychain.context(),
+            account: "com.anandlo.dot.flow-test",
+            legacyAccount: "anandlo-test"
+        )
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store(key, for: azure)
+        var asked: [CredentialEndpointQuestion] = []
+        let control = CredentialEndpointControl.answering(true) { asked.append($0) }
+
+        let result = await CredentialEndpointFlow.authorize(
+            providerID: azure,
+            endpoints: endpoints,
+            purpose: .active,
+            control: control,
+            credentials: cache,
+            bundle: store
+        )
+
+        XCTAssertEqual(result, .allowed(key))
+        let question = try XCTUnwrap(asked.first)
+        XCTAssertEqual(question.oldHosts, ["eastus.stt.speech.microsoft.com"])
+        XCTAssertEqual(question.newHosts, [
+            "eastus.api.cognitive.microsoft.com",
+            "eastus.stt.speech.microsoft.com",
+        ])
+        let alert = CredentialEndpointAlertFactory.make(
+            providerID: question.providerID,
+            oldHosts: question.oldHosts,
+            newHosts: question.newHosts
+        )
+        XCTAssertEqual(alert.buttons.map(\.title), ["Continue", "Not Now"])
+        XCTAssertEqual(try store.endpointOrigin(for: azure), both.description)
+    }
+
+    /// Two requests while an alert is up: the one asking the same question
+    /// waits for the same answer, one asking a different question is refused,
+    /// and only one alert is shown.
+    func testOneAlertAtATimeJoinsTheSameQuestionAndRefusesAnother() async throws {
+        let probe = CredentialEndpointProbe()
+        let control = probe.control
+        let first = try XCTUnwrap(question(new: "https://other.example:443"))
+        let second = try XCTUnwrap(question(new: "https://second.example:443"))
+        let answers = EndpointAnswerLog()
+
+        let join = Task { @MainActor in
+            answers.values.append(await control.ask(first))
+        }
+        for _ in 0 ..< 100 where !control.hasPendingQuestion {
+            await Task.yield()
+        }
+        XCTAssertTrue(control.hasPendingQuestion)
+        XCTAssertEqual(probe.askCount, 1)
+
+        let duplicate = Task { @MainActor in
+            answers.values.append(await control.ask(first))
+        }
+        for _ in 0 ..< 20 {
+            await Task.yield()
+        }
+        let refused = await control.ask(second)
+        XCTAssertFalse(refused, "a different question was answered while the first was pending")
+        XCTAssertEqual(probe.askCount, 1, "a second alert stacked on the one on screen")
+        XCTAssertEqual(probe.questions.first?.newHosts, ["other.example"])
+
+        probe.answer(true)
+        _ = await join.value
+        _ = await duplicate.value
+        XCTAssertEqual(answers.values, [true, true])
+        XCTAssertFalse(control.hasPendingQuestion)
+
+        let next = Task { @MainActor in
+            answers.values.append(await control.ask(second))
+        }
+        for _ in 0 ..< 100 where probe.askCount < 2 {
+            await Task.yield()
+        }
+        XCTAssertEqual(probe.askCount, 2, "the gate did not clear after the answer")
+        probe.answer(false)
+        _ = await next.value
+        XCTAssertEqual(answers.values, [true, true, false])
+    }
+
+    // MARK: - Focus
+
+    /// The alert brings Dot forward and hands focus back to the application it
+    /// interrupted, whether the person continues or not.
+    func testTheNativePresenterBringsBackTheApplicationItInterrupted() throws {
+        let log = FocusLog()
+        let focus = CredentialEndpointFocus(
+            remember: { log.steps.append("remember") },
+            activate: { log.steps.append("activate") },
+            restore: { log.steps.append("restore") }
+        )
+        let question = try XCTUnwrap(question(new: "https://other.example:443"))
+        let decline = NativeCredentialEndpointPresenter(offer: { _ in false }, focus: focus)
+        XCTAssertFalse(decline.present(question: question))
+        XCTAssertEqual(log.steps, ["remember", "activate", "restore"])
+
+        let accept = NativeCredentialEndpointPresenter(offer: { _ in true }, focus: focus)
+        XCTAssertTrue(accept.present(question: question))
+        XCTAssertEqual(
+            log.steps,
+            ["remember", "activate", "restore", "remember", "activate", "restore"]
+        )
+    }
+
+    // MARK: - Helpers
+
+    private func question(new: String) -> CredentialEndpointQuestion? {
+        guard let newOrigins = EndpointOriginSet(string: new) else { return nil }
+        return CredentialEndpointQuestion(
+            providerID: provider,
+            oldOrigins: EndpointOriginSet(string: "https://api.openai.com:443"),
+            newOrigins: newOrigins
+        )
+    }
+}
+
+/// A confirmation gate whose answer a test decides, with no dialog.
+@MainActor
+final class CredentialEndpointProbe {
+    private(set) var questions: [CredentialEndpointQuestion] = []
+    private var completions: [@MainActor (Bool) -> Void] = []
+
+    private(set) lazy var control: CredentialEndpointControl = CredentialEndpointControl {
+        [weak self] question, completion in
+        guard let self else { return false }
+        self.questions.append(question)
+        self.completions.append(completion)
+        return true
+    }
+
+    var askCount: Int { questions.count }
+
+    /// Answers every alert the probe has been handed.
+    func answer(_ allow: Bool) {
+        let pending = completions
+        completions.removeAll()
+        for completion in pending {
+            completion(allow)
+        }
+    }
+}
+
+/// The values a test task returns, written on the main actor.
+@MainActor
+final class EndpointAnswerLog {
+    var values: [Bool] = []
+}
+
+/// The steps the focus handover takes, written on the main actor.
+@MainActor
+private final class FocusLog {
+    var steps: [String] = []
 }

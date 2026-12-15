@@ -264,6 +264,10 @@ public final class CredentialBundleStore: @unchecked Sendable {
     }
 
     private func keyLocked(for providerID: String) throws -> String? {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return nil
+        }
         let before = snapshot()
         if let key = before.keys?[providerID], !key.isEmpty { return key }
         try ensureLoadedLocked(allowRetry: false)
@@ -309,6 +313,7 @@ public final class CredentialBundleStore: @unchecked Sendable {
     /// Reads the bundle's attribute list and migration marker at most once for
     /// the whole batch rather than once per provider.
     public func hasKeys(for providerIDs: [String]) -> Set<String> {
+        let providerIDs = providerIDs.filter(CredentialEndpointBinding.isValidProviderID)
         guard !providerIDs.isEmpty else { return [] }
         let snapshot = self.snapshot()
         if snapshot.unreadable { return [] }
@@ -398,6 +403,13 @@ public final class CredentialBundleStore: @unchecked Sendable {
         providerID: String,
         endpointOrigin: String?
     ) throws {
+        // A reserved slot is not a provider: an id that could spell one, or
+        // any other id Dot does not accept, is refused before the bundle is
+        // touched, so a configuration cannot write into another binding.
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            throw CredentialError.invalidProviderID
+        }
         // An explicit save is a new decision and may retry a refusal; it must
         // never bypass an unreadable bundle.
         try ensureLoadedLocked(allowRetry: true)
@@ -417,24 +429,101 @@ public final class CredentialBundleStore: @unchecked Sendable {
     /// - Parameter providerID: the provider whose binding is read.
     /// - Returns: the stored origin spelling, or `nil` when the key is unbound.
     public func endpointOrigin(for providerID: String) throws -> String? {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return nil
+        }
         transaction.lock()
         defer { transaction.unlock() }
         try ensureLoadedLocked(allowRetry: false)
         return snapshot().keys?[CredentialEndpointBinding.reservedKey(for: providerID)]
     }
 
-    /// Binds the key of `providerID` to one origin.
+    /// The binding as the in-memory snapshot holds it, without starting a
+    /// Keychain transaction.
+    ///
+    /// For tests that hold a write open: the state lock is free while a
+    /// Keychain call is in flight, so this answers while a transaction is
+    /// blocked.
+    func inMemoryEndpointOrigin(for providerID: String) -> String? {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else { return nil }
+        return snapshot().keys?[CredentialEndpointBinding.reservedKey(for: providerID)]
+    }
+
+    /// Binds the key of `providerID` to one stored origin set.
     ///
     /// - Parameters:
-    ///   - origin: the stored spelling, `scheme://host:port`.
+    ///   - origin: the stored spelling, the origins joined by commas.
     ///   - providerID: the provider whose key is bound.
     public func setEndpointOrigin(_ origin: String, for providerID: String) throws {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            throw CredentialError.invalidProviderID
+        }
         transaction.lock()
         defer { transaction.unlock() }
         try ensureLoadedLocked(allowRetry: true)
         var updated = snapshot().keys ?? [:]
         updated[CredentialEndpointBinding.reservedKey(for: providerID)] = origin
         try saveLocked(updated)
+    }
+
+    /// Binds the key of `providerID` in memory at once and writes the bundle
+    /// on a detached task.
+    ///
+    /// A silent bind happens inside a decision the caller is waiting on (the
+    /// first press at a provider's own address), so the decision sees the
+    /// binding immediately while the Keychain write stays off the calling
+    /// thread, like every other key write. The detached write reads the latest
+    /// in-memory map and skips the store if the key was removed meanwhile.
+    ///
+    /// - Parameters:
+    ///   - origin: the stored spelling, the origins joined by commas.
+    ///   - providerID: the provider whose key is bound.
+    /// - Returns: whether the binding was accepted. A failed Keychain write is
+    ///   logged and leaves the in-memory binding to be asked about again after
+    ///   the next launch.
+    @discardableResult
+    public func setEndpointOriginSoon(_ origin: String, for providerID: String) -> Bool {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return false
+        }
+        guard EndpointOriginSet(string: origin) != nil else { return false }
+        transaction.lock()
+        do {
+            try ensureLoadedLocked(allowRetry: true)
+        } catch {
+            transaction.unlock()
+            return false
+        }
+        var updated = snapshot().keys ?? [:]
+        updated[CredentialEndpointBinding.reservedKey(for: providerID)] = origin
+        publish(updated)
+        transaction.unlock()
+        Task.detached(priority: .userInitiated) { [weak self] in
+            self?.persistEndpointOriginSoon(origin, for: providerID)
+        }
+        return true
+    }
+
+    /// Writes a binding that was already published in memory.
+    ///
+    /// Runs on the detached task ``setEndpointOriginSoon(_:for:)`` starts, so
+    /// the Keychain call stays off the calling thread. The map is read again
+    /// under the transaction gate, and a key removed meanwhile cancels the
+    /// write so a deleted key cannot leave a binding behind.
+    private func persistEndpointOriginSoon(_ origin: String, for providerID: String) {
+        transaction.lock()
+        defer { transaction.unlock() }
+        var latest = snapshot().keys ?? [:]
+        guard latest[providerID] != nil else { return }
+        latest[CredentialEndpointBinding.reservedKey(for: providerID)] = origin
+        do {
+            try saveLocked(latest)
+        } catch {
+            Log.shared.warn("credential.binding.write_failed")
+        }
     }
 
     /// Removes one key from the bundle and from the older per-provider items.
@@ -445,6 +534,13 @@ public final class CredentialBundleStore: @unchecked Sendable {
     }
 
     private func deleteLocked(providerID: String) throws {
+        // A reserved slot is not a provider: an id that could spell one is
+        // refused before the bundle is touched, so no delete can remove a
+        // binding that belongs to another id.
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            throw CredentialError.invalidProviderID
+        }
         // Corrupt bytes still throw here and are never replaced. Once the bundle
         // is readable, suppression must be durable before this key or any legacy
         // item is removed.
@@ -559,7 +655,10 @@ public final class CredentialBundleStore: @unchecked Sendable {
               let list = attributes[kSecAttrGeneric as String] as? Data
         else { return [] }
         let text = String(data: list, encoding: .utf8) ?? ""
-        return Set(text.split(separator: ",").map(String.init))
+        return Set(
+            text.split(separator: ",").map(String.init)
+                .filter(CredentialEndpointBinding.isValidProviderID)
+        )
     }
 
     private func legacyServices(for providerID: String) -> [String] {
@@ -808,6 +907,11 @@ public final class CredentialBundleStore: @unchecked Sendable {
                 throw keychainWriteError(updateStatus)
             }
         }
+        publish(updated)
+    }
+
+    /// Publishes an in-memory key map as the store's current answer.
+    private func publish(_ updated: [String: String]) {
         state.lock()
         keys = updated
         refusal = nil
@@ -861,13 +965,32 @@ public enum CredentialStore {
         providerID: String,
         endpoint: URL
     ) async throws {
-        guard let origin = EndpointOrigin(url: endpoint)?.description else {
+        guard let origin = EndpointOriginSet(
+            urls: endpointsBound(by: providerID, endpoint: endpoint)
+        )?.description else {
             try await write(secret, providerID: providerID)
             return
         }
         try await Task.detached(priority: .userInitiated) {
             try CredentialStore.bundle.write(secret, providerID: providerID, endpointOrigin: origin)
         }.value
+    }
+
+    /// Every address a provider's requests can contact when its key is saved
+    /// for `endpoint`.
+    ///
+    /// Azure checks a key on the token host while a transcription posts it to
+    /// the speech host, so a saved Azure key is bound to both origins. Every
+    /// other provider uses the one address.
+    static func endpointsBound(by providerID: String, endpoint: URL) -> [URL] {
+        if providerID == ProviderIdentifier.azure {
+            return AzureSpeechProvider.requestURLs(
+                baseURL: endpoint,
+                region: AzureSpeechProvider.defaultRegion,
+                mode: AzureSpeechProvider.defaultRecognitionMode
+            )
+        }
+        return [endpoint]
     }
 
     /// The stored origin the key of `providerID` is bound to, when it is bound.
@@ -1115,11 +1238,15 @@ public enum CredentialError: Error, Equatable, LocalizedError {
     case unavailable(OSStatus)
     /// The Keychain answered with a status Dot does not understand.
     case unexpectedStatus(OSStatus)
+    /// The provider id is not one Dot stores keys for.
+    case invalidProviderID
 
     public var errorDescription: String? {
         switch self {
         case .unreadable:
             return "The stored API keys could not be read. Nothing was changed."
+        case .invalidProviderID:
+            return "That provider id cannot be stored."
         case .denied(let status), .unavailable(let status), .unexpectedStatus(let status):
             let message = SecCopyErrorMessageString(status, nil) as String? ?? "status \(status)"
             return "The Keychain refused the request: \(message)"

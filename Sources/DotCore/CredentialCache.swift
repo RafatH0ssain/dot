@@ -234,6 +234,10 @@ public final class CredentialCache: @unchecked Sendable {
     /// - Parameter providerID: the provider id, e.g. `openai`.
     /// - Returns: the key, or `nil` when the provider has none.
     public func key(for providerID: String) -> String? {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return nil
+        }
         if let source { return source.resolvedKey(for: providerID) }
         lock.lock()
         if resolved.contains(providerID) {
@@ -341,6 +345,10 @@ public final class CredentialCache: @unchecked Sendable {
         hasKey: (String) -> Bool = CredentialStore.hasKey,
         recorder: CredentialReadRecorder? = nil
     ) -> (outcome: Outcome, failure: CredentialAccessFailure?) {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return (.missing, nil)
+        }
         do {
             if let key = try read(providerID), !key.isEmpty {
                 if let signature = recorder?.signature() { recorder?.record(signature) }
@@ -361,6 +369,10 @@ public final class CredentialCache: @unchecked Sendable {
         providerID: String,
         recorder: CredentialReadRecorder? = nil
     ) -> Outcome {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return .missing
+        }
         let answer = resolveDetailed(providerID: providerID, recorder: recorder)
         CredentialAccessJournal.shared.record(
             providerID: providerID,
@@ -448,6 +460,10 @@ public final class CredentialCache: @unchecked Sendable {
     ///   - key: the key, or `nil` for "this provider has none".
     ///   - providerID: the provider id.
     public func store(_ key: String?, for providerID: String) {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return
+        }
         lock.lock()
         // One counter for every answer change. A per-provider count can repeat
         // after an invalidation, and a repeated generation makes the rebuild
@@ -544,6 +560,10 @@ public final class CredentialCache: @unchecked Sendable {
     /// therefore wait for the real answer. Callers that arrive while a read is
     /// running await the same task instead of starting a second decryption.
     public func resolved(for providerID: String) async -> String? {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else {
+            CredentialEndpointBinding.logInvalidProviderID()
+            return nil
+        }
         if let source { return source.resolvedKey(for: providerID) }
         let admission = self.admission(for: providerID)
         if admission.known { return admission.key }

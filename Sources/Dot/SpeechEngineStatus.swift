@@ -519,12 +519,13 @@ final class SpeechCredentialChecks: ObservableObject {
         config: DotConfig,
         purpose: CredentialEndpointBinding.Purpose
     ) async -> String? {
-        guard let endpoint = ProviderRegistry.requestEndpoint(for: providerID, config: config) else {
+        let endpoints = ProviderRegistry.requestEndpoints(for: providerID, config: config)
+        guard !endpoints.isEmpty else {
             return nil
         }
         let decision = await CredentialEndpointFlow.authorize(
             providerID: providerID,
-            endpoint: endpoint,
+            endpoints: endpoints,
             purpose: purpose,
             control: purpose == .active ? endpointControl : nil,
             credentials: cache,
