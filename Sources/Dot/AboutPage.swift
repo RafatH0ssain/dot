@@ -1788,7 +1788,20 @@ struct AboutPage: View {
     /// frame stamps its epoch, so that frame is t = 0 and paints the start
     /// pose by construction.
     private func windowChanged(_ window: ObjectIdentifier?) {
-        guard windowIdentity != window else { return }
+        guard windowIdentity != window else {
+            // SwiftUI can dismantle the window bridge and build a new one in
+            // the same update, as the Settings page host does when it swaps
+            // its root view. The page keeps its identity and its store, but
+            // the dismantle detached the store and cleared the probe without
+            // writing the page's state, so the rebuilt bridge's report of the
+            // window this page already names is its chance to attach again.
+            if window != nil, let store {
+                probe?.windowPresent = true
+                probe?.windowIdentity = window
+                attach(store)
+            }
+            return
+        }
         probe?.windowReports.append(window)
         let previous = windowIdentity
         windowIdentity = window

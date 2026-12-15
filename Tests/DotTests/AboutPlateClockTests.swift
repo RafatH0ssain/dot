@@ -30,6 +30,16 @@ final class AboutPlateClockTests: XCTestCase {
         while Date() < end { RunLoop.current.run(until: Date().addingTimeInterval(0.005)) }
     }
 
+    /// Runs the main loop until `condition` holds, or `seconds` pass.
+    @discardableResult
+    private func wait(until condition: () -> Bool, seconds: Double = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition(), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+        }
+        return condition()
+    }
+
     private func makeHost(now: (@MainActor @Sendable () -> Double)? = nil) throws -> Host {
         FontFixture.register()
         let probe = AboutLiveProbe()
@@ -45,7 +55,11 @@ final class AboutPlateClockTests: XCTestCase {
         let window = OcclusionWindow(size: size)
         window.contentView = hosting
         window.orderFrontRegardless()
-        pump(0.1)
+        // The page reports its window from a posted task, which can arrive
+        // later than a fixed pump on a busy machine.
+        let attached = wait(until: { probe.store != nil && probe.windowPresent == true })
+        XCTAssertTrue(attached, "the page never attached to its window")
+        pump(0.05)
         return Host(window: window, hosting: hosting, probe: probe)
     }
 
@@ -121,6 +135,129 @@ final class AboutPlateClockTests: XCTestCase {
         let newest = try XCTUnwrap(input.ripples.min(by: { $0.elapsed < $1.elapsed }))
         let anchor = try XCTUnwrap(store.ripples.max(by: { $0.startedAt < $1.startedAt }))
         XCTAssertEqual(newest.elapsed, now - anchor.startedAt, accuracy: 6, "the resumed frame is not the frame of now")
+    }
+
+    /// The plate inside the real Settings window.
+    ///
+    /// The retained page host keeps a visited page alive and hides it with
+    /// `NSView.isHidden`, and the retained window is ordered out on close. The
+    /// plate's ticker must deliver nothing while the page or the window cannot
+    /// be seen, resume within two frames when the page is shown again, and
+    /// draw the frame of now rather than one from before the hide.
+    func testTheSettingsWindowStopsAndResumesThePlateClock() throws {
+        XCTAssertTrue(FontFixture.register())
+        DotMotion.reducesMotionOverride = false
+        AboutEntranceGate.lastStartedAt = AboutTimebase.now()
+        defer {
+            DotMotion.reducesMotionOverride = nil
+            AboutEntranceGate.lastStartedAt = nil
+        }
+        let probe = AboutLiveProbe()
+        let selection = SettingsReplaySelection()
+        selection.aboutProbe = probe
+        // The replay selection starts on General; name About before the window
+        // opens so the later switch to General is a change the page sees.
+        selection.page = .about
+        let controller = SettingsWindowController(offscreen: true)
+        let store = ConfigStore(config: .default)
+        controller.show(
+            store: store,
+            providers: MenuBuilder.providerRows(config: store.config) { _ in false },
+            tab: 4,
+            onChange: {},
+            onSetAPIKey: { _, _ in nil },
+            onChangeShortcut: {},
+            selectionBinding: selection
+        )
+        defer { controller.close() }
+        // The cached page host swaps its root view once as the window opens,
+        // which rebuilds the page's window bridge; wait until the page has
+        // attached for good before reading anything from it.
+        XCTAssertTrue(
+            wait(until: { probe.store != nil && probe.windowPresent == true }),
+            "the About page never attached inside the Settings window")
+        pump(0.15)
+        XCTAssertTrue(wait(until: { probe.store != nil }), "the rebuilt About page left no store")
+        let window = try XCTUnwrap(
+            NSApplication.shared.windows.last { $0.title == "Dot Settings" },
+            "no Settings window exists")
+        XCTAssertEqual(window.frame.origin.x, -20_000, "the Settings window was placed on a display")
+        let motion = try XCTUnwrap(probe.store, "the About page made no store")
+        let ticker = try XCTUnwrap(plateTicker(in: window.contentView), "the About plate has no ticker")
+        let click = CGPoint(x: 200, y: 60)
+
+        // A click ring is spreading on the plate.
+        motion.emitRipple(at: click, at: AboutTimebase.now())
+        pump(0.15)
+        XCTAssertGreaterThan(motion.tick, 0, "the opening About page did not tick")
+
+        // Switching away hides the cached page. A ring is kept alive through
+        // the whole second, so only the hidden page can stop the clock.
+        selection.page = .general
+        pump(0.1)
+        let hiddenTicker = ticker.deliveredFrames
+        let hiddenClock = motion.tick
+        for _ in 0..<4 {
+            motion.emitRipple(at: click, at: AboutTimebase.now())
+            pump(0.25)
+        }
+        XCTAssertEqual(motion.tick - hiddenClock, 0, "the plate clock ticked while the page was hidden")
+        XCTAssertLessThanOrEqual(
+            ticker.deliveredFrames - hiddenTicker, 1,
+            "the ticker delivered \(ticker.deliveredFrames - hiddenTicker) frames while the page was hidden")
+        XCTAssertFalse(ticker.isRunning, "the ticker is still running while the page is hidden")
+
+        // Switching back resumes the clock within two frames.
+        selection.page = .about
+        motion.emitRipple(at: click, at: AboutTimebase.now())
+        let resumeTicker = ticker.deliveredFrames
+        let resumeClock = motion.tick
+        var resumedAfter = -1
+        let resumeDeadline = Date().addingTimeInterval(1)
+        while Date() < resumeDeadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.001))
+            if motion.tick > resumeClock {
+                resumedAfter = ticker.deliveredFrames - resumeTicker
+                break
+            }
+        }
+        XCTAssertGreaterThanOrEqual(resumedAfter, 0, "the plate clock did not resume when the page was shown")
+        XCTAssertLessThanOrEqual(resumedAfter, 2, "the plate clock resumed after \(resumedAfter) ticker frames")
+
+        // The ring the resumed frame draws is the frame of now, not one from
+        // before the hide.
+        let now = AboutTimebase.now()
+        let frame = motion.frameInput()
+        let drawn = try XCTUnwrap(frame.ripples.min { $0.elapsed < $1.elapsed }, "the resumed frame drew no ring")
+        let anchor = try XCTUnwrap(motion.ripples.max { $0.startedAt < $1.startedAt }, "the store kept no ring anchor")
+        XCTAssertEqual(drawn.elapsed, now - anchor.startedAt, accuracy: 6, "the resumed frame is not the frame of now")
+
+        // The retained close orders the window out and keeps the page alive;
+        // the clock must stop.
+        motion.emitRipple(at: click, at: AboutTimebase.now())
+        controller.close()
+        pump(0.1)
+        let closedTicker = ticker.deliveredFrames
+        let closedClock = motion.tick
+        for _ in 0..<4 {
+            motion.emitRipple(at: click, at: AboutTimebase.now())
+            pump(0.25)
+        }
+        XCTAssertEqual(motion.tick - closedClock, 0, "the plate clock ticked after the window was ordered out")
+        XCTAssertLessThanOrEqual(
+            ticker.deliveredFrames - closedTicker, 1,
+            "the ticker delivered \(ticker.deliveredFrames - closedTicker) frames after the window was ordered out")
+        XCTAssertFalse(ticker.isRunning, "the ticker is still running after the window was ordered out")
+    }
+
+    /// The plate's ticker inside a view tree.
+    private func plateTicker(in view: NSView?) -> AboutPlateTicker? {
+        guard let view else { return nil }
+        if let plate = view as? AboutPlateClickView { return plate.ticker }
+        for sub in view.subviews {
+            if let found = plateTicker(in: sub) { return found }
+        }
+        return nil
     }
 
     /// Pointer events at 60 Hz still give a dot whose pose changes smoothly at
