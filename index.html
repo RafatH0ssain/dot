@@ -1754,20 +1754,25 @@ h2.sec{font-family:var(--display);font-weight:400;font-size:clamp(28px,3.4vw,46p
   }, { threshold: 0.3 }).observe(frame);
 
   /* The frame settles onto the page as it scrolls into view: tilted back and
-     slightly small at the fold, flat and full size by a third of the way up. */
+     slightly small at the fold, flat and full size by a third of the way up.
+     Scroll work reads layout while the scroll event is dispatched, before this
+     frame's animation callbacks (the demo's among them) write any style, and
+     writes from its own callback, so the demo's writes are never pending when
+     it reads. */
   if (!reduce) {
-    var ticking = false;
+    var ticking = false, tiltView = 0, tiltTop = 0;
+    var readTilt = function () { tiltView = window.innerHeight; tiltTop = frame.getBoundingClientRect().top; };
     var tilt = function () {
       ticking = false;
-      var vh = window.innerHeight, top = frame.getBoundingClientRect().top;
+      var vh = tiltView, top = tiltTop;
       var x = clamp((vh - top) / (vh / 3)), p = x * x * (3 - 2 * x);
       /* Flat must be exactly flat: any residual tilt or scale resamples the HUD. */
       frame.style.transform = p >= 1 ? 'none' : 'rotateX(' + ((1 - p) * 16) + 'deg) scale(' + mix(0.9, 1, p) + ')';
       frame.style.opacity = p >= 1 ? '1' : mix(0.55, 1, p);
       if (p > 0.92 && !settled) { settled = true; setPlaying(wanted); }
     };
-    window.addEventListener('scroll', function () { if (!ticking) { ticking = true; requestAnimationFrame(tilt); } }, { passive: true });
-    tilt();
+    window.addEventListener('scroll', function () { readTilt(); if (!ticking) { ticking = true; requestAnimationFrame(tilt); } }, { passive: true });
+    readTilt(); tilt();
   }
 
   var reveal = new IntersectionObserver(function (entries) {
@@ -1780,31 +1785,41 @@ h2.sec{font-family:var(--display);font-weight:400;font-size:clamp(28px,3.4vw,46p
   /* The step nearest the middle of the viewport owns the stage; its visual
      restarts from its first frame so every step is seen from the start. */
   var steps = document.querySelectorAll('.step'), panels = document.querySelectorAll('.panel');
-  var rail = $('rail'), story = $('story'), current = -1, storyTicking = false;
+  var rail = $('rail'), story = $('story'), current = -1, storyTicking = false, storyStep = 0, storyRail = 0;
   function show(i) {
     if (i === current) return;
     current = i;
+    /* Rewound before the classes change, so finding the loops reads the style the
+       frame already has instead of forcing the new one; paused until then, they play
+       from 0 once the panel is on. The panel's own fades are transitions and run on. */
+    if (panels[i] && panels[i].getAnimations) {
+      panels[i].getAnimations({ subtree: true }).forEach(function (an) { if (!an.transitionProperty) an.currentTime = 0; });
+    }
     for (var k = 0; k < steps.length; k++) {
       steps[k].classList.toggle('on', k === i);
       panels[k].classList.toggle('on', k === i);
     }
-    if (panels[i] && panels[i].getAnimations) {
-      panels[i].getAnimations({ subtree: true }).forEach(function (an) { an.currentTime = 0; });
-    }
   }
-  function followStory() {
-    storyTicking = false;
+  /* Read in the scroll event, as the tilt is; show() changes only opacity,
+     transforms and which loops run, so the story's box reads the same before
+     or after it. */
+  function readStory() {
     var mid = window.innerHeight * 0.5, best = 0, dist = Infinity;
     for (var k = 0; k < steps.length; k++) {
       var r = steps[k].getBoundingClientRect(), d = Math.abs((r.top + r.bottom) / 2 - mid);
       if (d < dist) { dist = d; best = k; }
     }
-    show(best);
     var sr = story.getBoundingClientRect();
-    rail.style.transform = 'scaleX(' + clamp((mid - sr.top) / Math.max(1, sr.height)) + ')';
+    storyStep = best;
+    storyRail = clamp((mid - sr.top) / Math.max(1, sr.height));
   }
-  window.addEventListener('scroll', function () { if (!storyTicking) { storyTicking = true; requestAnimationFrame(followStory); } }, { passive: true });
-  window.addEventListener('resize', followStory);
+  function followStory() {
+    storyTicking = false;
+    show(storyStep);
+    rail.style.transform = 'scaleX(' + storyRail + ')';
+  }
+  window.addEventListener('scroll', function () { readStory(); if (!storyTicking) { storyTicking = true; requestAnimationFrame(followStory); } }, { passive: true });
+  window.addEventListener('resize', function () { readStory(); followStory(); });
 
   /* The sticky stage keeps its 17 loops off until it is actually on screen. */
   var stageEl = story && story.querySelector('.story__stage');
@@ -1834,7 +1849,7 @@ h2.sec{font-family:var(--display);font-weight:400;font-size:clamp(28px,3.4vw,46p
       document.body.removeChild(ta);
     });
   });
-  followStory();
+  readStory(); followStory();
 
   /* Install commands: one tab per way in, arrow keys move between them. A
      command wider than the bar scrolls, faded at the edge while more follows. */
