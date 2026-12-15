@@ -83,7 +83,9 @@ extension HUDView {
                             onEndEditing: { actions.endInlineEdit?($0) },
                             onUpdateText: { target, updated in
                                 actions.updateTranscript?(target, updated)
-                            }
+                            },
+                            stackPool: model.transcriptStacks,
+                            destinationWidth: model.cardSize.width
                         )
                         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                         .frame(height: transcriptBodyHeight(card))
@@ -117,13 +119,21 @@ extension HUDView {
     @ViewBuilder
     func draftBody(_ card: RewriteCard) -> some View {
         let text = card.visibleBodyText
+        // Counted once per published card, not on every frame of the ramp.
+        let length = card.draftChunks.isEmpty ? 0 : text.count
         FrameRewriteDraftBody(
             source: frameSource,
             text: text,
+            length: length,
             chunks: card.draftChunks,
             reduceMotion: reduceMotion,
             content: { text, runs in
-                AnyView(runs.isEmpty ? Text(text) : HUDView.rampedText(text, runs: runs, usesSystemInk: usesSystemInk))
+                AnyView(runs.isEmpty ? Text(text) : HUDView.rampedText(
+                    text,
+                    runs: runs,
+                    length: length,
+                    usesSystemInk: usesSystemInk
+                ))
             }
         )
     }
@@ -135,23 +145,34 @@ extension HUDView {
     /// already sets, and only the alpha of the newest words differs.
     ///
     /// - Parameters:
+    /// The runs sit at the end of the draft, so their positions are found by
+    /// walking back from the end, and the words before the first run (the
+    /// settled part, which grows by one append per frame at most) are kept
+    /// from the frame before while the draft and the boundary are the same.
+    /// A frame's work is the arriving tail, not the paragraph.
+    ///
+    /// - Parameters:
     ///   - text: the whole draft.
     ///   - runs: the character ranges that are still arriving, in ascending order.
+    ///   - length: how many characters `text` holds.
     ///   - usesSystemInk: whether the arriving words take the semantic primary ink.
     /// - Returns: the paragraph in pieces.
     static func rampedText(
         _ text: String,
         runs: [RewriteDraftRamp.Run],
+        length: Int,
         usesSystemInk: Bool
     ) -> Text {
         var composed = Text("")
         var cursor = text.startIndex
         for run in runs {
-            let lower = text.index(text.startIndex, offsetBy: run.range.lowerBound)
-            let upper = text.index(text.startIndex, offsetBy: run.range.upperBound)
+            let lower = text.index(text.endIndex, offsetBy: run.range.lowerBound - length)
+            let upper = text.index(text.endIndex, offsetBy: run.range.upperBound - length)
             guard lower >= cursor else { continue }
             if lower > cursor {
-                composed = composed + Text(String(text[cursor ..< lower]))
+                composed = composed + (cursor == text.startIndex
+                    ? settledPrefix(of: text, upTo: lower, boundary: run.range.lowerBound)
+                    : Text(String(text[cursor ..< lower])))
             }
             composed = composed + Text(String(text[lower ..< upper]))
                 .foregroundStyle(usesSystemInk
@@ -163,6 +184,18 @@ extension HUDView {
             composed = composed + Text(String(text[cursor...]))
         }
         return composed
+    }
+
+    /// The draft's settled words as one piece, kept for the next frame.
+    private static var settledPrefixMemo: (text: String, boundary: Int, piece: Text)?
+
+    private static func settledPrefix(of text: String, upTo end: String.Index, boundary: Int) -> Text {
+        if let memo = settledPrefixMemo, memo.boundary == boundary, memo.text == text {
+            return memo.piece
+        }
+        let piece = Text(String(text[text.startIndex ..< end]))
+        settledPrefixMemo = (text, boundary, piece)
+        return piece
     }
 
     /// The position VoiceOver reads for the selected version.
@@ -224,6 +257,8 @@ extension HUDView {
 private struct FrameRewriteDraftBody: View {
     let source: HUDFrameSource
     let text: String
+    /// How many characters `text` holds, or `0` when nothing is arriving.
+    let length: Int
     let chunks: [RewriteDraftChunk]
     let reduceMotion: Bool
     let content: (String, [RewriteDraftRamp.Run]) -> AnyView
@@ -232,7 +267,7 @@ private struct FrameRewriteDraftBody: View {
         let time = chunks.isEmpty ? 0 : source.rewriteTime
         let runs = RewriteDraftRamp.runs(
             chunks: chunks,
-            length: text.count,
+            length: length,
             time: time,
             reduceMotion: reduceMotion
         )
@@ -1080,15 +1115,53 @@ struct RewriteChipFocus: Equatable {
 /// The row's overflow decision is made from the same measurement the layout
 /// test uses, so "is there more than fits" is a number rather than a guess at
 /// what SwiftUI did inside a scroll view.
+///
+/// The row asks for its widths on every body evaluation, so each title is
+/// measured once and remembered. The memory is keyed by title and belongs to
+/// the face it was measured in: a different font (the bundled face registered
+/// after a fallback measured) empties it. It holds at most ``cacheLimit``
+/// titles and starts over when it would hold more.
+@MainActor
 enum RewriteChipMetrics {
+    static let cacheLimit = 256
+    private static var widths: [String: CGFloat] = [:]
+    private static var measuredFont: NSFont?
+    #if DEBUG
+    /// How many titles have been measured with the text system.
+    static var debugMeasurements = 0
+    #endif
+
     /// The width of one chip, padding included.
     static func chipWidth(_ title: String) -> CGFloat {
-        let attributes: [NSAttributedString.Key: Any] = [
-            .font: DotType.nsFont(HUDRewriteLayout.chipFontSize, .medium),
-        ]
+        let font = DotType.nsFont(HUDRewriteLayout.chipFontSize, .medium)
+        if font !== measuredFont {
+            widths.removeAll(keepingCapacity: true)
+            measuredFont = font
+        }
+        if let width = widths[title] { return width }
+        let width = measuredChipWidth(title, font: font)
+        if widths.count >= cacheLimit {
+            widths.removeAll(keepingCapacity: true)
+        }
+        widths[title] = width
+        return width
+    }
+
+    /// The width of one chip measured now, with no memory.
+    static func measuredChipWidth(
+        _ title: String,
+        font: NSFont = DotType.nsFont(HUDRewriteLayout.chipFontSize, .medium)
+    ) -> CGFloat {
+        #if DEBUG
+        debugMeasurements += 1
+        #endif
+        let attributes: [NSAttributedString.Key: Any] = [.font: font]
         return ceil((title as NSString).size(withAttributes: attributes).width)
             + HUDRewriteLayout.chipHPadding * 2
     }
+
+    /// How many titles are remembered.
+    static var cachedTitleCount: Int { widths.count }
 
     /// The width of a row of titles, gaps included.
     static func rowWidth(_ titles: [String]) -> CGFloat {

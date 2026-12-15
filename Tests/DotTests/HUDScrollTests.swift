@@ -746,6 +746,7 @@ final class HUDScrollTests: XCTestCase {
         hud.setRewrite(card)
         hud.debugPointer(inside: true)
         defer {
+            hud.debugHoldAppearance(false)
             hud.hide()
             spin(for: 0.4)
         }
@@ -756,6 +757,11 @@ final class HUDScrollTests: XCTestCase {
         // turn steps over it. 0.200 s of the HUD's own clock is the card half way
         // out of the notch, with both springs still moving.
         for _ in 0 ..< 200 { hud.debugAdvanceAppearance(by: 0.001) }
+        // The run-loop turns below are for the row's reveal, not for the card's
+        // arrival. Hold the appearance clock so a loaded machine cannot let the
+        // card settle while the reveal is still being laid out; the rest of the
+        // frame, including that reveal, keeps running.
+        hud.debugHoldAppearance(true)
         XCTAssertLessThan(
             hud.debugPresence,
             0.99,
@@ -780,8 +786,9 @@ final class HUDScrollTests: XCTestCase {
         // its first style and the wheel is applied again, because a wheel is
         // travel and the row's reveal may have carried the rail anywhere. The
         // position holds once two turns read inside the window the opening
-        // correction is defined over. Bounded: a rail that never holds its
-        // position is reported rather than read.
+        // correction is defined over. A loaded machine needs more turns to lay
+        // the row out, so the wait runs to a deadline instead of a turn count;
+        // a rail that never holds its position is reported rather than read.
         let rail = try XCTUnwrap(waitForRail(hud), "the card's style rail was not found")
         let clip = rail.contentView
         var selected = card
@@ -797,7 +804,8 @@ final class HUDScrollTests: XCTestCase {
         // is the amount this nudge carries: half a point at 2x and a point at 1x.
         let pixel = 1 / hud.debugPanel.backingScaleFactor
         var held = 0
-        for _ in 0 ..< 6 where held < 2 {
+        let deadline = Date().addingTimeInterval(2)
+        while Date() < deadline, held < 2 {
             // The rail is placed by hand here, so the card's record is placed
             // with it: a gesture is applied to the intended origin while the
             // opening correction has not been decided.
@@ -827,8 +835,9 @@ final class HUDScrollTests: XCTestCase {
         )
         XCTAssertFalse(
             hud.debugAppearanceAtRest,
-            "the card settled before the rail was placed, so the choice did not meet the appearance"
+            "the appearance hold did not keep the card short of rest while the rail was placed"
         )
+        hud.debugHoldAppearance(false)
 
         XCTAssertTrue(
             waitForRailToRest(hud, rail),

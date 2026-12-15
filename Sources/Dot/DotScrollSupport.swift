@@ -405,12 +405,24 @@ final class DotPageDocumentView: NSView {
 /// document view, and the scroll-offset-driven bottom paper fade overlay.
 @MainActor
 class DotPageScrollHostView: NSView {
+    #if DEBUG
+    static var debugInitCount = 0
+    static var debugRootViewUpdateCount = 0
+
+    static func debugResetInitCount() { debugInitCount = 0 }
+    static func debugResetRootViewUpdateCount() { debugRootViewUpdateCount = 0 }
+    #endif
+
     let scrollView = DotPageScrollView()
     let hostingView: NSHostingView<AnyView>
+    var rootRevision = -1
     let bottomFadeView = DotBottomFadeOverlayView()
     let documentView = DotPageDocumentView()
 
     init(rootView: AnyView) {
+        #if DEBUG
+        Self.debugInitCount += 1
+        #endif
         self.hostingView = NSHostingView(rootView: rootView)
         super.init(frame: .zero)
 
@@ -467,6 +479,13 @@ class DotPageScrollHostView: NSView {
     override func layout() {
         super.layout()
         scrollView.updateScrollMetrics()
+    }
+
+    func setRootView(_ view: AnyView) {
+        hostingView.rootView = view
+        #if DEBUG
+        Self.debugRootViewUpdateCount += 1
+        #endif
     }
 
     func setColorScheme(_ scheme: ColorScheme?) {

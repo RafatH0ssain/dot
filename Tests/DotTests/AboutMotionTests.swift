@@ -1057,6 +1057,35 @@ final class AboutMotionTests: XCTestCase {
         }
     }
 
+    /// The same leaf with one and with five ripples alive while the pointer
+    /// crosses the plate every frame.
+    func testTheMatrixCanvasDrawWithRipplesMeetsTheFrameBudget() throws {
+        for count in [1, 5] {
+            let durations = try UIPreview.measureMatrixDraw(frames: 300, ripples: count)
+            XCTAssertEqual(durations.count, 300, "frames without a canvas draw at \(count) ripples")
+            let sorted = durations.sorted()
+            let middle = sorted[sorted.count / 2]
+            let high = sorted[Int(Double(sorted.count - 1) * 0.95)]
+            let maximum = sorted.last ?? 0
+            print(
+                String(
+                    format: "MATRIX-DRAW-RIPPLES-%d p50 %.4f p95 %.4f max %.4f",
+                    count,
+                    middle,
+                    high,
+                    maximum
+                )
+            )
+            if FrameTiming.isEnforced {
+                XCTAssertLessThanOrEqual(
+                    high,
+                    2.0,
+                    "the matrix canvas draw misses the frame budget at \(count) ripples"
+                )
+            }
+        }
+    }
+
     // MARK: Helpers
 
     private func distance(from point: CGPoint, to frame: CGRect) -> CGFloat {

@@ -364,7 +364,7 @@ final class VisualizerCGRendererTests: XCTestCase {
             initialBuildsB += 1
             return makeFrame()
         })
-        let layerB = try XCTUnwrap(viewB.layer as? LiveVisualizerLayer)
+        let layerB = viewB.drawingLayer
         XCTAssertTrue(sink.isAttached(to: layerB))
         XCTAssertEqual(initialBuildsB, 0, "sink already has latestFrame from viewA")
 

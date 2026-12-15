@@ -24,6 +24,8 @@ struct HUDActionFeedback: Equatable, Sendable {
 /// so a frame is one assignment instead of a tree walk.
 @MainActor
 final class HUDModel: ObservableObject {
+    /// The transcript text stack this island hands from card to card.
+    let transcriptStacks = HUDTranscriptStackPool()
     /// What the card is showing.
     @Published var mode: HUDMode = .message(text: "", symbol: "info.circle")
     /// The size the card is heading for.

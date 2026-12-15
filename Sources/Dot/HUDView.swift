@@ -380,6 +380,7 @@ struct HUDView: View {
             .padding(.horizontal, HUDTheme.padding)
             .frame(maxWidth: .infinity)
             .frame(height: showsLiveText ? HUDState.headerHeight : HUDState.recordingHeight)
+            .countsRecordingHeaderMounts()
 
             if showsLiveText {
                 FrameLiveTextBody(
@@ -591,7 +592,9 @@ struct HUDView: View {
             onEndEditing: { actions.endInlineEdit?($0) },
             onUpdateText: { target, updated in
                 actions.updateTranscript?(target, updated)
-            }
+            },
+            stackPool: model.transcriptStacks,
+            destinationWidth: model.cardSize.width
         )
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .frame(height: height ?? transcriptBodyHeight)
@@ -1866,6 +1869,19 @@ extension HUDDelivery {
 /// exact character position. Pressing `Enter` concludes inline editing and
 /// releases keyboard focus; pressing `Shift + Enter` inserts a newline.
 private final class HUDTranscriptScrollView: NSScrollView {
+    /// The width the island's card is heading for, when the island sets one.
+    ///
+    /// The card's size spring widens the body on every frame of the stop
+    /// transition. Laid out at the width of the frame, the text would be laid
+    /// out again on each of those frames; laid out at the width the card is
+    /// heading for, it is laid out once and the card clips it while it grows.
+    var destinationWidth: CGFloat? {
+        didSet {
+            guard destinationWidth != oldValue else { return }
+            syncDocumentWidthIfNeeded()
+        }
+    }
+
     override func layout() {
         super.layout()
         syncDocumentWidthIfNeeded()
@@ -1878,6 +1894,10 @@ private final class HUDTranscriptScrollView: NSScrollView {
 
     func syncDocumentWidthIfNeeded() {
         guard let textView = documentView as? NSTextView else { return }
+        if let destinationWidth {
+            holdContainerAtDestination(destinationWidth, textView: textView)
+            return
+        }
         let targetWidth = contentView.bounds.width
         guard targetWidth > 1 else { return }
         let widthMismatch = abs(textView.frame.width - targetWidth) > 0.5
@@ -1898,10 +1918,145 @@ private final class HUDTranscriptScrollView: NSScrollView {
                     height: .greatestFiniteMagnitude
                 )
             }
+            #if DEBUG
+            HUDTextPreparation.ensureLayouts += 1
+            #endif
             textView.layoutManager?.ensureLayout(for: container)
         }
+        #if DEBUG
+        HUDTextPreparation.sizeToFits += 1
+        #endif
         textView.sizeToFit()
     }
+
+    /// Holds the text container at the width the clip view will have once the
+    /// card has settled: the destination less what a legacy scroller takes
+    /// beside the clip view (an overlay scroller takes nothing).
+    ///
+    /// AppKit keeps the text view itself as wide as the clip view on every
+    /// frame (`NSTextView` follows its clip view's frame changes); with the
+    /// container no longer tracking it, those frames do not lay the text out
+    /// again. The text is laid out once, and again only if the scroller
+    /// appears or goes, which changes the width the text has.
+    private func holdContainerAtDestination(_ destinationWidth: CGFloat, textView: NSTextView) {
+        guard bounds.width > 1, let container = textView.textContainer else { return }
+        if container.widthTracksTextView {
+            container.widthTracksTextView = false
+        }
+        // The scroller's own width, not the clip view's shortfall: the clip
+        // view's edge is snapped to the pixel grid, so that difference moves
+        // by a fraction of a point from frame to frame while the scroller
+        // does not.
+        let takesWidth = contentView.frame.width < bounds.width - 1
+        let scrollerWidth = takesWidth
+            ? verticalScroller?.frame.width ?? bounds.width - contentView.frame.width
+            : 0
+        let insetWidth = textView.textContainerInset.width * 2
+        let targetContainerWidth = max(120, destinationWidth - scrollerWidth - insetWidth)
+        guard abs(container.containerSize.width - targetContainerWidth) > 0.5 else { return }
+        container.containerSize = NSSize(width: targetContainerWidth, height: .greatestFiniteMagnitude)
+        #if DEBUG
+        HUDTextPreparation.ensureLayouts += 1
+        HUDTextPreparation.sizeToFits += 1
+        #endif
+        textView.layoutManager?.ensureLayout(for: container)
+        textView.sizeToFit()
+    }
+}
+
+#if DEBUG
+/// How often the transcript's text is measured and laid out, for the tests
+/// that hold each card to one pass of each kind.
+@MainActor
+enum HUDTextPreparation {
+    /// Card heights measured with the text system.
+    static var heightMeasurements = 0
+    /// Card heights answered from the last measurement.
+    static var heightMemoHits = 0
+    /// Text storages given a new string.
+    static var storageReplacements = 0
+    /// `ensureLayout(for:)` calls on the transcript's text container.
+    static var ensureLayouts = 0
+    /// `sizeToFit()` calls on the transcript's text view.
+    static var sizeToFits = 0
+
+    static func reset() {
+        heightMeasurements = 0
+        heightMemoHits = 0
+        storageReplacements = 0
+        ensureLayouts = 0
+        sizeToFits = 0
+    }
+}
+
+/// How often a part of the card was put on screen.
+@MainActor
+enum HUDDebugMounts {
+    /// The recording card's header row: the live dot, the clock, the
+    /// visualizer and the stop and cancel buttons.
+    static var recordingHeader = 0
+}
+#endif
+
+extension View {
+    /// Counts the recording header's mounts in a DEBUG build; nothing otherwise.
+    @ViewBuilder
+    func countsRecordingHeaderMounts() -> some View {
+        #if DEBUG
+        onAppear { HUDDebugMounts.recordingHeader += 1 }
+        #else
+        self
+        #endif
+    }
+}
+
+/// The transcript's scroll view and text view, kept for the life of one
+/// island.
+///
+/// Every card used to build its own text stack: a scroll view, a text view,
+/// its storage, layout manager and container, on the frame the card first
+/// draws. The island keeps one stack and hands it to the next card, reset to
+/// a fresh state. A second transcript view that appears while the kept stack
+/// is still on screen (a version change cross-fades two of them) gets a stack
+/// of its own, which is not kept.
+@MainActor
+final class HUDTranscriptStackPool {
+    private var stack: NSScrollView?
+    private var isAttached = false
+    #if DEBUG
+    /// How many cards took the kept stack instead of building one.
+    private(set) var debugReuses = 0
+    #endif
+
+    /// The kept stack, when no card is using it.
+    fileprivate func take() -> NSScrollView? {
+        guard let stack, !isAttached else { return nil }
+        isAttached = true
+        #if DEBUG
+        debugReuses += 1
+        #endif
+        return stack
+    }
+
+    /// Keeps a stack a card just built, when none is kept yet.
+    fileprivate func adopt(_ scrollView: NSScrollView) {
+        guard stack == nil else { return }
+        stack = scrollView
+        isAttached = true
+    }
+
+    fileprivate func owns(_ scrollView: NSScrollView) -> Bool {
+        stack === scrollView
+    }
+
+    fileprivate func release(_ scrollView: NSScrollView) {
+        guard stack === scrollView else { return }
+        isAttached = false
+    }
+
+    #if DEBUG
+    var debugStack: NSScrollView? { stack }
+    #endif
 }
 
 struct HUDInlineTranscriptView: NSViewRepresentable {
@@ -1913,6 +2068,12 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
     var canEdit: (InlineEditTarget) -> Bool
     var onEndEditing: (InlineEditTarget) -> Void
     var onUpdateText: (InlineEditTarget, String) -> Void
+    /// Where the island keeps its text stack between cards; `nil` builds a
+    /// stack for this view alone.
+    var stackPool: HUDTranscriptStackPool? = nil
+    /// The width the body will have once the card's size has settled; `nil`
+    /// lays the text out at the width it has now.
+    var destinationWidth: CGFloat? = nil
 
     /// The fixed cream on Black, or AppKit's adaptive label colour on Glass.
     private var inkColor: NSColor {
@@ -1926,6 +2087,69 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
     }
 
     func makeNSView(context: Context) -> NSScrollView {
+        context.coordinator.stackPool = stackPool
+        let scrollView: NSScrollView
+        let textView: HUDTranscriptNSTextView
+        if let kept = stackPool?.take(),
+           let keptText = kept.documentView as? HUDTranscriptNSTextView {
+            scrollView = kept
+            textView = keptText
+            Self.resetForReuse(scrollView: scrollView, textView: textView)
+        } else {
+            (scrollView, textView) = Self.makeStack()
+            if let stackPool {
+                stackPool.adopt(scrollView)
+                textView.clearsUndoWhenLeavingWindow = stackPool.owns(scrollView)
+            }
+        }
+        bind(textView, to: context.coordinator)
+        (scrollView as? HUDTranscriptScrollView)?.destinationWidth = destinationWidth
+        context.coordinator.applyAttributedText(text, to: textView)
+        context.coordinator.hasShownText = !text.isEmpty
+
+        // The card opens on the first word. It used to scroll to its own end
+        // as soon as it appeared, so the first line of every transcript that
+        // did not fit was sliced in half by the top edge of the card, and the
+        // reader started in the middle of a paragraph.
+        DispatchQueue.main.async {
+            Self.scrollToStart(scrollView: scrollView)
+        }
+        return scrollView
+    }
+
+    /// A kept stack leaves the card it belonged to with nothing of that card
+    /// left on it: no focus, no composition, no undo, no delegate.
+    static func dismantleNSView(_ scrollView: NSScrollView, coordinator: Coordinator) {
+        guard let pool = coordinator.stackPool, pool.owns(scrollView) else { return }
+        if let textView = scrollView.documentView as? HUDTranscriptNSTextView {
+            if textView.hasMarkedText() {
+                textView.unmarkText()
+            }
+            if textView.window?.firstResponder === textView {
+                textView.window?.makeFirstResponder(nil)
+            }
+            textView.delegate = nil
+            textView.onMouseDownStartEditing = nil
+            textView.onFinishEditing = nil
+        }
+        scrollView.removeFromSuperview()
+        pool.release(scrollView)
+    }
+
+    /// Puts a kept stack back to the state ``makeStack()`` builds. What needs
+    /// the window (focus, the window's undo) was let go when the stack left
+    /// its last card.
+    static func resetForReuse(scrollView: NSScrollView, textView: HUDTranscriptNSTextView) {
+        scrollView.removeFromSuperview()
+        textView.isEditable = true
+        textView.isSelectable = true
+        scrollView.isFindBarVisible = false
+        scrollToStart(scrollView: scrollView)
+    }
+
+    /// The scroll view and text view of one transcript, with everything that
+    /// does not depend on the card that shows them.
+    private static func makeStack() -> (NSScrollView, HUDTranscriptNSTextView) {
         let scrollView = HUDTranscriptScrollView(
             frame: NSRect(x: 0, y: 0, width: HUDState.transcriptWidth, height: 100)
         )
@@ -1946,7 +2170,6 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
         let textView = HUDTranscriptNSTextView(
             frame: NSRect(x: 0, y: 0, width: HUDState.transcriptWidth, height: 100)
         )
-        textView.delegate = context.coordinator
         textView.isRichText = false
         textView.importsGraphics = false
         textView.allowsUndo = true
@@ -1963,7 +2186,6 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
         textView.drawsBackground = false
         textView.backgroundColor = .clear
         textView.font = DotType.nsFont(15, .regular)
-        textView.textColor = inkColor
         textView.insertionPointColor = NSColor(red: 0.96, green: 0.62, blue: 0.14, alpha: 1.0)
         textView.textContainerInset = NSSize(
             width: HUDTheme.padding - 5,
@@ -1978,7 +2200,15 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
         )
         textView.textContainer?.widthTracksTextView = true
         textView.textContainer?.lineFragmentPadding = 5
+        scrollView.documentView = textView
+        return (scrollView, textView)
+    }
 
+    /// Ties a stack's text view to the card that is showing it: its ink, its
+    /// delegate and the two edit callbacks.
+    private func bind(_ textView: HUDTranscriptNSTextView, to coordinator: Coordinator) {
+        textView.delegate = coordinator
+        textView.textColor = inkColor
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = HUDTheme.transcriptLineSpacing
         textView.defaultParagraphStyle = paragraph
@@ -1987,32 +2217,19 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
             .foregroundColor: inkColor,
             .paragraphStyle: paragraph,
         ]
-
-        textView.onMouseDownStartEditing = { [weak coordinator = context.coordinator] in
+        textView.onMouseDownStartEditing = { [weak coordinator] in
             guard let coordinator else { return false }
             return coordinator.parent.onBeginEditing(coordinator.parent.target)
         }
-        textView.onFinishEditing = { [weak coordinator = context.coordinator] in
+        textView.onFinishEditing = { [weak coordinator] in
             guard let coordinator else { return }
             coordinator.parent.onEndEditing(coordinator.parent.target)
         }
-
-        context.coordinator.applyAttributedText(text, to: textView)
-        context.coordinator.hasShownText = !text.isEmpty
-        scrollView.documentView = textView
-
-        // The card opens on the first word. It used to scroll to its own end
-        // as soon as it appeared, so the first line of every transcript that
-        // did not fit was sliced in half by the top edge of the card, and the
-        // reader started in the middle of a paragraph.
-        DispatchQueue.main.async {
-            Self.scrollToStart(scrollView: scrollView)
-        }
-        return scrollView
     }
 
     func updateNSView(_ scrollView: NSScrollView, context: Context) {
         context.coordinator.parent = self
+        (scrollView as? HUDTranscriptScrollView)?.destinationWidth = destinationWidth
         guard let textView = scrollView.documentView as? HUDTranscriptNSTextView else {
             (scrollView as? HUDTranscriptScrollView)?.syncDocumentWidthIfNeeded()
             return
@@ -2067,6 +2284,9 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
 
     private static func scrollToBottomIfNeeded(scrollView: NSScrollView, textView: NSTextView) {
         if let textContainer = textView.textContainer {
+            #if DEBUG
+            HUDTextPreparation.ensureLayouts += 1
+            #endif
             textView.layoutManager?.ensureLayout(for: textContainer)
         }
         let docHeight = textView.frame.height
@@ -2090,6 +2310,8 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
         /// word; only text that arrives after that follows the end of the card.
         var hasShownText = false
         var appliedUsesSystemInk: Bool?
+        /// The island's kept stack, when this card was given one.
+        weak var stackPool: HUDTranscriptStackPool?
 
         init(_ parent: HUDInlineTranscriptView) {
             self.parent = parent
@@ -2104,11 +2326,18 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
                 .foregroundColor: parent.inkColor,
                 .paragraphStyle: paragraph,
             ]
+            #if DEBUG
+            HUDTextPreparation.storageReplacements += 1
+            #endif
             textView.textStorage?.setAttributedString(NSAttributedString(string: string, attributes: attrs))
             // Undo would put back old characters in the ink they were typed in,
             // so a new ink clears it as new text does.
             textView.clearUndoHistory()
             if textView.bounds.width > 1, let textContainer = textView.textContainer {
+                #if DEBUG
+                HUDTextPreparation.ensureLayouts += 1
+                HUDTextPreparation.sizeToFits += 1
+                #endif
                 textView.layoutManager?.ensureLayout(for: textContainer)
                 textView.sizeToFit()
             }
@@ -2150,6 +2379,17 @@ struct HUDInlineTranscriptView: NSViewRepresentable {
 final class HUDTranscriptNSTextView: NSTextView {
     var onMouseDownStartEditing: (() -> Bool)?
     var onFinishEditing: (() -> Void)?
+    /// Whether this view is kept for another card. Its undo actions are on
+    /// the window's undo manager and name its own text storage, which the
+    /// next card reuses, so they are removed while the window is still there.
+    var clearsUndoWhenLeavingWindow = false
+
+    override func viewWillMove(toWindow newWindow: NSWindow?) {
+        if newWindow == nil, clearsUndoWhenLeavingWindow {
+            clearUndoHistory()
+        }
+        super.viewWillMove(toWindow: newWindow)
+    }
 
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool {
         true

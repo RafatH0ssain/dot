@@ -1,5 +1,8 @@
+import AppKit
+import DotCore
 import Foundation
 import Observation
+import QuartzCore
 
 /// The one monotonic timebase the About plate uses.
 ///
@@ -225,13 +228,155 @@ final class AboutMotionStore {
     var entranceStartedAt: Double? { entranceEpoch }
     /// Whether the entrance is still drawing.
     private(set) var entranceRunning = false
-    private(set) var pointer: AboutPointerTimeline?
-    private(set) var update: AboutUpdateTimeline = .idle
-    private(set) var focus: AboutFocusTarget?
-    private(set) var ripples: [AboutRippleAnchor] = []
+    // The anchors below are not observed: a move, a click or a wake sample
+    // writes them without invalidating any view. The shared tick redraws the
+    // plate at the next frame; while the clock is parked, `revision` does.
+    @ObservationIgnored private(set) var pointer: AboutPointerTimeline? { didSet { inputVersion &+= 1 } }
+    @ObservationIgnored private(set) var update: AboutUpdateTimeline = .idle { didSet { inputVersion &+= 1 } }
+    @ObservationIgnored private(set) var focus: AboutFocusTarget? { didSet { inputVersion &+= 1 } }
+    @ObservationIgnored private(set) var ripples: [AboutRippleAnchor] = [] { didSet { inputVersion &+= 1 } }
+    /// The pointer's wake rings that are still spreading.
+    @ObservationIgnored private(set) var wake: [AboutWakeAnchor] = [] { didSet { inputVersion &+= 1 } }
+    /// Reduce Motion click tints that are still fading.
+    @ObservationIgnored private(set) var tints: [AboutTintAnchor] = [] { didSet { inputVersion &+= 1 } }
+    /// The corner disc while it keeps the pointer company or returns home.
+    /// It is dropped once the return has parked the disc in its corner.
+    @ObservationIgnored private(set) var companion: AboutCompanionTimeline? {
+        didSet {
+            inputVersion &+= 1
+            let away = companion != nil
+            if companionAway != away { companionAway = away }
+        }
+    }
+    /// Bumped on every anchor write, so the frame snapshot is rebuilt only
+    /// when something it reads has changed.
+    @ObservationIgnored private var inputVersion = 0
+    @ObservationIgnored private var snapshot: (time: Double, version: Int, input: AboutMotionInput)?
+
+    // MARK: The shared tick
+
+    /// Advanced once per display frame while the plate is presented and
+    /// something is moving. Every drawing leaf of the plate reads it, so one
+    /// write redraws the matrix, the companion and the checking rim together.
+    private(set) var tick = 0
+    /// Whether the plate is on screen: its view is in a window that is
+    /// visible and not occluded, and neither the view nor an ancestor is
+    /// hidden. Reported by the plate's own view.
+    @ObservationIgnored private(set) var presented = false
+    /// The ticker that owns the frame demand callback, so the release of an
+    /// older ticker cannot clear a newer ticker's callback.
+    @ObservationIgnored private(set) var tickDemandOwner: ObjectIdentifier?
+    /// Called when the clock starts or stops needing frames, by the ticker
+    /// that claimed the demand.
+    @ObservationIgnored private(set) var onTickDemand: (@MainActor (Bool) -> Void)?
+    @ObservationIgnored private var demanding = false
+    /// The current visit's frame statistics.
+    @ObservationIgnored private(set) var visit = AboutVisitStatistics()
+    /// The display's refresh rate, reported by the plate's view or its
+    /// ticker: the screen's rate on a display link and 120 Hz for the timer
+    /// fallback.
+    @ObservationIgnored var displayHz: Double = 60 {
+        didSet { visit.displayHz = displayHz }
+    }
+    /// Receives each finished visit's log fields. Production writes them to
+    /// the log; a test reads them.
+    @ObservationIgnored var onVisitEnded: (@MainActor ([String: LogValue]) -> Void)? = { fields in
+        Log.shared.info("about.motion", fields)
+    }
+
+    /// Whether the plate needs display frames now.
+    var wantsTicks: Bool { attached && presented && !paused }
+
+    /// `owner` takes the frame demand callback, replacing any earlier
+    /// owner's. The ticker starts itself when the store already wants ticks.
+    func claimTickDemand(_ owner: ObjectIdentifier, _ callback: @escaping @MainActor (Bool) -> Void) {
+        tickDemandOwner = owner
+        onTickDemand = callback
+    }
+
+    /// `owner` gives the frame demand callback back. A release from a ticker
+    /// that no longer owns the demand changes nothing, so a page rebuilt in
+    /// the make-before-dismantle order keeps its new ticker working.
+    func releaseTickDemand(_ owner: ObjectIdentifier) {
+        guard tickDemandOwner == owner else { return }
+        tickDemandOwner = nil
+        onTickDemand = nil
+    }
+
+    /// The plate's view reports whether it is on screen. `reason` names why a
+    /// presented stretch ended and is what the visit's log line carries.
+    func setPresented(_ value: Bool, reason: AboutVisitEnd = .detached) {
+        guard presented != value else { return }
+        presented = value
+        if !value { endVisit(reason: reason) }
+        syncTickDemand()
+    }
+
+    /// One display frame. The statistics read the frame's own time.
+    func frameTick() {
+        guard wantsTicks else {
+            syncTickDemand()
+            return
+        }
+        visit.tick(at: now())
+        tick &+= 1
+    }
+
+    /// The frame input for this frame, built once and shared by every leaf
+    /// drawn in the same frame.
+    func frameInput() -> AboutMotionInput {
+        let time = frameNow()
+        if let snapshot, snapshot.time == time, snapshot.version == inputVersion {
+            return snapshot.input
+        }
+        let input = clock.input(at: time)
+        snapshot = (time, inputVersion, input)
+        return input
+    }
+
+    private func syncTickDemand() {
+        let wants = wantsTicks
+        if !wants { visit.breakStretch() }
+        guard demanding != wants else { return }
+        demanding = wants
+        onTickDemand?(wants)
+    }
+
+    private func endVisit(reason: AboutVisitEnd = .detached) {
+        visit.breakStretch()
+        if visit.frames > 0 { onVisitEnded?(visit.fields(endReason: reason)) }
+        visit = AboutVisitStatistics(displayHz: displayHz)
+    }
+    /// Whether the disc is out of its corner or on its way back. It changes
+    /// only when the disc leaves and when it parks, so a view that needs to
+    /// know whether the disc is parked is not invalidated by every move.
+    private(set) var companionAway = false
     /// Whether the person asked for stillness. Writing it settles the entrance
     /// and drops the pointer.
     private(set) var reduceMotion = false
+    /// Whether the person asked the system for more contrast. The disc then
+    /// stays in its corner, as it does with Reduce Motion.
+    private(set) var increaseContrast = false
+    /// The plate's size, reported by the tracking view with each event. The
+    /// disc's corner is measured from it; a resize while the disc is out
+    /// moves its home, and a returning disc retargets to the new corner.
+    @ObservationIgnored var plateSize = AboutMotion.Plate.referenceSize {
+        didSet {
+            if plateSize != oldValue { rehomeCompanion() }
+        }
+    }
+    @ObservationIgnored private var companionToken: AboutWakeToken?
+    /// The last raw pointer point and its time, for the deadband, the wake's
+    /// path and the velocity the dot leads by.
+    @ObservationIgnored private var rawPoint: (point: CGPoint, time: Double)?
+    /// The pointer velocity through an 18 ms low-pass, in points per second.
+    @ObservationIgnored private var filteredVelocity = CGVector.zero
+    /// Path length travelled since the last wake footprint.
+    @ObservationIgnored private var wakeTravel: Double = 0
+    @ObservationIgnored private var lastWakeAt: Double?
+    /// Wakes after the pointer stops to drop the lead, so the dot comes to
+    /// rest on the pointer and not ahead of it.
+    @ObservationIgnored private var leadToken: AboutWakeToken?
     /// Whether the pause loop has found every effect still.
     private(set) var paused = true
     /// Bumped on every event. The matrix leaf observes it so a move, a result
@@ -253,6 +398,14 @@ final class AboutMotionStore {
     @ObservationIgnored private var attached = false
     @ObservationIgnored private var entranceFinished = false
     @ObservationIgnored private var entranceToken: AboutWakeToken?
+    /// The last frame reading, shared by every leaf drawn in the same frame.
+    @ObservationIgnored private var frameReading: Double?
+    /// Each About row's icon, in row order. Every icon is observed only by
+    /// its own leaf.
+    @ObservationIgnored let iconStates: [AboutIconState] = AboutRowIcon.allCases.map { _ in AboutIconState() }
+    @ObservationIgnored private var scrollObserver: UUID?
+    /// The scheduler the icons' dwell and end wait on.
+    var iconScheduler: AboutWakeScheduling { scheduler }
 
     init(
         now: @escaping @MainActor @Sendable () -> Double,
@@ -265,6 +418,29 @@ final class AboutMotionStore {
     /// The frame input at `time`, built from the one set of anchors.
     func input(at time: Double) -> AboutMotionInput {
         clock.input(at: time)
+    }
+
+    /// How close two readings must be to belong to the same frame, in ms.
+    ///
+    /// Half a 120 Hz frame: every leaf a frame redraws is evaluated within
+    /// microseconds of the first, and two frames are at least 8.3 ms apart.
+    static let frameWindow: Double = 4
+
+    /// One reading of the monotonic clock per frame.
+    ///
+    /// Every drawing leaf that ticks asks here: the matrix, the disc, the
+    /// ripples, the checking rim and the row icons. The first leaf drawn in
+    /// a frame takes the reading and the others are handed the same value, so
+    /// the disc and the hole the matrix cuts for it can never be drawn at two
+    /// different instants. The clock itself is always read, so a hosted
+    /// test's observable clock still subscribes the leaf that asks.
+    func frameNow() -> Double {
+        let reading = now()
+        if let frameReading, abs(reading - frameReading) < Self.frameWindow {
+            return frameReading
+        }
+        frameReading = reading
+        return reading
     }
 
     /// The entrance-only frame at `time`.
@@ -309,7 +485,10 @@ final class AboutMotionStore {
             update: update,
             focus: focus,
             ripples: ripples,
-            reduceMotion: reduceMotion
+            wake: wake,
+            tints: tints,
+            reduceMotion: reduceMotion,
+            companion: companion
         )
     }
 
@@ -330,6 +509,11 @@ final class AboutMotionStore {
             return
         }
         attached = true
+        defer { syncTickDemand() }
+        scrollObserver = DotScrollInteraction.addObserver { [weak self] scrolling in
+            guard scrolling else { return }
+            MainActor.assumeIsolated { self?.leaveAllIcons() }
+        }
         startLoop()
         beginEntranceIfNeeded()
         syncLoop()
@@ -339,6 +523,13 @@ final class AboutMotionStore {
     func detach() {
         guard attached else { return }
         attached = false
+        endVisit()
+        defer { syncTickDemand() }
+        if let scrollObserver {
+            DotScrollInteraction.removeObserver(scrollObserver)
+            self.scrollObserver = nil
+        }
+        stopAllIcons()
         loop?.cancel()
         loop = nil
         cancelEntranceToken()
@@ -346,7 +537,11 @@ final class AboutMotionStore {
         entranceRunning = false
         entranceFinished = true
         pointer = nil
+        companion = nil
         ripples.removeAll()
+        wake.removeAll()
+        tints.removeAll()
+        resetPointerPath()
         bump()
         onEntranceChanged?(nil, false)
         setPaused(true)
@@ -369,6 +564,7 @@ final class AboutMotionStore {
         guard paused != value else { return }
         paused = value
         onPaused?(value)
+        syncTickDemand()
     }
 
     // MARK: Entrance
@@ -424,12 +620,29 @@ final class AboutMotionStore {
         reduceMotion = value
         if value {
             pointer = nil
+            companion = nil
             ripples.removeAll()
+            wake.removeAll()
+            resetPointerPath()
             settleEntrance()
+            stopAllIcons()
         }
         bump()
         syncLoop()
     }
+
+    /// Increase Contrast keeps the disc in its corner: a disc away from home
+    /// is parked at once, and later moves leave it there.
+    func setIncreaseContrast(_ value: Bool) {
+        guard increaseContrast != value else { return }
+        increaseContrast = value
+        if value { companion = nil }
+        bump()
+        syncLoop()
+    }
+
+    /// Whether the disc may leave its corner.
+    var companionAllowed: Bool { !reduceMotion && !increaseContrast }
 
     func setFocus(_ target: AboutFocusTarget?) {
         guard focus != target else { return }
@@ -439,8 +652,38 @@ final class AboutMotionStore {
         syncLoop()
     }
 
+    /// Pointer movement smaller than this is noise: it re-anchors nothing.
+    static let pointerDeadband: Double = 0.6
+    /// The time constant of the pointer velocity's low-pass, in ms.
+    static let velocityFilter: Double = 18
+    /// How far ahead the dot aims along the filtered velocity, in ms, and the
+    /// most that lead may be, in points.
+    static let leadTime: Double = 60
+    static let leadLimit: Double = 40
+    /// A gap this long between moves means the pointer had stopped.
+    static let restGap: Double = 100
+
     func movePointer(_ point: CGPoint, at time: Double) {
         guard !reduceMotion else { return }
+        if let raw = rawPoint {
+            let distance = hypot(Double(point.x - raw.point.x), Double(point.y - raw.point.y))
+            guard distance >= Self.pointerDeadband else { return }
+            let dt = time - raw.time
+            if dt > 0, dt < Self.restGap {
+                let gain = 1 - exp(-dt / Self.velocityFilter)
+                let vx = Double(point.x - raw.point.x) / dt * 1000
+                let vy = Double(point.y - raw.point.y) / dt * 1000
+                filteredVelocity = CGVector(
+                    dx: filteredVelocity.dx + (vx - filteredVelocity.dx) * gain,
+                    dy: filteredVelocity.dy + (vy - filteredVelocity.dy) * gain
+                )
+                emitWake(from: raw.point, to: point, from: raw.time, to: time)
+            } else {
+                filteredVelocity = .zero
+                wakeTravel = 0
+            }
+        }
+        rawPoint = (point, time)
         if let current = pointer {
             if current.amplitudeTo == 0,
                time >= current.amplitudeTime + AboutPointerTimeline.fadeDuration {
@@ -453,14 +696,196 @@ final class AboutMotionStore {
         } else {
             pointer = AboutPointerTimeline(point: point, at: time)
         }
+        moveCompanion(to: ledTarget(point, at: time), at: time)
+        scheduleLeadDrop()
+        // While the shared tick runs it draws this move at the next frame;
+        // only a parked clock needs the revision to redraw.
+        if !demanding { bump() }
+        syncLoop()
+    }
+
+    /// The point the dot aims for: the pointer plus 60 ms of its filtered
+    /// velocity, at most 40 points, grown in with the same departure ramp as
+    /// the pour so a disc still in its corner is not thrown forward.
+    private func ledTarget(_ point: CGPoint, at time: Double) -> CGPoint {
+        let lead = CGVector(
+            dx: filteredVelocity.dx * Self.leadTime / 1000,
+            dy: filteredVelocity.dy * Self.leadTime / 1000
+        )
+        let length = hypot(Double(lead.dx), Double(lead.dy))
+        guard length > 0 else { return point }
+        var scale = min(1, Self.leadLimit / length)
+        let presented = companion?.sprung(at: time).position ?? companionHome
+        let away = hypot(Double(presented.x - companionHome.x), Double(presented.y - companionHome.y))
+        scale *= AboutEasing.smoothstep(0, AboutMotion.Companion.shrinkDistance, away)
+        return CGPoint(x: point.x + lead.dx * scale, y: point.y + lead.dy * scale)
+    }
+
+    /// After the velocity filter has had time to fall, the dot is retargeted
+    /// to the raw pointer, so it rests under the pointer.
+    private func scheduleLeadDrop() {
+        if let leadToken {
+            scheduler.cancel(leadToken)
+            self.leadToken = nil
+        }
+        guard companion != nil, filteredVelocity != .zero, let raw = rawPoint else { return }
+        let due = raw.time + 3 * Self.velocityFilter
+        leadToken = scheduler.wake(afterMilliseconds: max(0, due - now())) { [weak self] in
+            self?.dropLead(at: due)
+        }
+    }
+
+    /// Anchored at the wake's due time rather than whenever the wake ran, so
+    /// a late timer cannot hold the lead longer; the timeline is a function of
+    /// time and no event has anchored since the last move.
+    private func dropLead(at due: Double) {
+        leadToken = nil
+        guard let raw = rawPoint, var current = companion, current.phase != .returning,
+              current.target != raw.point
+        else { return }
+        filteredVelocity = .zero
+        let time = min(now(), max(due, current.anchorTime))
+        current.home = companionHome
+        current.follow(raw.point, at: time)
+        companion = current
         bump()
         syncLoop()
     }
 
+    /// Lays footprints along the segment the pointer just travelled: one every
+    /// 18 points of path, no more than 30 a second, and only while it moves
+    /// faster than 70 points a second. Each is stamped with the time the
+    /// pointer passed that spot, so a slow event rate still leaves an even
+    /// trail.
+    private func emitWake(from start: CGPoint, to end: CGPoint, from startTime: Double, to endTime: Double) {
+        let dx = Double(end.x - start.x)
+        let dy = Double(end.y - start.y)
+        let length = hypot(dx, dy)
+        let dt = endTime - startTime
+        guard length > 0, dt > 0 else { return }
+        let speed = length / dt * 1000
+        guard speed >= AboutMotion.Matrix.wakeMinimumSpeed else {
+            wakeTravel = 0
+            return
+        }
+        let direction = CGVector(dx: dx / length, dy: dy / length)
+        var along = AboutMotion.Matrix.wakeSpacing - wakeTravel
+        while along <= length {
+            let fraction = along / length
+            let born = startTime + dt * fraction
+            if lastWakeAt.map({ born - $0 >= AboutMotion.Matrix.wakeInterval }) ?? true {
+                visit.wakeRings += 1
+                wake.append(AboutWakeAnchor(
+                    centre: CGPoint(x: Double(start.x) + dx * fraction, y: Double(start.y) + dy * fraction),
+                    direction: direction,
+                    bornAt: born,
+                    speed: speed
+                ))
+                lastWakeAt = born
+            }
+            along += AboutMotion.Matrix.wakeSpacing
+        }
+        wakeTravel = length - (along - AboutMotion.Matrix.wakeSpacing)
+        wake.removeAll { endTime - $0.bornAt >= AboutMotion.Matrix.wakeLifetime }
+        if wake.count > AboutMotion.Matrix.maxWakeSamples {
+            wake.removeFirst(wake.count - AboutMotion.Matrix.maxWakeSamples)
+        }
+    }
+
+    private func resetPointerPath() {
+        rawPoint = nil
+        filteredVelocity = .zero
+        wakeTravel = 0
+        lastWakeAt = nil
+        if let leadToken {
+            scheduler.cancel(leadToken)
+            self.leadToken = nil
+        }
+    }
+
     func exitPointer(at time: Double) {
-        guard var current = pointer, current.amplitudeTo > 0 else { return }
+        resetPointerPath()
+        let homeward = sendCompanionHome(at: time)
+        guard var current = pointer, current.amplitudeTo > 0 else {
+            if homeward {
+                bump()
+                syncLoop()
+            }
+            return
+        }
         current.exit(at: time)
         pointer = current
+        bump()
+        syncLoop()
+    }
+
+    /// The disc's corner centre on the plate the tracking view last reported.
+    var companionHome: CGPoint {
+        AboutMotion.Plate.discCentre(plateSize: plateSize)
+    }
+
+    /// Departs from the corner, or retargets from the presented state.
+    private func moveCompanion(to point: CGPoint, at time: Double) {
+        guard companionAllowed else { return }
+        if var current = companion {
+            current.home = companionHome
+            current.follow(point, at: time)
+            companion = current
+        } else {
+            companion = AboutCompanionTimeline(home: companionHome, toward: point, at: time)
+        }
+        scheduleCompanionPark()
+    }
+
+    /// Starts the return home. Answers whether anything changed.
+    private func sendCompanionHome(at time: Double) -> Bool {
+        guard var current = companion, current.phase != .returning else { return false }
+        current.home = companionHome
+        current.returnHome(at: time)
+        companion = current
+        scheduleCompanionPark()
+        return true
+    }
+
+    /// Moves a disc that is out to the current corner. A returning disc
+    /// retargets from its presented position and velocity, so it bends
+    /// toward the new corner instead of jumping there once parked.
+    private func rehomeCompanion() {
+        guard var current = companion else { return }
+        let home = companionHome
+        guard current.home != home else { return }
+        current.home = home
+        if current.phase == .returning {
+            current.returnHome(at: now())
+        }
+        companion = current
+        scheduleCompanionPark()
+        bump()
+        syncLoop()
+    }
+
+    /// Wakes at the return's deadline to drop the parked disc, so the
+    /// companion leaf leaves the tree and nothing ticks for it.
+    private func scheduleCompanionPark() {
+        if let companionToken {
+            scheduler.cancel(companionToken)
+            self.companionToken = nil
+        }
+        guard let current = companion, current.phase == .returning else { return }
+        let delay = max(0, current.settleDeadline() - now())
+        companionToken = scheduler.wake(afterMilliseconds: delay) { [weak self] in
+            self?.parkCompanion()
+        }
+    }
+
+    private func parkCompanion() {
+        companionToken = nil
+        guard let current = companion, current.phase == .returning else { return }
+        guard current.isParked(at: now()) else {
+            scheduleCompanionPark()
+            return
+        }
+        companion = nil
         bump()
         syncLoop()
     }
@@ -483,11 +908,24 @@ final class AboutMotionStore {
         syncLoop()
     }
 
-    /// Launches a damped concentric acoustic ripple from `point` at `time`.
+    /// Launches a click ripple from `point` at `time`. The oldest of more
+    /// than ``AboutMotion/Matrix/maxRipples`` live ripples is dropped.
     func emitRipple(at point: CGPoint, at time: Double) {
-        guard !reduceMotion else { return }
+        guard !reduceMotion else {
+            // Under Reduce Motion a click answers with a still tint that
+            // fades where it landed: no ring and no travel.
+            tints.removeAll { time - $0.startedAt >= AboutMotion.Matrix.tintDuration || time < $0.startedAt }
+            tints.append(AboutTintAnchor(origin: point, startedAt: time))
+            if tints.count > AboutMotion.Matrix.maxRipples {
+                tints.removeFirst(tints.count - AboutMotion.Matrix.maxRipples)
+            }
+            bump()
+            syncLoop()
+            return
+        }
         ripples.removeAll { time - $0.startedAt >= AboutMotion.Matrix.rippleDuration || time < $0.startedAt }
         ripples.append(AboutRippleAnchor(origin: point, startedAt: time))
+        visit.clicks += 1
         if ripples.count > AboutMotion.Matrix.maxRipples {
             ripples.removeFirst(ripples.count - AboutMotion.Matrix.maxRipples)
         }
@@ -497,5 +935,265 @@ final class AboutMotionStore {
 
     private func bump() {
         revision &+= 1
+    }
+}
+
+/// Why a presented stretch of the About plate ended.
+enum AboutVisitEnd: String, Sendable {
+    /// The page's view or one of its ancestors was hidden.
+    case hidden
+    /// The window was ordered out.
+    case orderedOut = "ordered_out"
+    /// The window was occluded by another window.
+    case occluded
+    /// The window was miniaturized.
+    case miniaturized
+    /// The window closed, or the app terminated while the page was presented.
+    case closed
+    /// The page or its store was detached.
+    case detached
+}
+
+/// Frame statistics for one visit to the About page, from the shared clock's
+/// own frame times. Each running stretch is measured on its own: the time the
+/// clock spends stopped, hidden or parked is not a gap.
+///
+/// The expected frame count and the one-and-a-half-frame stall threshold come
+/// from the median interval the clock actually delivered, not from the
+/// reported refresh rate, so the 120 Hz timer fallback, a display link that
+/// refreshes slowly and a link that dropped frames all read plainly. The
+/// reported rate is still logged beside it as `display_hz`.
+///
+/// The intervals are counted in a fixed histogram rather than kept as a list,
+/// so a visit of any length costs the same memory. The median is the centre
+/// of the bin that holds it, within half a bin of the delivered interval.
+struct AboutVisitStatistics: Equatable, Sendable {
+    /// The width of one histogram bin, in milliseconds.
+    static let intervalBinWidthMS = 0.5
+    /// The number of bins. An interval longer than
+    /// `intervalBinWidthMS * intervalBinCount` is counted in the last bin.
+    static let intervalBinCount = 400
+
+    /// The refresh rate the plate's view reported to the store, in hertz.
+    var displayHz: Double = 60
+    /// Time covered by consecutive frames, in milliseconds.
+    var durationMS: Double = 0
+    /// Frame-to-frame intervals counted.
+    var frames = 0
+    var clicks = 0
+    var wakeRings = 0
+    /// The longest interval the visit delivered, in milliseconds.
+    private(set) var longestGapMS: Double = 0
+    /// How many intervals fall in each bin.
+    private var intervalBins = [Int](
+        repeating: 0, count: AboutVisitStatistics.intervalBinCount
+    )
+    private var lastTick: Double?
+
+    init(displayHz: Double = 60) {
+        self.displayHz = displayHz
+    }
+
+    mutating func tick(at time: Double) {
+        defer { lastTick = time }
+        guard let lastTick, time > lastTick else { return }
+        let gap = time - lastTick
+        durationMS += gap
+        frames += 1
+        longestGapMS = max(longestGapMS, gap)
+        intervalBins[Self.intervalBin(for: gap)] += 1
+    }
+
+    /// The bin an interval falls in; the last bin also holds every longer one.
+    private static func intervalBin(for interval: Double) -> Int {
+        min(intervalBinCount - 1, max(0, Int(interval / intervalBinWidthMS)))
+    }
+
+    /// The clock stopped; the next frame starts a new stretch.
+    mutating func breakStretch() {
+        lastTick = nil
+    }
+
+    /// The centre of the bin holding the interval of rank `rank`, in
+    /// milliseconds.
+    private func intervalBinCentre(atRank rank: Int) -> Double {
+        var seen = 0
+        for (index, count) in intervalBins.enumerated() {
+            seen += count
+            if rank < seen { return (Double(index) + 0.5) * Self.intervalBinWidthMS }
+        }
+        return Double(Self.intervalBinCount) * Self.intervalBinWidthMS
+    }
+
+    /// The median interval the clock delivered, in milliseconds: the middle
+    /// of an even count is the mean of the two middle bins. With no interval
+    /// observed it falls back to the reported refresh rate's frame.
+    var frameIntervalMS: Double {
+        guard frames > 0 else { return 1000 / max(displayHz, 1) }
+        let lower = intervalBinCentre(atRank: (frames - 1) / 2)
+        let upper = intervalBinCentre(atRank: frames / 2)
+        return (lower + upper) / 2
+    }
+
+    /// How many intervals ran longer than `1.5 * interval` milliseconds.
+    ///
+    /// A bin is counted only when its whole range lies above the threshold,
+    /// so a gap is never counted that was not over it; an interval in the bin
+    /// the threshold lands in is left out.
+    private func gaps(overFramesOf interval: Double) -> Int {
+        let firstBin = Int(1.5 * interval / Self.intervalBinWidthMS) + 1
+        guard firstBin < Self.intervalBinCount else { return 0 }
+        return intervalBins[firstBin...].reduce(0, +)
+    }
+
+    /// How many delivered intervals ran longer than one and a half frames of
+    /// the median interval.
+    var gapsOverOneAndAHalfFrames: Int {
+        gaps(overFramesOf: frameIntervalMS)
+    }
+
+    var expectedFrames: Int {
+        expectedFrames(overFramesOf: frameIntervalMS)
+    }
+
+    private func expectedFrames(overFramesOf interval: Double) -> Int {
+        guard interval > 0 else { return 0 }
+        return Int((durationMS / interval).rounded())
+    }
+
+    func fields(endReason: AboutVisitEnd) -> [String: LogValue] {
+        // Read the median once: it is the same interval for the line, the
+        // expected frame count and the stall threshold.
+        let interval = frameIntervalMS
+        return [
+            "duration_ms": .double((durationMS * 10).rounded() / 10),
+            "display_hz": .double(displayHz),
+            "frame_interval_ms": .double((interval * 100).rounded() / 100),
+            "frames": .int(frames),
+            "expected_frames": .int(expectedFrames(overFramesOf: interval)),
+            "longest_gap_ms": .double((longestGapMS * 10).rounded() / 10),
+            "gaps_over_1_5_frames": .int(gaps(overFramesOf: interval)),
+            "clicks": .int(clicks),
+            "wake_rings": .int(wakeRings),
+            "end_reason": .string(endReason.rawValue),
+        ]
+    }
+}
+
+/// Drives the shared tick from the plate's own view: a display link on the
+/// view's screen, or a 120 Hz common-mode timer when the window has no
+/// screen. It runs only while the store asks for frames, and checks on every
+/// frame that the plate is still on screen, so a hide the notifications miss
+/// stops it within one frame.
+///
+/// The ticker claims the store's frame demand with its own identity. A page
+/// rebuilt in the make-before-dismantle order binds the new ticker before the
+/// old one is dismantled, so the old one's release must not clear the new
+/// one's callback.
+@MainActor
+final class AboutPlateTicker: NSObject {
+    /// The rate of the timer fallback, in hertz: what a window on no screen
+    /// reports as its display rate.
+    static let timerHz: Double = 120
+    private weak var view: NSView?
+    private weak var store: AboutMotionStore?
+    private var link: CADisplayLink?
+    private var timer: Timer?
+    /// The screen the running link belongs to, or `nil` while the timer
+    /// fallback runs.
+    private weak var linkedScreen: NSScreen?
+    /// Frames delivered, for the hidden-clock test.
+    private(set) var deliveredFrames = 0
+
+    init(view: NSView) {
+        self.view = view
+    }
+
+    /// The identity the ticker claims the store's frame demand with. A page
+    /// that shares its store with the view replacing it reads who holds the
+    /// demand through this.
+    var demandOwner: ObjectIdentifier { ObjectIdentifier(self) }
+
+    func bind(_ store: AboutMotionStore?) {
+        guard self.store !== store else { return }
+        stop()
+        self.store?.releaseTickDemand(demandOwner)
+        self.store = store
+        guard let store else { return }
+        store.claimTickDemand(demandOwner) { [weak self] wants in
+            wants ? self?.start() : self?.stop()
+        }
+        if store.wantsTicks { start() }
+    }
+
+    var isRunning: Bool { link != nil || timer != nil }
+
+    /// Whether the running ticker already follows the view's current screen:
+    /// a link belongs to one screen, and a timer fallback belongs to a window
+    /// that is on no screen at all.
+    var usesCurrentScreen: Bool {
+        guard isRunning else { return true }
+        guard let screen = view?.window?.screen else { return timer != nil }
+        return link != nil && linkedScreen === screen
+    }
+
+    /// Restarts a running ticker when its window has moved to another screen
+    /// or has only now gained one, so a link replaces the timer and a link
+    /// for the old screen is never kept.
+    func restartForScreenIfNeeded() {
+        guard isRunning, !usesCurrentScreen else { return }
+        stop()
+        start()
+    }
+
+    func start() {
+        guard !isRunning, let view else { return }
+        if let screen = view.window?.screen {
+            let link = view.displayLink(target: self, selector: #selector(frame))
+            link.add(to: .main, forMode: .common)
+            self.link = link
+            linkedScreen = screen
+            store?.displayHz = Double(screen.maximumFramesPerSecond)
+        } else {
+            let timer = Timer(timeInterval: 1.0 / Self.timerHz, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.frame() }
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            self.timer = timer
+            linkedScreen = nil
+            store?.displayHz = Self.timerHz
+        }
+    }
+
+    func stop() {
+        link?.invalidate()
+        link = nil
+        timer?.invalidate()
+        timer = nil
+        linkedScreen = nil
+    }
+
+    /// Answers whether the plate is still on screen; the ticker asks on
+    /// every frame. `nil` means it can be seen; otherwise the reason names
+    /// why not.
+    var presence: (() -> AboutVisitEnd?)?
+
+    @objc private func frame() {
+        deliveredFrames += 1
+        guard let store else {
+            // The page that owned this ticker is gone: nothing left to drive,
+            // so the link or timer must not keep firing.
+            stop()
+            return
+        }
+        if let presence, let reason = presence() {
+            store.setPresented(false, reason: reason)
+            // The per-frame backstop: a hide the notifications missed stops
+            // the ticker here, even when the store already reads as not
+            // presented, so a window nobody can see never keeps it firing.
+            stop()
+            return
+        }
+        store.frameTick()
     }
 }

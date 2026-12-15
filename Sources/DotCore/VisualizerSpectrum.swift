@@ -14,7 +14,10 @@ import Foundation
 /// as long as the ring holds it. The live card, the island's preview and the
 /// Settings tile all advance this one type, so they draw one picture of a voice
 /// rather than three that resemble each other.
-public struct VisualizerSpectrum {
+///
+/// It is a value, so the spectrum of a take can be handed from the
+/// visualizer's own thread back to the main thread as it stands.
+public struct VisualizerSpectrum: Sendable {
     /// How fast a band follows a louder measurement, in seconds.
     ///
     /// It is the rung of the measured ladder (rise 0.040 against fall 0.160) that
@@ -66,6 +69,69 @@ public struct VisualizerSpectrum {
         self.riseTau = riseTau
         self.fallTau = fallTau
         storage = [AudioSpectrumFrame](repeating: .zero, count: max(1, length))
+    }
+
+    /// The spectrum without its ring: everything a frame does not carry.
+    public struct Checkpoint: Sendable {
+        fileprivate let length: Int
+        fileprivate let riseTau: Double
+        fileprivate let fallTau: Double
+        fileprivate let smoothed: AudioSpectrumFrame
+        fileprivate let written: Int
+        fileprivate let scale: SpectrumScale
+        fileprivate let stamped: Bool
+    }
+
+    /// The spectrum as it is now, without its ring. Keeping it costs no copy
+    /// when the ring is written next.
+    public var checkpoint: Checkpoint {
+        Checkpoint(
+            length: storage.count,
+            riseTau: riseTau,
+            fallTau: fallTau,
+            smoothed: smoothed,
+            written: written,
+            scale: scale,
+            stamped: stamped
+        )
+    }
+
+    /// The spectrum of one moment, from its checkpoint and its ring as a frame
+    /// of that moment carries it, oldest first.
+    ///
+    /// - Returns: `nil` when the ring is not the length of the spectrum's.
+    public init?(checkpoint: Checkpoint, orderedRing: [AudioSpectrumFrame]) {
+        guard orderedRing.count == checkpoint.length else { return nil }
+        riseTau = checkpoint.riseTau
+        fallTau = checkpoint.fallTau
+        storage = orderedRing
+        head = 0
+        smoothed = checkpoint.smoothed
+        written = checkpoint.written
+        scale = checkpoint.scale
+        stamped = checkpoint.stamped
+    }
+
+    /// A spectrum that holds a ring a frame carried, numbered up to the
+    /// meter's sample count of that frame, with the filter resting on its
+    /// newest entry. It is what a card goes on from when only the frame is
+    /// known.
+    ///
+    /// - Returns: `nil` for an empty ring.
+    public init?(
+        orderedRing: [AudioSpectrumFrame],
+        writtenSamples: Int,
+        riseTau: Double = VisualizerSpectrum.riseTau,
+        fallTau: Double = VisualizerSpectrum.fallTau
+    ) {
+        guard let newest = orderedRing.last else { return nil }
+        self.riseTau = riseTau
+        self.fallTau = fallTau
+        storage = orderedRing
+        head = 0
+        smoothed = AudioSpectrumFrame(bands: newest.bands)
+        written = writtenSamples
+        stamped = true
     }
 
     /// Empties the ring and the filter.

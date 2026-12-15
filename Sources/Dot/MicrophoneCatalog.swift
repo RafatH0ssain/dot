@@ -219,6 +219,14 @@ final class CatalogCache: @unchecked Sendable {
         return reads
     }
 
+    #if DEBUG
+    /// Replaces the answer without a first-load notification. A test uses this
+    /// to change what a reopen reads after the one notification has fired.
+    func debugSetSnapshot(_ snapshot: Snapshot) {
+        store(snapshot)
+    }
+    #endif
+
     /// Fills the cache on `queue`, once.
     private func fillIfNeeded() {
         lock.lock()

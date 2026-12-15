@@ -106,6 +106,10 @@ final class HUD {
     /// never asks for it.
     private let offscreen: Bool
     private var hostingView: HUDHostingView!
+    /// The first-use warm-up session, when one is running.
+    var warmUp: HUDWarmUpSession?
+    /// The live model the warm-up reads but never changes.
+    var warmUpModel: HUDModel { model }
 
     /// The island's actions. `AppDelegate` fills them in before the first
     /// card is shown; an action without a closure is not drawn.
@@ -130,6 +134,20 @@ final class HUD {
 
     private let renderLoop = HUDRenderLoop()
     private let frameStats = HUDFrameStatistics()
+    /// The newest streaming draft, held for the next frame.
+    ///
+    /// A stream hands over a card for every delta, often several per display
+    /// frame. A card that differs from the one on screen only by its draft is
+    /// kept here and published once, at the start of the next tick; any other
+    /// change publishes at once and drops what was held.
+    private var pendingDraft: PendingDraft?
+    #if DEBUG
+    /// Set by `debugStopRenderLoop()`: the test drives every frame itself, so
+    /// a held draft is published by its next `debugTick(now:)`.
+    private var debugTicksDriveFrames = false
+    /// How many cards were published to the model, held or not.
+    private(set) var debugRewritePublications = 0
+    #endif
     private var renderFallbackTimer: Timer?
     private var linkFallbackTimer: Timer?
     nonisolated(unsafe) private var idleDwellTimer: Timer?
@@ -174,6 +192,48 @@ final class HUD {
     private var actionFeedbackTask: Task<Void, Never>?
     private var levelProvider: (() -> Double)?
     private var spectrumProvider: (() -> AudioSpectrumFrame)?
+    /// Draws a live take's visualizer on a thread of its own, so the shape keeps
+    /// moving while this thread is busy. `nil` for a card with no microphone to
+    /// read off the main thread, which draws every frame here as it always has.
+    private var visualizerPresenter: VisualizerPresenter?
+    /// Whether the visualizer's own thread owns the take that is live.
+    ///
+    /// While it does, this thread does not feed the meter: it reads the values
+    /// of the frame the other thread committed last, and it pushes that frame
+    /// to its own layer until it sees the other thread showing its frames,
+    /// and again whenever that thread stops. The other thread hides and shows
+    /// this thread's layer, so these frames are only seen when they should be.
+    private var presenterDrivesTake = false
+    /// Whether this thread last saw the visualizer's thread showing frames.
+    private var presenterShowing = false
+    /// Whether the take has had a frame of the visualizer's thread on screen.
+    private var presenterTakePresented = false
+    /// The last of the thread's frames this thread pushed to its own layer.
+    private var lastPushedPresenterSequence = -1
+    /// Whether the rest of a take handed back is still on its way, and since
+    /// when, on the media clock.
+    private var presenterHandoffPending = false
+    private var presenterHandoffRequestedAt: CFTimeInterval = 0
+    /// The last committed frame, held while the rest of its take is on its way.
+    private var presenterHeldFrame: VisualizerFrame?
+    /// The presenter the rest of the take comes from, kept even when the
+    /// card lets that presenter go in the same moment.
+    private var presenterHandoffSource: VisualizerPresenter?
+    /// Whether the process gave up on the visualizer's own thread.
+    ///
+    /// A missing device or a thread that could not start is not tried again,
+    /// and neither is a display that showed none of its frames for three
+    /// takes in a row: every later take of every card stays on this thread.
+    private static var presenterDisabled = false
+    /// Takes in a row whose frames never reached the screen.
+    private static var noPresentationStreak = 0
+    /// How many takes in a row may show none of the thread's frames before
+    /// the process stops trying it.
+    static let noPresentationLimit = 3
+    /// Whether the displays are asleep, which pauses the visualizer's thread.
+    private var presenterDisplaysAsleep = false
+    /// The live view the visualizer's thread presents over.
+    private weak var presenterView: LiveVisualizerNSView?
     /// The spectrum the card draws: the per-voice window, the per-band filter and
     /// the ring whose entries carry the tick they were measured on.
     private var spectrum = VisualizerSpectrum()
@@ -303,6 +363,7 @@ final class HUD {
         didSet {
             guard oldValue != reducesMotionPreference else { return }
             hostingView?.rootView = makeRootView()
+            reconcileVisualizerPresenter()
         }
     }
 
@@ -365,6 +426,9 @@ final class HUD {
         container.addSubview(hostingView)
         panel.contentView = container
 
+        frameModel.visualizerSink.onPresentationViewChange = { [weak self] view, attached in
+            self?.visualizerViewDidChange(view, attached: attached)
+        }
         placePanel()
         observeScreens()
     }
@@ -470,6 +534,9 @@ final class HUD {
     func setCalibration(_ calibration: MicrophoneCalibration?) {
         self.calibration = calibration?.clamped
         meter.setCalibration(calibration)
+        if presenterDrivesTake {
+            visualizerPresenter?.setCalibration(self.calibration)
+        }
     }
 
     /// What material the HUD island is made of: .glass or .black.
@@ -483,15 +550,20 @@ final class HUD {
     }
 
     private func pushVisualizerSettingsUpdateIfLive() {
+        // The visualizer's own thread draws its next frame with the new style;
+        // it only has to be told.
+        reconcileVisualizerPresenter()
         let isRecording = if case .recording = model.mode { true } else { false }
         guard model.isVisible, isRecording || frameModel.reveal > 0 else { return }
-        frameModel.visualizerSink.push(
-            frameModel.currentVisualizerFrame(
-                visualizer: model.visualizer,
-                material: model.material,
-                reduceMotion: reduceMotion
+        if !presenterDrivesTake {
+            frameModel.visualizerSink.push(
+                frameModel.currentVisualizerFrame(
+                    visualizer: model.visualizer,
+                    material: model.material,
+                    reduceMotion: reduceMotion
+                )
             )
-        )
+        }
         if isRecording {
             frameModel.liveDotSink.push(
                 frameModel.currentLiveDotFrame(material: model.material, reduceMotion: reduceMotion)
@@ -514,6 +586,36 @@ final class HUD {
         spectrumProvider = provider
     }
 
+    /// The microphone as a thread other than this one may read it.
+    ///
+    /// With it the card draws a live take's visualizer on a thread of its own.
+    /// The thread is started here, idle, so the first take does not wait for it
+    /// or for its Metal device. A card kept off the screens has no display to
+    /// present to and keeps drawing on this thread.
+    func setVisualizerAudioReader(_ reader: VisualizerAudioReader) {
+        guard !offscreen, !Self.presenterDisabled, visualizerPresenter == nil else { return }
+        installVisualizerPresenter(VisualizerPresenter(reader: reader))
+    }
+
+    /// Ends the visualizer's own thread for good, as the app quits: a live
+    /// take comes back to this thread, and the thread and its display link
+    /// stop. Safe to call more than once and when no take is live.
+    func shutDownVisualizerPresenter() {
+        endVisualizerTake(keepingHandoff: false)
+        visualizerPresenter?.shutdown()
+        visualizerPresenter = nil
+    }
+
+    private func installVisualizerPresenter(_ presenter: VisualizerPresenter) {
+        takeVisualizerBack()
+        visualizerPresenter?.shutdown()
+        presenter.onFallback = { [weak self] reason in
+            self?.fallBackFromVisualizerPresenter(reason: reason)
+        }
+        visualizerPresenter = presenter
+        presenter.warmUp()
+    }
+
     // MARK: - States
 
     /// Shows the recording state.
@@ -525,6 +627,9 @@ final class HUD {
 
     /// Opens the recording card.
     private func openRecordingCard(_ mode: HUDMode) {
+        // A take the visualizer's thread is still drawing ends here, before the
+        // meter is reset for the new one.
+        endVisualizerTake(keepingHandoff: false)
         isPreviewingVisualizer = false
         isPreviewingMaterial = false
         clearActionFeedback()
@@ -550,6 +655,7 @@ final class HUD {
         }
         setMode(mode, size: HUDState.recordingCard.size)
         present()
+        engageVisualizerPresenter()
     }
 
     /// Updates the clock of the recording state.
@@ -818,6 +924,8 @@ final class HUD {
 
     /// Shows the island with a live simulated voice wave so a visualizer can be chosen by eye.
     func previewVisualizer(_ visualizer: HUDVisualizer) {
+        // A demonstration is drawn on this thread from the script.
+        endVisualizerTake(keepingHandoff: false)
         model.visualizer = visualizer
         clearLiveText()
         isPreviewingMaterial = false
@@ -1009,7 +1117,11 @@ final class HUD {
 
     /// Hides the card.
     func hide() {
+        // A take that is hidden settles on this thread, from the frame the
+        // visualizer's thread drew last.
+        endVisualizerTake()
         endInlineEditing()
+        pendingDraft = nil
         model.transcriptIdentity += 1
         clearLiveText()
         model.grammar = nil
@@ -1202,6 +1314,24 @@ final class HUD {
         advanceAppearance(by: seconds)
     }
 
+    #if DEBUG
+    /// Whether the frame loop is keeping the appearance clock still for a test.
+    private var debugAppearanceHeld = false
+
+    /// Keeps the card's appearance clock still while the rest of the frame runs.
+    ///
+    /// A test that needs several run-loop turns to lay out a row can hold the
+    /// clock here, so the version choice still meets the card mid-entrance
+    /// however long the machine takes to deliver those turns. Only the frame
+    /// loop's advance is gated: layout, scroll, the row's reveal and
+    /// `debugAdvanceAppearance(by:)` all still run. The app never calls this.
+    ///
+    /// - Parameter held: whether to keep the appearance from advancing on frames.
+    func debugHoldAppearance(_ held: Bool) {
+        debugAppearanceHeld = held
+    }
+    #endif
+
     /// Places the panel on a display that exists only for the test.
     ///
     /// The shape's geometry is read from the display, so the pointer's rules and
@@ -1301,6 +1431,9 @@ final class HUD {
     /// visibility fallback; the app never does.
     func debugStopRenderLoop() {
         renderLoop.stop()
+        #if DEBUG
+        debugTicksDriveFrames = true
+        #endif
     }
 
     /// Runs one frame of the rail's origin tracking without the render loop.
@@ -1417,6 +1550,7 @@ final class HUD {
     // MARK: - The loop
 
     private func present() {
+        cancelWarmUpFirstUse()
         hideTask?.cancel()
         hideTask = nil
         dismissal = nil
@@ -2407,6 +2541,7 @@ final class HUD {
     private func tick(now: CFTimeInterval) {
         guard panel.isVisible || offscreen else { return }
         let tickStarted = CFAbsoluteTimeGetCurrent()
+        publishPendingDraft()
         let wakeDeltaMS = lastWakeTimestamp.map { max(0, (tickStarted - $0) * 1000) }
         lastWakeTimestamp = tickStarted
         if !hasReportedFirstTick {
@@ -2423,9 +2558,40 @@ final class HUD {
             frameStats.start(backend: renderLoop.activeBackend.rawValue)
         }
 
+        #if DEBUG
+        if !debugAppearanceHeld {
+            advanceAppearance(by: dt)
+        }
+        #else
         advanceAppearance(by: dt)
+        #endif
         if case .transcript = model.mode, model.rewrite?.showsChips == true {
             restoreTheRailsOpeningPosition(now: now)
+        }
+
+        // Once per frame, the values of the frame the visualizer's own thread
+        // drew last. A thread that found it cannot draw hands the take back
+        // here, and this frame is then the main thread's to draw.
+        //
+        // Its frames are pushed to this thread's own layer as well, until this
+        // thread sees it showing a committed frame of its current clock. That
+        // thread hides this thread's layer at its first commit and shows it
+        // again when it stops, so the frames pushed here are seen exactly when
+        // the other thread's are not.
+        var drivesVisualizer = false
+        var presenterValues: VisualizerPresenterValues?
+        if presenterDrivesTake, let presenter = visualizerPresenter {
+            let reading = presenter.reading()
+            if let failure = reading.failure {
+                fallBackFromVisualizerPresenter(reason: failure)
+            } else {
+                drivesVisualizer = true
+                presenterValues = reading.publication?.values
+                mirrorPresenter(reading)
+            }
+        }
+        if !drivesVisualizer, collectPresenterHandoff() {
+            drivesVisualizer = true
         }
 
         let nextLevel: Double
@@ -2437,6 +2603,14 @@ final class HUD {
                 nextLevel = meter.envelope
                 advanceSpectrum(target: DictationScript.bands(at: previewTime), dt: dt, now: now)
                 let nextElapsed = HUDClock.string(for: now - recordingStartedAt + 2)
+                if frameModel.elapsedLabel != nextElapsed {
+                    frameModel.elapsedLabel = nextElapsed
+                }
+            } else if drivesVisualizer {
+                // The visualizer's thread feeds the meter from the microphone;
+                // the card shows the level of the frame it drew last.
+                nextLevel = presenterValues?.level ?? frameModel.level
+                let nextElapsed = HUDClock.string(for: now - recordingStartedAt)
                 if frameModel.elapsedLabel != nextElapsed {
                     frameModel.elapsedLabel = nextElapsed
                 }
@@ -2462,19 +2636,27 @@ final class HUD {
         // The shape arrives when a recording starts and settles when it ends.
         // Reduce Motion keeps the fade and drops the growth, which is the part
         // that moves.
-        var revealTarget: Double = 0
-        if case .recording = model.mode, model.isVisible { revealTarget = 1 }
-        let revealTau = revealTarget > reveal ? 0.10 : 0.22
-        reveal += (revealTarget - reveal) * (1 - exp(-dt / revealTau))
-        if abs(revealTarget - reveal) < 0.002 { reveal = revealTarget }
-        let nextReveal = reduceMotion ? revealTarget : reveal
-        if frameModel.reveal != nextReveal {
-            frameModel.reveal = nextReveal
+        if drivesVisualizer {
+            let nextReveal = presenterValues?.reveal ?? frameModel.reveal
+            if frameModel.reveal != nextReveal {
+                frameModel.reveal = nextReveal
+            }
+        } else {
+            var revealTarget: Double = 0
+            if case .recording = model.mode, model.isVisible { revealTarget = 1 }
+            let revealTau = revealTarget > reveal ? 0.10 : 0.22
+            reveal += (revealTarget - reveal) * (1 - exp(-dt / revealTau))
+            if abs(revealTarget - reveal) < 0.002 { reveal = revealTarget }
+            let nextReveal = reduceMotion ? revealTarget : reveal
+            if frameModel.reveal != nextReveal {
+                frameModel.reveal = nextReveal
+            }
         }
 
         let isRecording = if case .recording = model.mode { true } else { false }
         let written = meter.writtenSamples
-        if written != lastPublishedWrittenSamples || frameModel.history.isEmpty || frameModel.spectrumHistory.isEmpty {
+        if !drivesVisualizer,
+           written != lastPublishedWrittenSamples || frameModel.history.isEmpty || frameModel.spectrumHistory.isEmpty {
             lastPublishedWrittenSamples = written
             if isRecording || reveal > 0 || !historyBuffer.isEmpty {
                 meter.copyOrderedHistory(into: &historyBuffer)
@@ -2508,12 +2690,18 @@ final class HUD {
                 || !(model.rewrite?.draftChunks.isEmpty ?? true)
         }()
 
-        let nextPhase = meter.phase
-        if frameModel.phase != nextPhase { frameModel.phase = nextPhase }
-        let nextCeiling = meter.ceiling
-        if frameModel.ceiling != nextCeiling { frameModel.ceiling = nextCeiling }
-        let nextSpeechTop = meter.speechTop
-        if frameModel.speechTop != nextSpeechTop { frameModel.speechTop = nextSpeechTop }
+        if let presenterValues {
+            if frameModel.phase != presenterValues.phase { frameModel.phase = presenterValues.phase }
+            if frameModel.ceiling != presenterValues.ceiling { frameModel.ceiling = presenterValues.ceiling }
+            if frameModel.speechTop != presenterValues.speechTop { frameModel.speechTop = presenterValues.speechTop }
+        } else if !drivesVisualizer {
+            let nextPhase = meter.phase
+            if frameModel.phase != nextPhase { frameModel.phase = nextPhase }
+            let nextCeiling = meter.ceiling
+            if frameModel.ceiling != nextCeiling { frameModel.ceiling = nextCeiling }
+            let nextSpeechTop = meter.speechTop
+            if frameModel.speechTop != nextSpeechTop { frameModel.speechTop = nextSpeechTop }
+        }
         if isRecording || isTranscriptAnimating || frameModel.reveal > 0 {
             let nextTime = reduceMotion ? 1.8 : now
             if frameModel.time != nextTime { frameModel.time = nextTime }
@@ -2528,12 +2716,14 @@ final class HUD {
             frameModel.pulse = 0
         }
         if isRecording || frameModel.reveal > 0 {
-            let frame = frameModel.currentVisualizerFrame(
-                visualizer: model.visualizer,
-                material: model.material,
-                reduceMotion: reduceMotion
-            )
-            frameModel.visualizerSink.push(frame)
+            if !drivesVisualizer {
+                let frame = frameModel.currentVisualizerFrame(
+                    visualizer: model.visualizer,
+                    material: model.material,
+                    reduceMotion: reduceMotion
+                )
+                frameModel.visualizerSink.push(frame)
+            }
             if isRecording {
                 frameModel.liveDotSink.push(
                     frameModel.currentLiveDotFrame(material: model.material, reduceMotion: reduceMotion)
@@ -2550,6 +2740,11 @@ final class HUD {
             if frameModel.shimmer != nextShimmer { frameModel.shimmer = nextShimmer }
         } else if frameModel.shimmer != 0 {
             frameModel.shimmer = 0
+        }
+        if presenterDrivesTake {
+            // Every input of the visualizer's frame is published when it
+            // changes; this catches a geometry the view did not report.
+            reconcileVisualizerPresenter()
         }
         updateDwell(now: now)
         frameStats.record(
@@ -3013,6 +3208,319 @@ final class HUD {
         spectrum.advance(target: target, writtenSamples: meter.writtenSamples, dt: dt)
     }
 
+    // MARK: - The visualizer's own thread
+
+    /// Hands a new take's visualizer to its own thread.
+    ///
+    /// The thread's meter starts the take the way this thread's does, from the
+    /// same calibration. This thread keeps pushing the frames the other
+    /// thread draws to its own layer until it sees that thread showing them,
+    /// so a take never starts on a blank card.
+    private func engageVisualizerPresenter() {
+        guard let presenter = visualizerPresenter, !Self.presenterDisabled, !isPreviewingVisualizer else { return }
+        presenterHandoffPending = false
+        presenter.beginTake(calibration: calibration)
+        presenterDrivesTake = true
+        presenterTakePresented = false
+        presenterShowing = false
+        lastPushedPresenterSequence = -1
+        VisualizerPresenterStatistics.isDrivingTake = true
+        reconcileVisualizerPresenter()
+    }
+
+    /// Ends a take the visualizer's thread drew: its frames go back to this
+    /// thread and the take's frame line is written.
+    ///
+    /// - Parameters:
+    ///   - keepingHandoff: whether this thread goes on from the take, as it
+    ///     does when the card settles; a new take or a demonstration starts
+    ///     from its own state and lets the rest of the old take go.
+    ///   - threadEnded: whether the thread is gone, so the rest of the take
+    ///     will never arrive.
+    private func endVisualizerTake(keepingHandoff: Bool = true, threadEnded: Bool = false) {
+        takeVisualizerBack(threadEnded: threadEnded)
+        visualizerPresenter?.statistics.finishTake()
+        if !keepingHandoff {
+            presenterHandoffPending = false
+            presenterHeldFrame = nil
+            presenterHandoffSource = nil
+        }
+    }
+
+    /// Takes the visualizer back from its own thread.
+    ///
+    /// The last frame that was on screen is pushed to this thread's own layer
+    /// in the same transaction that removes the thread's layer, and the card's
+    /// values become that frame's. The meter, the spectrum and their rings
+    /// follow as soon as the thread wakes (``collectPresenterHandoff()``), and
+    /// until they do this thread holds that frame: the shape the person saw
+    /// last is the shape the card goes on from.
+    private func takeVisualizerBack(threadEnded: Bool = false) {
+        guard presenterDrivesTake, let presenter = visualizerPresenter else { return }
+        presenterDrivesTake = false
+        VisualizerPresenterStatistics.isDrivingTake = false
+        presenterShowing = false
+        let publication = presenter.takeBack()
+        presenterHeldFrame = publication?.frame
+        if let publication {
+            let values = publication.values
+            frameModel.level = values.level
+            frameModel.reveal = values.reveal
+            reveal = values.reveal
+            frameModel.phase = values.phase
+            frameModel.ceiling = values.ceiling
+            frameModel.speechTop = values.speechTop
+            frameModel.visualizerSink.push(publication.frame)
+        }
+        // A thread that never started drew nothing and will not answer: the
+        // card goes on from its own meter, which the take reset, at once.
+        guard !(threadEnded && publication == nil) else {
+            presenterHeldFrame = nil
+            presenterHandoffPending = false
+            presenterHandoffSource = nil
+            return
+        }
+        presenterHandoffPending = true
+        presenterHandoffRequestedAt = CACurrentMediaTime()
+        presenterHandoffSource = presenter
+    }
+
+    /// Pushes the thread's frames to this thread's layer while that thread
+    /// is not showing them itself.
+    private func mirrorPresenter(_ reading: VisualizerPresenterReading) {
+        if reading.hasPresented, !presenterTakePresented {
+            presenterTakePresented = true
+            Self.noPresentationStreak = 0
+        }
+        let sink = frameModel.visualizerSink
+        if reading.isShowing {
+            presenterShowing = true
+            return
+        }
+        let resumed = presenterShowing
+        presenterShowing = false
+        if let publication = reading.publication {
+            guard resumed || publication.sequence != lastPushedPresenterSequence else { return }
+            lastPushedPresenterSequence = publication.sequence
+            sink.push(publication.frame)
+        } else if resumed || lastPushedPresenterSequence != 0 {
+            // Nothing drawn yet this take: the card's own frame, which at the
+            // start of a take is the empty shape about to grow.
+            lastPushedPresenterSequence = 0
+            sink.push(frameModel.currentVisualizerFrame(
+                visualizer: model.visualizer,
+                material: model.material,
+                reduceMotion: reduceMotion
+            ))
+        }
+    }
+
+    /// How long this thread holds the last committed frame for the rest of a
+    /// take before it gives up on the visualizer's thread.
+    static let handoffTimeout: TimeInterval = 1
+
+    /// Adopts the rest of a take handed back, once it has arrived.
+    ///
+    /// Until it does, this thread holds the last committed frame and checks
+    /// again on every frame; it never goes on from its own meter, which is
+    /// the one from before the take. A thread that has not answered within
+    /// ``handoffTimeout`` has stopped: the process stops using it, and this
+    /// thread goes on from the held frame's rings.
+    ///
+    /// - Returns: whether this thread should still hold the last frame.
+    private func collectPresenterHandoff() -> Bool {
+        guard presenterHandoffPending else { return false }
+        if let handoff = presenterHandoffSource?.collectHandoff() {
+            adopt(handoff)
+            presenterHandoffPending = false
+            presenterHeldFrame = nil
+            presenterHandoffSource = nil
+            return false
+        }
+        let waited = CACurrentMediaTime() - presenterHandoffRequestedAt
+        if waited < Self.handoffTimeout { return true }
+        presenterHandoffPending = false
+        Self.presenterDisabled = true
+        Log.shared.warn("visualizer.presenter.fallback", [
+            "reason": .string("handoff_timeout"),
+            "waited_ms": .double((waited * 1000).rounded()),
+            "consecutive": .int(Self.noPresentationStreak),
+            "sticky": .bool(true),
+        ])
+        if let frame = presenterHeldFrame {
+            adoptRings(of: frame)
+        }
+        presenterHeldFrame = nil
+        presenterHandoffSource?.shutdown()
+        presenterHandoffSource = nil
+        visualizerPresenter?.shutdown()
+        visualizerPresenter = nil
+        return false
+    }
+
+    /// Goes on from a frame's rings when the rest of its take never came: the
+    /// meter and the spectrum hold exactly the samples the frame drew, numbered
+    /// as it numbered them.
+    private func adoptRings(of frame: VisualizerFrame) {
+        let written = frame.writtenSamples ?? 0
+        var scalars = meter.scalars
+        scalars.writtenSamples = written
+        scalars.envelope = frame.level
+        scalars.phase = frame.phase
+        if let state = VoiceMeter.State(
+            scalars: scalars,
+            orderedHistory: frame.history,
+            orderedSpeechTops: frame.speechTops
+        ) {
+            meter.restore(state)
+        }
+        if let restored = VisualizerSpectrum(orderedRing: frame.spectrumHistory, writtenSamples: written) {
+            spectrum = restored
+        }
+        historyBuffer = frame.history
+        speechTopBuffer = frame.speechTops
+        spectrumBuffer = frame.spectrumHistory
+        lastPublishedWrittenSamples = written
+        frameModel.history = frame.history
+        frameModel.speechTops = frame.speechTops
+        frameModel.writtenSamples = frame.writtenSamples
+        frameModel.windowSpanDB = frame.windowSpanDB
+        frameModel.spectrumHistory = frame.spectrumHistory
+    }
+
+    private func adopt(_ handoff: VisualizerHandoff) {
+        meter.restore(handoff.meter)
+        spectrum = handoff.spectrum
+        reveal = handoff.reveal
+        historyBuffer = handoff.historyBuffer
+        speechTopBuffer = handoff.speechTopBuffer
+        spectrumBuffer = handoff.spectrumBuffer
+        lastPublishedWrittenSamples = handoff.lastPublishedWrittenSamples
+        frameModel.level = handoff.level
+        frameModel.reveal = handoff.shownReveal
+        frameModel.history = handoff.history
+        frameModel.speechTops = handoff.speechTops
+        frameModel.writtenSamples = handoff.writtenSamples
+        frameModel.windowSpanDB = handoff.windowSpanDB
+        frameModel.spectrumHistory = handoff.spectrumHistory
+        frameModel.phase = handoff.phase
+        frameModel.ceiling = handoff.ceiling
+        frameModel.speechTop = handoff.speechTop
+    }
+
+    /// Hands a take back from the visualizer's thread that cannot show it.
+    ///
+    /// A missing device, or a thread or display link that could not start,
+    /// will not get better, so the process stops using the thread. A display
+    /// that showed no frame in time falls back for this take only; three such
+    /// takes in a row stop it too, and a take that shows a frame starts the
+    /// count again. Every fallback writes one line, and the take's frame line
+    /// is written as for any other take.
+    ///
+    /// - Parameter reason: `no_metal_device`, `start_failed`, `link_failed` or
+    ///   `no_presentation`.
+    private func fallBackFromVisualizerPresenter(reason: String) {
+        guard presenterDrivesTake else { return }
+        if reason == "no_presentation" {
+            Self.noPresentationStreak += 1
+            if Self.noPresentationStreak >= Self.noPresentationLimit {
+                Self.presenterDisabled = true
+            }
+        } else {
+            Self.presenterDisabled = true
+        }
+        Log.shared.warn("visualizer.presenter.fallback", [
+            "reason": .string(reason),
+            "consecutive": .int(Self.noPresentationStreak),
+            "sticky": .bool(Self.presenterDisabled),
+        ])
+        endVisualizerTake(threadEnded: reason == "start_failed")
+        if Self.presenterDisabled {
+            visualizerPresenter?.shutdown()
+            visualizerPresenter = nil
+        }
+    }
+
+    /// Tells the visualizer's thread what to draw, and whether to draw.
+    ///
+    /// It draws while the take is live and its view is in a window on a
+    /// display that is awake; otherwise it is paused, which invalidates what it
+    /// drew before.
+    private func reconcileVisualizerPresenter() {
+        guard presenterDrivesTake, let presenter = visualizerPresenter else { return }
+        let recording = if case .recording = model.mode { true } else { false }
+        let visible = model.isVisible
+        let motion = reduceMotion
+        let visualizer = model.visualizer
+        let material = model.material
+        presenter.update { config in
+            config.visualizer = visualizer
+            config.material = material
+            config.reduceMotion = motion
+            config.highlight = true
+            config.visible = visible
+            config.isRecording = recording
+            config.isTranscriptAnimating = false
+            config.revealTarget = recording && visible ? 1 : 0
+        }
+        if let view = presenterView,
+           view.window != nil,
+           recording,
+           visible,
+           !presenterDisplaysAsleep,
+           presenter.canShow(on: view) {
+            presenter.show(on: view)
+        } else {
+            presenter.pause()
+        }
+    }
+
+    private func visualizerViewDidChange(_ view: LiveVisualizerNSView, attached: Bool) {
+        if attached {
+            presenterView = view
+        } else if presenterView === view {
+            presenterView = nil
+        }
+        reconcileVisualizerPresenter()
+    }
+
+    private func displaysDidSleep() {
+        presenterDisplaysAsleep = true
+        reconcileVisualizerPresenter()
+    }
+
+    private func displaysDidWake() {
+        presenterDisplaysAsleep = false
+        reconcileVisualizerPresenter()
+    }
+
+    #if DEBUG
+    /// Puts a presenter of the test's making behind the card, even one kept
+    /// off the screens. The app never calls this.
+    func debugInstallVisualizerPresenter(_ presenter: VisualizerPresenter) {
+        installVisualizerPresenter(presenter)
+    }
+
+    var debugVisualizerPresenter: VisualizerPresenter? { visualizerPresenter }
+    /// Whether the process gave up on the visualizer's own thread.
+    static var debugPresenterDisabled: Bool { presenterDisabled }
+    static var debugNoPresentationStreak: Int { noPresentationStreak }
+    /// Lets the next test engage a presenter after one that fell back.
+    static func debugResetPresenterFallback() {
+        presenterDisabled = false
+        noPresentationStreak = 0
+    }
+    /// Whether the rest of a handed-back take is still on its way.
+    var debugPresenterHandoffPending: Bool { presenterHandoffPending }
+    /// Whether this thread last saw the visualizer's thread showing frames.
+    var debugPresenterShowing: Bool { presenterShowing }
+    /// Whether the visualizer's own thread is drawing the live take.
+    var debugPresenterDrivesTake: Bool { presenterDrivesTake }
+    /// The display sleep and wake the workspace would announce.
+    func debugDisplaysDidSleep() { displaysDidSleep() }
+    func debugDisplaysDidWake() { displaysDidWake() }
+    #endif
+
     /// Moves the card to a state, restarting the content reveal when the kind
     /// of card changes. The clock of the recording card only changes text, so
     /// it does not restart anything.
@@ -3024,6 +3532,11 @@ final class HUD {
         if case .transcript = model.mode { wasTranscript = true }
         if case .recording = model.mode { wasRecording = true }
         if wasRecording { _ = frameStats.finish() }
+        if wasRecording, !Self.sameKind(mode, .recording(elapsed: "")) {
+            // The take is over: its last frames settle on this thread, from
+            // the frame the visualizer's thread drew last.
+            endVisualizerTake()
+        }
         if changed { FrameDropMonitor.shared.mark("mode") }
         if model.cardSize != size { FrameDropMonitor.shared.mark("card") }
         model.mode = mode
@@ -3198,6 +3711,9 @@ final class HUD {
             FrameDropMonitor.shared.mark("rebuilt")
         }
         FrameDropMonitor.shared.mark("placed")
+        // A new display can mean a new refresh rate or backing scale, which the
+        // visualizer's thread picks up by rebuilding its clock and surfaces.
+        reconcileVisualizerPresenter()
 
         let visible = placement.screen.visibleFrame
         Log.shared.info("hud.placed", [
@@ -3283,6 +3799,26 @@ final class HUD {
                 self?.endInlineEditing()
             }
         })
+        // A display that sleeps presents nothing, so the visualizer's thread
+        // stops drawing for it and starts again from a fresh clock on wake.
+        workspaceNotificationTokens.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.displaysDidSleep()
+            }
+        })
+        workspaceNotificationTokens.append(NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.displaysDidWake()
+            }
+        })
     }
 
     /// Shows the rewrite layer on the transcript card.
@@ -3293,6 +3829,63 @@ final class HUD {
     ///
     /// - Parameter card: the layer, or `nil` when the take carries no rewrite.
     func setRewrite(_ card: RewriteCard?) {
+        if let card, canHoldDraft(card) {
+            pendingDraft = PendingDraft(card: card, transcript: model.transcriptIdentity)
+            ensureRenderingActive()
+            return
+        }
+        pendingDraft = nil
+        publishRewrite(card)
+    }
+
+    /// A card the runner published while the same transcript is up, still
+    /// streaming, with nothing but a longer draft.
+    private struct PendingDraft {
+        let card: RewriteCard
+        let transcript: Int
+    }
+
+    /// Whether `card` may wait for the next frame: it only extends the draft
+    /// of the streaming card on screen, and a frame is certain to come.
+    private func canHoldDraft(_ card: RewriteCard) -> Bool {
+        guard model.isVisible, case .transcript = model.mode else { return false }
+        #if DEBUG
+        guard renderLoop.isRunning || debugTicksDriveFrames else { return false }
+        #else
+        guard renderLoop.isRunning else { return false }
+        #endif
+        guard let current = model.rewrite else { return false }
+        return Self.extendsDraft(of: current, to: card)
+    }
+
+    /// Whether `next` is `current` with a longer draft and nothing else
+    /// changed: the same request, still streaming, with new appends recorded.
+    static func extendsDraft(of current: RewriteCard, to next: RewriteCard) -> Bool {
+        guard current.isStreaming, next.isStreaming,
+              !next.draftChunks.isEmpty,
+              next.draft.utf8.count >= current.draft.utf8.count else { return false }
+        var aligned = current
+        aligned.draft = next.draft
+        aligned.draftChunks = next.draftChunks
+        return aligned == next
+    }
+
+    /// Publishes a held draft at the start of a frame, when it still belongs
+    /// to the card on screen.
+    private func publishPendingDraft() {
+        guard let pending = pendingDraft else { return }
+        pendingDraft = nil
+        guard pending.transcript == model.transcriptIdentity,
+              case .transcript = model.mode,
+              let current = model.rewrite,
+              Self.extendsDraft(of: current, to: pending.card) else { return }
+        publishRewrite(pending.card)
+    }
+
+    private func publishRewrite(_ card: RewriteCard?) {
+        #if DEBUG
+        debugRewritePublications += 1
+        #endif
         let previous = model.rewrite
         // The arc that says a style is running leaves over 140 ms rather than in
         // the frame the phase changed, so the end is dated here, where every way
@@ -3397,11 +3990,32 @@ final class HUD {
     /// - Returns: the height of the unwrapped text on the card's width, in
     ///   points, plus the padding the body keeps above and below it.
     static func transcriptContentHeight(text: String) -> CGFloat {
+        let font = DotType.nsFont(15, .regular)
+        if let memo = contentHeightMemo, memo.font === font, memo.text == text {
+            #if DEBUG
+            HUDTextPreparation.heightMemoHits += 1
+            #endif
+            return memo.height
+        }
+        #if DEBUG
+        HUDTextPreparation.heightMeasurements += 1
+        #endif
+        let height = measuredContentHeight(text: text, font: font)
+        contentHeightMemo = (text, font, height)
+        return height
+    }
+
+    /// The last text the card measured. A streaming card asks for the height
+    /// of the same original on every frame the draft grows; the answer is
+    /// kept for the one text and the face it was measured in.
+    private static var contentHeightMemo: (text: String, font: NSFont, height: CGFloat)?
+
+    private static func measuredContentHeight(text: String, font: NSFont) -> CGFloat {
         let width = HUDState.transcriptWidth - HUDTheme.padding * 2
         let paragraph = NSMutableParagraphStyle()
         paragraph.lineSpacing = HUDTheme.transcriptLineSpacing
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: DotType.nsFont(15, .regular),
+            .font: font,
             .paragraphStyle: paragraph,
         ]
         let rect = (text as NSString).boundingRect(

@@ -613,23 +613,19 @@ final class AboutTests: XCTestCase {
             from: "private func running(_ store: AboutMotionStore) -> some View {",
             to: "private func canvas(input: AboutMotionInput) -> some View {"
         )
-        let leafTimeline = try XCTUnwrap(
-            leaf.range(of: "TimelineView(.animation)"),
-            "the matrix leaf's running branch has no animation TimelineView"
+        // The running leaf is driven by the plate's one shared tick and draws
+        // the one frame snapshot every leaf shares; it owns no timeline.
+        let leafTick = try XCTUnwrap(
+            leaf.range(of: "let _ = store.tick"),
+            "the matrix leaf's running branch does not read the shared tick"
         )
         let leafCanvas = try XCTUnwrap(
-            leaf.range(of: "canvas(input: store.input(at: now()))"),
-            "the matrix leaf's running branch does not draw the live canvas"
+            leaf.range(of: "canvas(input: store.frameInput())"),
+            "the matrix leaf's running branch does not draw the shared frame snapshot"
         )
-        XCTAssertLessThan(
-            leafTimeline.lowerBound,
-            leafCanvas.lowerBound,
-            "the matrix canvas is drawn outside the running TimelineView"
-        )
-        XCTAssertTrue(
-            leaf[leafTimeline.upperBound..<leafCanvas.lowerBound].contains("{ _ in"),
-            "the matrix canvas is not inside the running TimelineView's content"
-        )
+        XCTAssertLessThan(leafTick.lowerBound, leafCanvas.lowerBound, "the canvas is drawn before the tick is read")
+        XCTAssertFalse(leaf.contains("TimelineView"), "the running leaf still owns a timeline")
+        XCTAssertTrue(clockSource.contains("final class AboutPlateTicker"), "the plate has no shared ticker")
 
         let root = try section(
             of: source,
@@ -1146,13 +1142,13 @@ final class AboutTests: XCTestCase {
 
     func testPorcelainDiscHasNoInnerConcentricRing() throws {
         let source = try aboutPageSource()
-        let drawDisc = try section(
+        let discDrawing = try section(
             of: source,
-            from: "private func drawDisc(",
+            from: "enum AboutDiscDrawing {",
             to: "/// The gap that keeps the entrance"
         )
-        XCTAssertFalse(drawDisc.contains("innerRadius"))
-        XCTAssertFalse(drawDisc.contains("innerRect"))
+        XCTAssertFalse(discDrawing.contains("innerRadius"))
+        XCTAssertFalse(discDrawing.contains("innerRect"))
 
         let plateSize = CGSize(width: 509, height: 224)
         let box = FrameBox()

@@ -18,6 +18,9 @@ struct SettingsRow<Trailing: View>: View {
     var help: String?
     /// An SF Symbol drawn before the title, at 16 points.
     var symbol: String?
+    /// A view drawn in the symbol's place, at the symbol's font and colour,
+    /// for a symbol that animates. Without one the row draws `symbol`.
+    var symbolView: AnyView?
     /// An application icon drawn before the title, at 20 points.
     var appIcon: NSImage?
     /// The colour of the title, for a row whose title is a value rather than a
@@ -49,6 +52,7 @@ struct SettingsRow<Trailing: View>: View {
         subtitle: String? = nil,
         help: String? = nil,
         symbol: String? = nil,
+        symbolView: AnyView? = nil,
         appIcon: NSImage? = nil,
         titleTone: Color = DotTheme.ink,
         subtitleTone: Color = DotTheme.ink2,
@@ -60,6 +64,7 @@ struct SettingsRow<Trailing: View>: View {
         self.subtitle = subtitle
         self.help = help
         self.symbol = symbol
+        self.symbolView = symbolView
         self.appIcon = appIcon
         self.titleTone = titleTone
         self.subtitleTone = subtitleTone
@@ -84,6 +89,12 @@ struct SettingsRow<Trailing: View>: View {
                         Image(nsImage: appIcon)
                             .resizable()
                             .frame(width: 20, height: 20)
+                            .accessibilityHidden(true)
+                    } else if let symbolView {
+                        symbolView
+                            .font(DotType.font(16, .medium))
+                            .foregroundStyle(DotTheme.ink2)
+                            .frame(width: 20, alignment: .leading)
                             .accessibilityHidden(true)
                     } else if let symbol {
                         Image(systemName: symbol)

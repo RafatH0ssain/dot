@@ -17,7 +17,19 @@ final class VisualizerFrameSink {
         }
     }
 
+    /// Told when the view hosting this sink's layer is attached to a window,
+    /// leaves one, or changes size or scale. The flag is whether it is attached.
+    var onPresentationViewChange: ((LiveVisualizerNSView, Bool) -> Void)?
+
     var debugHasAttachedLayer: Bool { layer != nil }
+
+    #if DEBUG
+    /// How many frames were pushed, for the tests that compare frame sequences.
+    private(set) var debugPushCount = 0
+    /// Whether the layer this sink draws in is hidden, which it is while the
+    /// visualizer's own thread shows its frames in its place.
+    var debugLayerIsHidden: Bool { layer?.isHidden ?? false }
+    #endif
 
     func isAttached(to layer: LiveVisualizerLayer) -> Bool {
         self.layer === layer
@@ -38,7 +50,14 @@ final class VisualizerFrameSink {
 
     func push(_ frame: VisualizerFrame) {
         latestFrame = frame
+        #if DEBUG
+        debugPushCount += 1
+        #endif
         layer?.enqueue(frame)
+    }
+
+    func presentationView(_ view: LiveVisualizerNSView, attached: Bool) {
+        onPresentationViewChange?(view, attached)
     }
 }
 
@@ -138,27 +157,58 @@ final class LiveVisualizerLayer: CALayer {
     }
 }
 
-/// Non-hit-testing AppKit host view backing `LiveVisualizerLayer`.
+/// Non-hit-testing AppKit host view for the live visualizer.
+///
+/// Its backing layer is a container that draws nothing. The frames are drawn
+/// in ``drawingLayer``, a sublayer the view owns, and the visualizer's own
+/// thread adds its Metal layer beside it. AppKit manages the visibility of
+/// neither drawing layer, so the thread that presents can switch between them
+/// in one transaction of its own.
 final class LiveVisualizerNSView: NSView {
     private weak var sink: VisualizerFrameSink?
     private var makeInitialFrame: (@MainActor () -> VisualizerFrame)?
+    /// The layer the main thread's frames are drawn in.
+    let drawingLayer = LiveVisualizerLayer()
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        configureLayers()
     }
 
     required init?(coder: NSCoder) {
         super.init(coder: coder)
+        configureLayers()
+    }
+
+    private func configureLayers() {
         wantsLayer = true
-        layerContentsRedrawPolicy = .onSetNeedsDisplay
+        layerContentsRedrawPolicy = .never
+        // The backing layer of a view in a flipped hierarchy is not flipped
+        // itself: its root carries the flip. The drawing layer sits where a
+        // backing layer would, so it is not flipped either, and its contents
+        // come out the way the backing layer's did.
+        drawingLayer.isGeometryFlipped = false
+        drawingLayer.frame = bounds
+        layer?.addSublayer(drawingLayer)
     }
 
     override var isFlipped: Bool { true }
 
-    override func makeBackingLayer() -> CALayer {
-        LiveVisualizerLayer()
+    override var wantsUpdateLayer: Bool { true }
+
+    override func updateLayer() {}
+
+    override func layout() {
+        super.layout()
+        fitDrawingLayer()
+    }
+
+    private func fitDrawingLayer() {
+        guard drawingLayer.frame != bounds else { return }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        drawingLayer.frame = bounds
+        CATransaction.commit()
     }
 
     override func hitTest(_ point: NSPoint) -> NSView? {
@@ -168,10 +218,18 @@ final class LiveVisualizerNSView: NSView {
     override func viewDidChangeBackingProperties() {
         super.viewDidChangeBackingProperties()
         updateContentsScale()
+        reportPresentation()
+    }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        fitDrawingLayer()
+        reportPresentation()
     }
 
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
+        defer { reportPresentation() }
         guard let visualizerLayer else { return }
         guard window != nil else {
             sink?.detach(visualizerLayer)
@@ -191,8 +249,11 @@ final class LiveVisualizerNSView: NSView {
         makeInitialFrame: @escaping @MainActor () -> VisualizerFrame
     ) {
         let sinkChanged = self.sink !== sink
-        if sinkChanged, let visualizerLayer {
-            self.sink?.detach(visualizerLayer)
+        if sinkChanged {
+            if let visualizerLayer {
+                self.sink?.detach(visualizerLayer)
+            }
+            self.sink?.presentationView(self, attached: false)
         }
         self.sink = sink
         self.makeInitialFrame = makeInitialFrame
@@ -204,18 +265,28 @@ final class LiveVisualizerNSView: NSView {
                 sink.push(makeInitialFrame())
             }
         }
+        if sinkChanged {
+            reportPresentation()
+        }
     }
 
     func unbind() {
         if let visualizerLayer {
             sink?.detach(visualizerLayer)
         }
+        sink?.presentationView(self, attached: false)
         sink = nil
         makeInitialFrame = nil
     }
 
+    /// Tells the sink where this view is, so a presenter drawing over it can
+    /// follow its window, its size and its scale.
+    private func reportPresentation() {
+        sink?.presentationView(self, attached: window != nil)
+    }
+
     private var visualizerLayer: LiveVisualizerLayer? {
-        layer as? LiveVisualizerLayer
+        drawingLayer
     }
 
     private func updateContentsScale() {

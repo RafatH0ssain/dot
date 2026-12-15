@@ -219,8 +219,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the process.
     private var quitPending = false
     #if DEBUG
-    /// How many times the menu was rebuilt, for the recovery quit test.
+    /// How many times the menu state was written, in full or the glyph only,
+    /// for the recovery quit test.
     private(set) var menuRefreshCount = 0
+    /// How many times the whole menu state was rebuilt.
+    private(set) var menuRebuildCount = 0
     #endif
     /// The claim that owns the card while a normal stop drains.
     ///
@@ -361,6 +364,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// What the launch correction did, so a key that arrives later in the same
     /// launch can still move the app onto the service that key belongs to.
     private var launchCorrection: ProviderMigration.Correction?
+    /// Whether the launch card is the visible card. Its hide is the point at
+    /// which a first-use warm-up may start.
+    private var launchCardShown = false
+    private var firstUseWarmUpTask: Task<Void, Never>?
+    private var firstUseWarmUpRan = false
+    private var firstUseWarmUpObservers: [NotificationObserverBox] = []
+
+#if DEBUG
+    /// Lets one test enable launch scheduling inside XCTest, where the app's
+    /// normal test isolation keeps every launch side effect off.
+    static var firstUseWarmUpSchedulingOverride = false
+    /// Lets a test supply window state without ordering a window on screen.
+    static var firstUseWarmUpWindowStatesOverride: [HUDWarmUpGate.WindowState]?
+#endif
 
     /// The state of the app.
     enum State {
@@ -455,6 +472,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.setSpectrumProvider { [weak self] in
             self?.recorder.spectrum ?? .zero
         }
+        hud.setVisualizerAudioReader(recorder.visualizerReader)
         FrameDropMonitor.shared.hudScreen = { [weak hud] in hud?.panelScreen }
         hud.onRenderActivityChange = { [weak self] active in
             self?.heartbeat.setHUDActive(active)
@@ -462,27 +480,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         installHUDActions()
 
-        statusItem = StatusItemController()
-        statusItem.onAction = { [weak self] action in
-            self?.handle(action)
-        }
-        // A menu that is about to be read re-reads the two facts that can have
-        // changed without Dot being told: the login item, which the person can
-        // switch in System Settings, and the device list, which the cache keeps
-        // current from the system's own notifications.
-        statusItem.onMenuOpen = { [weak self] in
-            guard let self else { return }
-            let cachedLogin = LaunchAtLogin.isEnabled
-            self.refreshMenu()
-            DispatchQueue.global(qos: .utility).async { [weak self] in
-                LaunchAtLogin.refresh()
-                let updated = LaunchAtLogin.isEnabled
-                guard updated != cachedLogin else { return }
-                DispatchQueue.main.async { [weak self] in
-                    self?.refreshMenu()
-                }
-            }
-        }
+        installStatusItem()
         // The menu is built from a device list that is empty until the catalog's
         // first load finishes: this is the one line that puts the devices in it.
         catalogLoadObserver = NotificationCenter.default.addObserver(
@@ -607,11 +605,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.appHideObserver = nil
         }
         hud.hide()
+        hud.shutDownVisualizerPresenter()
         triggerTimer?.invalidate()
         providerRefreshTimer?.invalidate()
         statusItem.tearDown()
         heartbeat.stop()
         FrameDropMonitor.shared.stop()
+        // A visit still open writes its line on the log's own queue, and
+        // AppKit posts its termination notice only after this method returns,
+        // when the flush below has already run.
+        NotificationCenter.default.post(name: .dotWillTerminate, object: self)
         Log.shared.info("app.stopped")
         HistoryStore.flush()
         // The lines are written on a queue of their own, and this is the last
@@ -923,6 +926,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.onHide = { [weak self] in
             guard let self else { return }
             self.rewrite.reset()
+            if self.launchCardShown {
+                self.launchCardShown = false
+                self.scheduleFirstUseWarmUp()
+            }
             if self.state == .idle {
                 self.stopPreviewEscapeWatch()
             }
@@ -1194,8 +1201,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let self, self.state == .idle else { return }
             self.refreshReadyCard()
             self.hud.showReady(shortcut: self.config.hotkey.label)
+            self.launchCardShown = true
         }
     }
+
+    /// After the launch card has gone and the app has been idle for a second,
+    /// build the card shapes the first take will need. Test processes do not
+    /// start one; their probe calls the warm-up directly when its arm asks for it.
+    private static var warmUpWindowStatesAllowed: Bool {
+        #if DEBUG
+        if let override = firstUseWarmUpWindowStatesOverride {
+            return HUDWarmUpGate.permitsStart(states: override)
+        }
+        #endif
+        return HUDWarmUpGate.permitsStart(windows: NSApp.windows)
+    }
+
+    private func scheduleFirstUseWarmUp() {
+        let schedulingAllowed: Bool
+        #if DEBUG
+        schedulingAllowed = Self.firstUseWarmUpSchedulingOverride || !SingleInstance.runsUnderXCTest()
+        #else
+        schedulingAllowed = !SingleInstance.runsUnderXCTest()
+        #endif
+        guard schedulingAllowed, !firstUseWarmUpRan else { return }
+        installFirstUseWarmUpObservers()
+        // HUD.hide() calls onHide before it clears model.isVisible. The delayed
+        // task is the first point where visibility can be trusted, so only the
+        // app state and the window gate are checked here.
+        guard state == .idle, Self.warmUpWindowStatesAllowed else { return }
+        firstUseWarmUpTask?.cancel()
+        firstUseWarmUpTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(1))
+            guard let self else { return }
+            guard !Task.isCancelled else { return }
+            guard self.state == .idle else {
+                self.stopFirstUseWarmUpObservers()
+                return
+            }
+            guard !self.hud.isVisible, Self.warmUpWindowStatesAllowed else { return }
+            self.firstUseWarmUpRan = true
+            self.stopFirstUseWarmUpObservers()
+            self.hud.warmUpFirstUse()
+        }
+    }
+
+    /// A blocked start is retried by window close and app resignation, never by
+    /// polling. Both observers go away once the warm-up ran or a take started.
+    private func installFirstUseWarmUpObservers() {
+        guard firstUseWarmUpObservers.isEmpty else { return }
+        let center = NotificationCenter.default
+        firstUseWarmUpObservers.append(NotificationObserverBox(
+            center.addObserver(forName: NSWindow.willCloseNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.scheduleFirstUseWarmUp() }
+            }
+        ))
+        firstUseWarmUpObservers.append(NotificationObserverBox(
+            center.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.scheduleFirstUseWarmUp() }
+            }
+        ))
+    }
+
+    private func stopFirstUseWarmUpObservers() {
+        let observers = firstUseWarmUpObservers
+        firstUseWarmUpObservers.removeAll()
+        for observer in observers {
+            NotificationCenter.default.removeObserver(observer.value)
+        }
+    }
+
+    /// The take builds the same cards the warm-up would have built, and a
+    /// take started over the launch card ends without that card's hide.
+    private func endFirstUseWarmUpForTake() {
+        stopFirstUseWarmUpObservers()
+        firstUseWarmUpTask?.cancel()
+        firstUseWarmUpRan = true
+        launchCardShown = false
+    }
+
+#if DEBUG
+    func debugMarkLaunchCardShown() {
+        launchCardShown = true
+    }
+
+    var debugFirstUseWarmUpRan: Bool { firstUseWarmUpRan }
+
+    /// Runs what `beginRecording()` runs for the warm-up when a take really
+    /// starts, without opening the microphone in a test.
+    func debugNoteTakeStarted() {
+        endFirstUseWarmUpForTake()
+    }
+#endif
 
     /// Tells the ready card which service dictation goes to, and a masked hint
     /// of the key in use. The key is served from the credential cache, so this
@@ -1312,10 +1409,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         DispatchQueue.main.async(execute: work)
     }
 
+    private func installStatusItem() {
+        statusItem = StatusItemController()
+        statusItem.onAction = { [weak self] action in
+            self?.handle(action)
+        }
+        // A menu that is about to be read re-reads the two facts that can have
+        // changed without Dot being told: the login item, which the person can
+        // switch in System Settings, and the device list, which the cache keeps
+        // current from the system's own notifications. It is also the rebuild
+        // that brings the history a take wrote into the menu.
+        statusItem.onMenuOpen = { [weak self] in
+            guard let self else { return }
+            let cachedLogin = LaunchAtLogin.isEnabled
+            self.refreshMenu()
+            DispatchQueue.global(qos: .utility).async { [weak self] in
+                LaunchAtLogin.refresh()
+                let updated = LaunchAtLogin.isEnabled
+                guard updated != cachedLogin else { return }
+                DispatchQueue.main.async { [weak self] in
+                    self?.refreshMenu()
+                }
+            }
+        }
+    }
+
     private func refreshMenu() {
         #if DEBUG
         menuRefreshCount += 1
         guard !suppressMenuRefreshForTesting else { return }
+        menuRebuildCount += 1
         #endif
         var state = MenuState()
         state.isRecording = self.state == .recording
@@ -1340,6 +1463,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         state.fastRecordEnabled = config.fastRecord
         state.launchAtLogin = LaunchAtLogin.isEnabled
         statusItem?.menuState = state
+    }
+
+    /// Writes only the two facts the closed menu bar item shows: whether a
+    /// take is recording, which draws the glyph, and Fast Record, which
+    /// decides what a click does.
+    ///
+    /// A take starts, stops and delivers on the frames the card animates, so
+    /// it does not rebuild the menu there: reading the microphones, the
+    /// login item and the language catalog is work nobody sees until the
+    /// menu opens, and opening it rebuilds everything through `onMenuOpen`.
+    private func refreshMenuGlyph() {
+        #if DEBUG
+        menuRefreshCount += 1
+        guard !suppressMenuRefreshForTesting else { return }
+        #endif
+        guard let statusItem else { return }
+        let isRecording = state == .recording
+        if statusItem.menuState.isRecording != isRecording {
+            statusItem.menuState.isRecording = isRecording
+        }
+        if statusItem.menuState.fastRecordEnabled != config.fastRecord {
+            statusItem.menuState.fastRecordEnabled = config.fastRecord
+        }
     }
 
     // MARK: - Recording
@@ -1648,6 +1794,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         startedFromHotkey = false
         startedFromMouse = false
+        endFirstUseWarmUpForTake()
         // A take that actually starts clears the previous rewrite layer. A
         // press that ended early leaves the visible transcript and its edit
         // session alone.
@@ -1744,7 +1891,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hud.showRecording(elapsed: "0:00")
         startLiveTranscription()
         keyWatcher.watch(keyCode: config.hotkey.keyCode)
-        refreshMenu()
+        refreshMenuGlyph()
         Log.shared.info("recording.started", [
             "purpose": .string("dictation"),
         ])
@@ -1842,15 +1989,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 }.value
             },
-            transcribe: { [weak self] piece, prefix in
+            transcribe: { [weak self] request, prefix in
                 guard let self else { return "" }
-                let segments = self.plannedSegments(for: piece)
+                // The floor and the segment cap are read once, here, and passed
+                // through to the transcriber: they decide both the plan
+                // announced below and the requests that are really made, so a
+                // setting that changes while the tail is prepared cannot make
+                // the two disagree.
+                let floor = self.silenceFloorDBFS
+                let segmentSeconds = self.maxSegmentSeconds(self.provider)
+                // The copy of the tail, its trim and its segment count all
+                // scale with the length of the take. They run off the main
+                // actor so a long stop leaves the card, the menu and the paste
+                // free, and only the copied tail and the plan come back.
+                let tail = await StopTailWork.prepare(
+                    request,
+                    noiseFloorDBFS: floor,
+                    maxSegmentSeconds: segmentSeconds
+                )
                 Log.shared.info("transcription.tail", [
-                    "samples": .int(piece.count),
-                    "segments": .int(segments),
+                    "samples": .int(tail.samples.count),
+                    "segments": .int(tail.segments),
                     "final_samples": .int(ledgerSnapshot.committedSamples),
                 ])
-                return try await self.transcribe(samples: piece, prefix: prefix, total: segments)
+                return try await self.transcribe(
+                    samples: tail.samples,
+                    prefix: prefix,
+                    total: tail.segments,
+                    noiseFloorDBFS: floor,
+                    segmentSeconds: segmentSeconds
+                )
             },
             drained: { [weak self] recording in
                 self?.recordingElapsed = recording.duration
@@ -1910,7 +2078,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recorder.cancel()
         state = .idle
         stopOwner = nil
-        refreshMenu()
+        refreshMenuGlyph()
         hud.cancel()
         hud.showMessage(text: "Recording cancelled.", symbol: "xmark.circle")
         Log.shared.info("recording.cancelled")
@@ -2342,11 +2510,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// writes the one event that describes the cut, because this is the call
     /// that closes a take and a take has one trim.
     ///
+    /// The floor and the segment cap are the caller's, read once before the
+    /// tail was prepared: the plan the caller announced and the segments made
+    /// here are decided by the same two values, so a setting that changed in
+    /// between cannot make the announced count differ from the requests sent.
+    ///
     /// - Parameters:
     ///   - samples: the tail, in 16 kHz mono samples.
     ///   - prefix: the text that is already final.
     ///   - total: how many requests the tail needs, for the card's progress.
-    private func transcribe(samples: [Int16], prefix: String, total: Int) async throws -> String {
+    ///   - noiseFloorDBFS: the room floor the tail was planned with, or `nil`.
+    ///   - segmentSeconds: the segment cap the tail was planned with.
+    private func transcribe(samples: [Int16], prefix: String, total: Int, noiseFloorDBFS: Double?, segmentSeconds: Int) async throws -> String {
         let selectedID = config.provider
         if CredentialFirstUse.takeNeedsRebuild(
             providerAvailable: provider != nil,
@@ -2378,8 +2553,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             provider: provider,
             model: settings.model,
             language: settings.language,
-            noiseFloorDBFS: silenceFloorDBFS,
-            maxSegmentSeconds: maxSegmentSeconds(provider),
+            noiseFloorDBFS: noiseFloorDBFS,
+            maxSegmentSeconds: segmentSeconds,
             progress: nil
         )
         if !report.isComplete {
@@ -2419,24 +2594,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let trim = SilenceTrim.trim(samples, noiseFloorDBFS: floor)
         guard trim.range != 0..<samples.count else { return WAVWriter.encode(samples: samples) }
         return WAVWriter.encode(samples: Array(samples[trim.range]))
-    }
-
-    /// How many requests a piece of audio will need once its room tone is cut.
-    ///
-    /// The transcriber counts its own segments from the audio it sends, and the
-    /// transcriber is what cuts the room tone. The number announced before the
-    /// call is this one, measured with the same trimmer on the same audio, so
-    /// the count names the requests that will really be made and a take whose
-    /// lead-in was cut is not reported as replanned.
-    ///
-    /// - Parameter samples: the piece that is about to be sent.
-    private func plannedSegments(for samples: [Int16]) -> Int {
-        let seconds = maxSegmentSeconds(provider)
-        guard let floor = silenceFloorDBFS else {
-            return Segmenter.segmentCount(samples: samples.count, seconds: seconds)
-        }
-        let trim = SilenceTrim.trim(samples, noiseFloorDBFS: floor)
-        return Segmenter.segmentCount(samples: trim.range.count, seconds: seconds)
     }
 
     /// The longest segment one request may carry, in seconds.
@@ -2482,7 +2639,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         cancelWatcher.stop()
         state = .working
         recordingElapsed = recording.duration
-        refreshMenu()
+        refreshMenuGlyph()
         Log.shared.error("recording.failed", [
             "error": .string(message),
             "samples": .int(recording.sampleCount),
@@ -2570,18 +2727,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ])
                 self.handleTranscript(text)
             case .send(let range, let prefix):
-                let piece = Array(recording.samples[range])
-                let segments = self.plannedSegments(for: piece)
+                // The same off-main preparation the normal stop uses: the
+                // recovery tail can be the whole take after a failure. The
+                // floor and the segment cap are read once and passed through.
+                let floor = self.silenceFloorDBFS
+                let segmentSeconds = self.maxSegmentSeconds(self.provider)
+                let tail = await StopTailWork.prepare(
+                    StopTailRequest(samples: recording.samples, range: range),
+                    noiseFloorDBFS: floor,
+                    maxSegmentSeconds: segmentSeconds
+                )
                 Log.shared.info("recording.failed.tail", [
-                    "samples": .int(piece.count),
-                    "segments": .int(segments),
+                    "samples": .int(tail.samples.count),
+                    "segments": .int(tail.segments),
                     "final_samples": .int(currentLedger.committedSamples),
                 ])
                 do {
                     let transcript = try await self.transcribe(
-                        samples: piece,
+                        samples: tail.samples,
                         prefix: prefix,
-                        total: segments
+                        total: tail.segments,
+                        noiseFloorDBFS: floor,
+                        segmentSeconds: segmentSeconds
                     )
                     // The upload is the second await. A quit that arrived while
                     // it was on the wire owns the take: the answer is dropped
@@ -2694,7 +2861,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // filed under the delivery that produced them. The call returns
         // immediately; the file is written behind it.
         archive(transcript, at: deliveredAt)
-        refreshMenu()
+        refreshMenuGlyph()
 
         let atPress = frontmostAtPress
         let frontmostName = frontmostNameAtPress
@@ -2883,7 +3050,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         stopLiveTranscription()
         ledger = nil
         state = .idle
-        refreshMenu()
+        refreshMenuGlyph()
     }
 
     private func showMicrophoneDenied() {
@@ -4173,6 +4340,38 @@ extension AppDelegate {
 
     func cancelRecordingForTesting() {
         cancelRecording()
+    }
+
+    /// Puts the menu bar item up the way launch does, menu wiring included.
+    func installStatusItemForTesting() {
+        installStatusItem()
+        refreshMenu()
+    }
+
+    /// The menu as it reads when it opens: the same `menuNeedsUpdate` AppKit
+    /// calls, run on a menu the test owns.
+    func openedStatusMenuForTesting() -> NSMenu? {
+        guard let statusItem else { return nil }
+        let menu = NSMenu()
+        statusItem.menuNeedsUpdate(menu)
+        return menu
+    }
+
+    var statusMenuStateForTesting: MenuState? {
+        statusItem?.menuState
+    }
+
+    func refreshMenuForTesting() {
+        refreshMenu()
+    }
+
+    func refreshMenuGlyphForTesting() {
+        refreshMenuGlyph()
+    }
+
+    func removeStatusItemForTesting() {
+        statusItem?.tearDown()
+        statusItem = nil
     }
 }
 #endif

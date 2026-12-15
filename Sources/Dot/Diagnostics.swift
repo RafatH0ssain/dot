@@ -112,6 +112,8 @@ final class MainThreadHeartbeat {
             // The timer starts with each take, where a stall matters most, so
             // the first stall needs a reading to measure from.
             lastExecution = ExecutionSample.read()
+            lastVisualizerPresented = VisualizerPresenterStatistics.presentedFrames
+            lastVisualizerDriving = VisualizerPresenterStatistics.isDrivingTake
             let source = DispatchSource.makeTimerSource(flags: .strict, queue: .main)
             let nanos = max(1_000_000, Int((interval * 1_000_000_000).rounded()))
             source.schedule(
@@ -164,22 +166,55 @@ final class MainThreadHeartbeat {
     }
 
     private func tick() {
-        let now = CACurrentMediaTime()
+        tick(at: CACurrentMediaTime())
+    }
+
+    /// Measures the gap since the previous tick and writes a line when it was
+    /// long enough to notice.
+    ///
+    /// While the visualizer's own thread draws the take, the line also says
+    /// how many of its frames reached the screen while this thread was away,
+    /// from the process's count at both ends of the gap.
+    ///
+    /// - Parameter now: the tick's time, on the media clock.
+    private func tick(at now: CFTimeInterval) {
+        let visualizerPresented = VisualizerPresenterStatistics.presentedFrames
+        let driving = VisualizerPresenterStatistics.isDrivingTake
         let milliseconds = (now - last) * 1000
         last = now
         let execution = ExecutionSample.read()
-        defer { lastExecution = execution }
+        let presentedAtStart = lastVisualizerPresented
+        let drivingAtStart = lastVisualizerDriving
+        defer {
+            lastExecution = execution
+            lastVisualizerPresented = visualizerPresented
+            lastVisualizerDriving = driving
+        }
         guard !isSleeping, milliseconds > threshold else { return }
         var fields: [String: LogValue] = ["ms": .double(milliseconds)]
+        if driving || drivingAtStart {
+            fields["visualizer_presented"] = .int(max(0, visualizerPresented - presentedAtStart))
+        }
         if let start = lastExecution, let execution {
             fields.merge(ExecutionDelta(from: start, to: execution).fields) { $1 }
         }
         Log.shared.warn("thread.stall", fields)
     }
 
+    #if DEBUG
+    /// Runs one tick at a time of the test's choosing.
+    func debugTick(at now: CFTimeInterval) {
+        tick(at: now)
+    }
+    #endif
+
     /// The reading taken at the previous tick, so a stall carries what the main
     /// thread and the process did while it lasted.
     private var lastExecution: ExecutionSample?
+    /// The visualizer frames on screen at the previous tick.
+    private var lastVisualizerPresented = VisualizerPresenterStatistics.presentedFrames
+    /// Whether the visualizer's thread drew the take at the previous tick.
+    private var lastVisualizerDriving = false
 }
 
 /// How long a press waited before this app was told about it.
@@ -288,6 +323,9 @@ final class FrameDropMonitor: NSObject {
     var hudScreen: @MainActor () -> NSScreen? = { nil }
     private var lastTimestamp: CFTimeInterval?
     private var lastExecution: ExecutionSample?
+    /// The visualizer frames on screen at the previous callback.
+    private var lastVisualizerPresented: Int?
+    private var lastVisualizerDriving = false
     /// The changes of the island since the previous callback.
     private var gapEvents: Set<String> = []
     private var isStarted = false
@@ -364,11 +402,15 @@ final class FrameDropMonitor: NSObject {
     ///   - now: the frame's timestamp, on the media clock.
     ///   - execution: what the main thread and the process did over the gap.
     ///   - events: the changes of the island that landed in the gap.
+    ///   - visualizerPresented: how many visualizer frames reached the screen
+    ///     over the gap, drawn on the visualizer's own thread, or `nil` when
+    ///     that thread was not drawing the take.
     func record(
         _ hitch: Hitch,
         at now: CFTimeInterval,
         execution: ExecutionDelta? = nil,
-        events: Set<String> = []
+        events: Set<String> = [],
+        visualizerPresented: Int? = nil
     ) {
         totalHitches += 1
         totalDroppedFrames += hitch.dropped
@@ -403,6 +445,9 @@ final class FrameDropMonitor: NSObject {
             "window": .string(Self.windowLabel(NSApplication.shared.keyWindow)),
             "clock": .string(linkFollowsHUD ? "hud-display" : "key-display"),
         ]
+        if let visualizerPresented {
+            fields["visualizer_presented"] = .int(visualizerPresented)
+        }
         if let execution {
             fields.merge(execution.fields) { $1 }
         }
@@ -438,6 +483,8 @@ final class FrameDropMonitor: NSObject {
         link = nil
         lastTimestamp = nil
         lastExecution = nil
+        lastVisualizerPresented = nil
+        lastVisualizerDriving = false
         gapEvents.removeAll()
     }
 
@@ -462,21 +509,38 @@ final class FrameDropMonitor: NSObject {
         #if DEBUG
         debugCallbacks += 1
         #endif
-        let timestamp = link.timestamp
+        frameFired(timestamp: link.timestamp, frameDuration: link.duration)
+    }
+
+    private func frameFired(timestamp: CFTimeInterval, frameDuration: CFTimeInterval) {
         let execution = ExecutionSample.read()
+        let presented = VisualizerPresenterStatistics.presentedFrames
+        let driving = VisualizerPresenterStatistics.isDrivingTake
+        let presentedAtStart = lastVisualizerPresented
+        let drivingAtStart = lastVisualizerDriving
         let events = gapEvents
         gapEvents = []
         defer {
             lastTimestamp = timestamp
             lastExecution = execution
+            lastVisualizerPresented = presented
+            lastVisualizerDriving = driving
         }
         guard let previous = lastTimestamp,
-              let hitch = Self.hitch(previous: previous, current: timestamp, frameDuration: link.duration)
+              let hitch = Self.hitch(previous: previous, current: timestamp, frameDuration: frameDuration)
         else { return }
         let delta = lastExecution.flatMap { start in
             execution.map { ExecutionDelta(from: start, to: $0) }
         }
-        record(hitch, at: timestamp, execution: delta, events: events)
+        record(
+            hitch,
+            at: timestamp,
+            execution: delta,
+            events: events,
+            visualizerPresented: driving || drivingAtStart
+                ? presentedAtStart.map { max(0, presented - $0) } ?? 0
+                : nil
+        )
     }
 
     #if DEBUG
@@ -493,6 +557,11 @@ final class FrameDropMonitor: NSObject {
     var debugLinesInWindow: Int { linesInWindow }
     var debugSuppressedHitches: Int { suppressedHitches }
     var debugPendingEvents: Set<String> { gapEvents }
+
+    /// Runs the display link's callback at a time of the test's choosing.
+    func debugFrameFired(timestamp: CFTimeInterval, frameDuration: CFTimeInterval) {
+        frameFired(timestamp: timestamp, frameDuration: frameDuration)
+    }
 
     func debugReset() {
         stop()

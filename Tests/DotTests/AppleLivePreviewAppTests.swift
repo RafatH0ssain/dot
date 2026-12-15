@@ -347,6 +347,42 @@ final class AppleLivePreviewAppTests: XCTestCase {
         await waitForHistory(rig, text: "the one-shot result")
     }
 
+    /// A take writes only the menu bar glyph; the menu that opens after it
+    /// rebuilds and lists the words the take delivered.
+    func testTheMenuOpenedAfterATakeListsTheNewTranscript() async throws {
+        _ = NSApplication.shared
+        let words = "words the menu must list"
+        let rig = try makeRig(finalText: words)
+        defer {
+            rig.delegate.removeStatusItemForTesting()
+            clean(rig)
+        }
+        rig.delegate.suppressMenuRefreshForTesting(false)
+        rig.delegate.installStatusItemForTesting()
+        let rebuilds = rig.delegate.menuRebuildCount
+
+        await startTake(rig)
+        XCTAssertEqual(rig.delegate.statusMenuStateForTesting?.isRecording, true, "the glyph missed the recording")
+        rig.delegate.stopRecordingForTesting()
+        await waitForHistory(rig, text: words)
+        await waitUntil("the take finished") { rig.delegate.state == .idle }
+
+        XCTAssertEqual(rig.delegate.statusMenuStateForTesting?.isRecording, false, "the glyph still shows a recording")
+        XCTAssertEqual(rig.delegate.menuRebuildCount, rebuilds, "the take rebuilt the whole menu")
+        let menu = try XCTUnwrap(rig.delegate.openedStatusMenuForTesting())
+        XCTAssertEqual(rig.delegate.menuRebuildCount, rebuilds + 1, "opening the menu did not rebuild it")
+        XCTAssertTrue(
+            Self.titles(in: menu).contains(words),
+            "the opened menu does not list the new transcript: \(Self.titles(in: menu))"
+        )
+    }
+
+    private static func titles(in menu: NSMenu) -> [String] {
+        menu.items.flatMap { item in
+            [item.title] + (item.submenu.map { titles(in: $0) } ?? [])
+        }
+    }
+
     func testLateScriptedResultDoesNotReachTheCardAfterStop() async throws {
         _ = NSApplication.shared
         let rig = try makeRig()

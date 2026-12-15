@@ -13,7 +13,12 @@ import Foundation
 /// waveform move at a constant speed: on a 120 Hz display the history still
 /// advances at 60 samples a second, so the waveform scrolls at the same rate
 /// everywhere.
-@MainActor
+///
+/// A meter is confined to one thread. It takes no lock: the island's meter
+/// lives on the main thread, and the meter the visualizer's own thread draws a
+/// take from lives on that thread and is never touched by another. What moves
+/// between them is ``State``, a value, which is how a take is handed from one
+/// thread's meter to the other's without either reaching into the other.
 public final class VoiceMeter {
     /// How many samples of history the waveform keeps, at the sample rate.
     ///
@@ -90,17 +95,17 @@ public final class VoiceMeter {
     /// How far loud speech is taken to sit below the loudest sample, in
     /// decibels, for an entry learned before Dot measured speech directly.
     /// Speech carries a crest factor of 12 to 20 dB; the low end is used.
-    nonisolated public static let speechCrestDB: Double = 12
+    public static let speechCrestDB: Double = 12
     /// The window position the speech reference is held inside.
     ///
     /// The lower bound keeps a room with almost no headroom from lighting the
     /// top of a style on noise; the upper bound keeps one shouted take from
     /// putting the top out of reach of ordinary speech.
-    nonisolated public static let speechTopRange: ClosedRange<Double> = 0.30 ... 0.70
+    public static let speechTopRange: ClosedRange<Double> = 0.30 ... 0.70
     /// The speech reference of a microphone Dot has not heard yet. On the
     /// shipped window it is about `-26 dBFS`, ordinary speech close to a
     /// laptop microphone.
-    nonisolated public static let defaultSpeechTop: Double = 0.45
+    public static let defaultSpeechTop: Double = 0.45
 
     /// This speaker's loud speech, in dBFS: the device's learned speech level,
     /// the loudest sample less ``speechCrestDB`` for an older entry, or
@@ -399,6 +404,95 @@ public final class VoiceMeter {
         previousDBFS = nil
     }
 
+    /// Everything a meter holds, as a value that may cross threads.
+    ///
+    /// The rings are kept in the order the meter stores them, with the slot the
+    /// next sample goes into, so a meter that restores the state writes its next
+    /// sample where the original would have and every later push agrees with it
+    /// to the bit.
+    public struct State: Sendable, Equatable {
+        public var level: Double
+        public var envelope: Double
+        public var shape: Double
+        public var peak: Double
+        public var phase: Double
+        public var scrollPhase: Double
+        public var calibration: MicrophoneCalibration?
+        public var floorDBFS: Double?
+        public var writtenSamples: Int
+        var history: [Double]
+        var speechTops: [Double]
+        var historyIndex: Int
+        var clock: Double
+        var peakHoldUntil: TimeInterval
+        var previousDBFS: Double?
+        var steadySeconds: TimeInterval
+        var lastUpdate: TimeInterval?
+
+    }
+
+    /// The meter as a value.
+    ///
+    /// The rings are shared with the meter until its next write, so taking a
+    /// state costs no copy of the history.
+    public var state: State {
+        State(
+            level: level,
+            envelope: envelope,
+            shape: shape,
+            peak: peak,
+            phase: phase,
+            scrollPhase: scrollPhase,
+            calibration: calibration,
+            floorDBFS: floorDBFS,
+            writtenSamples: writtenSamples,
+            history: history,
+            speechTops: speechTops,
+            historyIndex: historyIndex,
+            clock: clock,
+            peakHoldUntil: peakHoldUntil,
+            previousDBFS: previousDBFS,
+            steadySeconds: steadySeconds,
+            lastUpdate: lastUpdate
+        )
+    }
+
+    /// The meter as a value, without its rings.
+    ///
+    /// A frame already carries the rings, oldest first; keeping only the rest
+    /// costs no copy when the meter writes its next sample. Rebuild the whole
+    /// state with ``State/init(scalars:orderedHistory:orderedSpeechTops:)``.
+    public var scalars: State {
+        var scalars = state
+        scalars.history = []
+        scalars.speechTops = []
+        scalars.historyIndex = 0
+        return scalars
+    }
+
+    /// Makes this meter the one `state` was taken from.
+    ///
+    /// - Parameter state: a state another meter handed over.
+    public func restore(_ state: State) {
+        level = state.level
+        envelope = state.envelope
+        shape = state.shape
+        peak = state.peak
+        phase = state.phase
+        scrollPhase = state.scrollPhase
+        calibration = state.calibration
+        floorDBFS = state.floorDBFS
+        writtenSamples = state.writtenSamples
+        history = state.history
+        speechTops = state.speechTops
+        historyIndex = state.historyIndex
+        clock = state.clock
+        peakHoldUntil = state.peakHoldUntil
+        previousDBFS = state.previousDBFS
+        steadySeconds = state.steadySeconds
+        lastUpdate = state.lastUpdate
+    }
+
     /// Puts the meter back to zero.
     public func reset() {
         writtenSamples = 0
@@ -417,6 +511,25 @@ public final class VoiceMeter {
         steadySeconds = 0
         history = Array(repeating: 0, count: Self.historyLength)
         speechTops = Array(repeating: Self.defaultSpeechTop, count: Self.historyLength)
+        historyIndex = 0
+    }
+}
+
+extension VoiceMeter.State {
+    /// A state from the scalars of one moment and the rings as a frame of
+    /// that moment carries them, oldest first.
+    ///
+    /// A ring is the same ring from whichever slot it starts, so the
+    /// rebuilt meter starts its rings at their first slot.
+    ///
+    /// - Returns: `nil` when a ring is not a whole history.
+    public init?(scalars: VoiceMeter.State, orderedHistory: [Double], orderedSpeechTops: [Double]) {
+        guard orderedHistory.count == VoiceMeter.historyLength,
+              orderedSpeechTops.count == VoiceMeter.historyLength
+        else { return nil }
+        self = scalars
+        history = orderedHistory
+        speechTops = orderedSpeechTops
         historyIndex = 0
     }
 }

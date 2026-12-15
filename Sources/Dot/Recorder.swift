@@ -271,6 +271,11 @@ final class AudioTapProcessor: @unchecked Sendable {
         lock.withLock { $0.latestSpectrum }
     }
 
+    /// The level and the bands of the last buffer, from the same buffer.
+    var latest: (level: Double, spectrum: AudioSpectrumFrame) {
+        lock.withLock { ($0.latestLevel, $0.latestSpectrum) }
+    }
+
     /// The error the converter ran into, if any.
     var error: String? {
         lock.withLock { $0.failure }
@@ -588,6 +593,16 @@ final class CapturePublication: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return processor?.spectrum ?? .zero
+    }
+
+    /// The level and the bands of the last block of audio, read together so
+    /// the visualizer's thread never pairs the level of one block with the
+    /// bands of the next.
+    var latest: (level: Double, spectrum: AudioSpectrumFrame) {
+        lock.lock()
+        let processor = self.processor
+        lock.unlock()
+        return processor?.latest ?? (0, .zero)
     }
 
     /// The take's sample store, or `nil` when no take is running.
@@ -1906,6 +1921,16 @@ final class Recorder {
     /// The real-time 5-band acoustic spectrum of the microphone right now.
     var spectrum: AudioSpectrumFrame {
         publication.spectrum
+    }
+
+    /// How the visualizer's own thread reads the microphone: straight from the
+    /// take's publication, under its lock, without the main thread.
+    nonisolated var visualizerReader: VisualizerAudioReader {
+        let publication = publication
+        return VisualizerAudioReader {
+            let latest = publication.latest
+            return VisualizerAudioReading(level: latest.level, spectrum: latest.spectrum)
+        }
     }
 
     /// Starts recording.
