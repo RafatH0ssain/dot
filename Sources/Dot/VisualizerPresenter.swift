@@ -55,7 +55,9 @@ struct VisualizerPresenterReading: Sendable {
     /// Whether the thread is drawing and the display has reported a frame of
     /// its current clock on screen, which is when it hid the main thread's
     /// layer: only then are its frames what the person sees. Until then the
-    /// main thread's layer is shown and the main thread draws the take.
+    /// main thread's layer is shown and the main thread draws the take. The
+    /// frame that took the take over is published before the take is reported
+    /// showing, so a take reported showing has a publication to take back.
     let isShowing: Bool
     /// Whether the display has reported a frame of the current clock on
     /// screen.
@@ -240,6 +242,10 @@ struct VisualizerWorkerOptions: Sendable {
     /// On the timer and manual clocks, whether a delivered frame counts as on
     /// screen. Read once per frame.
     var reportsPresentation: @Sendable () -> Bool
+    /// Called on the visualizer's thread once a frame has been handed off,
+    /// presented on the display link or handed to the test's delivery on the
+    /// other clocks, and before it is published; `nil` in the app.
+    var frameDelivered: (@Sendable () -> Void)?
     var makeDevice: @Sendable () -> (any MTLDevice)?
 }
 
@@ -424,7 +430,9 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
     ///
     /// The take is marked taken over before the layer is hidden, so a main
     /// thread that finds the island's layer hidden also finds the take the
-    /// thread's, and never stops drawing in between.
+    /// thread's, and never stops drawing in between. The thread only says it
+    /// is showing once the frame that took the take over is published, so a
+    /// card that sees the thread showing always has that frame to take back.
     private func handOverIfPresented() {
         guard let epoch = shownEpoch, takenOverEpoch != epoch else { return }
         let ready = channel.state.withLock { state -> Bool in
@@ -604,6 +612,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
                 take: take
             )
         }
+        options.frameDelivered?()
         // Published once it is on its way to the screen, so the frame the main
         // thread takes back is a frame that was committed.
         let values = producer.values
@@ -622,7 +631,13 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             return true
         }
         // The take handed back is the take as of the frame published last.
-        if published { producer.commit(frame) }
+        // The take is the thread's only once that frame is published, so a
+        // card that sees the thread showing always has its frame to take back
+        // and a thread asked to stop before then never showed the take.
+        if published {
+            producer.commit(frame)
+            handOverIfPresented()
+        }
         return .drawn
     }
 
@@ -684,7 +699,6 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         commandBuffer.present(drawable)
         commandBuffer.commit()
         showThreadLayer(epoch: epoch, take: take)
-        handOverIfPresented()
         return true
     }
 
@@ -714,7 +728,6 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             channel.statistics.recordPresented(at: timestamp, take: take)
             channel.notePresented(epoch: epoch)
         }
-        handOverIfPresented()
     }
 
     /// The top-left `geometry` corner of a canvas, row by row.
@@ -778,6 +791,11 @@ final class VisualizerPresenter {
         var delivery: (@Sendable (VisualizerDeliveredFrame) -> Void)?
         /// Whether the timer clock counts a delivered frame as presented.
         var reportsPresentation: @Sendable () -> Bool = { false }
+        /// Called on the visualizer's thread once a frame has been handed off,
+        /// presented on the display link or handed to the test's delivery on
+        /// the other clocks, and before it is published. A test uses it to step
+        /// in between the two; the app leaves it `nil`.
+        var frameDelivered: (@Sendable () -> Void)?
         var makeDevice: @Sendable () -> (any MTLDevice)? = { MTLCreateSystemDefaultDevice() }
     }
 
@@ -854,6 +872,7 @@ final class VisualizerPresenter {
             clock: environment.clock,
             delivery: environment.delivery,
             reportsPresentation: environment.reportsPresentation,
+            frameDelivered: environment.frameDelivered,
             makeDevice: environment.makeDevice
         )
         let thread = Thread {
