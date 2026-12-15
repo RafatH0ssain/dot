@@ -73,6 +73,29 @@ public enum HTTPTransport {
         }
     }
 
+    /// The redirect to follow, or `nil` to keep the 3xx answer.
+    ///
+    /// `URLSession` follows a 3xx on its own and sends a custom key header
+    /// along to wherever it points. A redirect is passed through only when
+    /// ``EndpointPolicy/allowsRedirect(from:to:)`` accepts it; refusing it
+    /// with `nil` makes the 3xx response the answer the caller reads, so a
+    /// service that moved its endpoint says so instead of the key being sent
+    /// to a host the person never typed.
+    ///
+    /// - Parameters:
+    ///   - task: the task being redirected, whose original request is the
+    ///     address the key was meant for.
+    ///   - request: the request the redirect would send.
+    /// - Returns: `request` when the redirect stays on the original address,
+    ///   `nil` otherwise.
+    static func permittedRedirect(task: URLSessionTask, request: URLRequest) -> URLRequest? {
+        guard let origin = task.originalRequest?.url,
+              let destination = request.url,
+              EndpointPolicy.allowsRedirect(from: origin, to: destination)
+        else { return nil }
+        return request
+    }
+
     private final class BoundedDataDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
         private struct State {
             var response: URLResponse?
@@ -129,6 +152,16 @@ public enum HTTPTransport {
             }
             task.cancel()
             continuation?.resume(throwing: CancellationError())
+        }
+
+        func urlSession(
+            _ session: URLSession,
+            task: URLSessionTask,
+            willPerformHTTPRedirection response: HTTPURLResponse,
+            newRequest request: URLRequest,
+            completionHandler: @escaping (URLRequest?) -> Void
+        ) {
+            completionHandler(HTTPTransport.permittedRedirect(task: task, request: request))
         }
 
         func urlSession(
