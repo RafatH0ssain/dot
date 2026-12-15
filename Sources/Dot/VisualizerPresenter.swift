@@ -44,6 +44,10 @@ struct VisualizerPresenterPublication: Sendable {
 struct VisualizerPresenterReading: Sendable {
     /// The last frame committed this take, if any.
     let publication: VisualizerPresenterPublication?
+    /// The thread's epoch as the main thread last asked for it. It changes
+    /// whenever the thread restarts its clock: a new view, a new scale or a
+    /// new display, a resume after a pause.
+    let epoch: Int
     /// Whether the thread is drawing and the display has reported a frame of
     /// its current clock on screen, which is when it hid the main thread's
     /// layer: only then are its frames what the person sees. Until then the
@@ -388,7 +392,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
     /// first commit, once per show, as it always has; the main thread's layer
     /// is hidden later, at the report (``handOverIfPresented()``), which the
     /// pause can win, so it is not a switch every show makes.
-    private func showThreadLayer(epoch: Int) {
+    private func showThreadLayer(epoch: Int, take: Int) {
         guard shownEpoch != epoch else { return }
         shownEpoch = epoch
         let started = CACurrentMediaTime()
@@ -400,7 +404,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         }
         let now = CACurrentMediaTime()
         channel.statistics.recordHandover(milliseconds: (now - started) * 1000)
-        channel.statistics.recordCommit(now: now)
+        channel.statistics.recordCommit(now: now, take: take)
         channel.state.withLock { state in
             if epoch > state.committedEpoch {
                 state.committedEpoch = epoch
@@ -550,6 +554,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             return .late
         }
         let config = snapshot.config
+        let take = config.take
         let geometry = VisualizerRasterGeometry(size: config.boundsSize, scale: config.backingScale)
         let canvas = VisualizerRasterGeometry.canvas(scale: config.backingScale)
         fitDrawable(scale: config.backingScale)
@@ -579,7 +584,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             return skip()
         }
         if let drawable {
-            guard present(surface, index: index, in: drawable, canvas: canvas, epoch: epoch) else {
+            guard present(surface, index: index, in: drawable, canvas: canvas, epoch: epoch, take: take) else {
                 return skip()
             }
         } else {
@@ -590,7 +595,8 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
                 geometry: geometry,
                 timestamp: timestamp,
                 generation: generation,
-                epoch: epoch
+                epoch: epoch,
+                take: take
             )
         }
         // Published once it is on its way to the screen, so the frame the main
@@ -629,7 +635,8 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         index: Int,
         in drawable: any CAMetalDrawable,
         canvas: VisualizerRasterGeometry,
-        epoch: Int
+        epoch: Int,
+        take: Int
     ) -> Bool {
         guard let queue,
               let buffer = surface.buffer,
@@ -662,14 +669,14 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             // 0 for a drawable that was dropped and never reached the screen.
             let time = presented.presentedTime
             guard time > 0 else { return }
-            channel.statistics.recordPresented(at: time)
+            channel.statistics.recordPresented(at: time, take: take)
             // The first frame of an epoch on screen wakes the thread to hide
             // the main thread's layer.
             if channel.notePresented(epoch: epoch) { channel.ring() }
         }
         commandBuffer.present(drawable)
         commandBuffer.commit()
-        showThreadLayer(epoch: epoch)
+        showThreadLayer(epoch: epoch, take: take)
         handOverIfPresented()
         return true
     }
@@ -681,7 +688,8 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         geometry: VisualizerRasterGeometry,
         timestamp: CFTimeInterval,
         generation: Int,
-        epoch: Int
+        epoch: Int,
+        take: Int
     ) {
         if let delivery = options.delivery {
             delivery(VisualizerDeliveredFrame(
@@ -694,9 +702,9 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
             ))
         }
         pool.claims.release(index)
-        showThreadLayer(epoch: epoch)
+        showThreadLayer(epoch: epoch, take: take)
         if options.reportsPresentation() {
-            channel.statistics.recordPresented(at: timestamp)
+            channel.statistics.recordPresented(at: timestamp, take: take)
             channel.notePresented(epoch: epoch)
         }
         handOverIfPresented()
@@ -865,7 +873,7 @@ final class VisualizerPresenter {
             state.handoff = nil
             state.handoffRequested = false
         }
-        channel.statistics.beginTake()
+        channel.statistics.beginTake(take: config.take)
     }
 
     /// Tells the take's meter the microphone's calibration changed.
@@ -1017,6 +1025,7 @@ final class VisualizerPresenter {
         return channel.state.withLock { state in
             VisualizerPresenterReading(
                 publication: state.publication,
+                epoch: epoch,
                 isShowing: running && state.takenOverEpoch >= epoch,
                 hasPresented: state.presentedEpoch >= epoch,
                 hasCommitted: running && state.committedEpoch >= epoch,

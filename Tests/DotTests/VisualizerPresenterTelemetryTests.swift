@@ -118,6 +118,30 @@ final class VisualizerPresenterTelemetryTests: XCTestCase {
         XCTAssertEqual(line["overlap_frames"] as? Int, 3)
     }
 
+    /// A drawable or a report of the take before, still in flight when the
+    /// next take begins, cannot set the new take's first commit or first
+    /// report, and is not counted as one of its frames.
+    func testAFrameOfTheTakeBeforeCannotSetThisTakesFirsts() throws {
+        let statistics = VisualizerPresenterStatistics()
+        let start = 4_000.0
+        statistics.beginTake(now: start, take: 1)
+        statistics.recordCommit(now: start + 0.010, take: 1)
+        _ = statistics.finishTake()
+        statistics.beginTake(now: start + 1, take: 2)
+        statistics.recordCommit(now: start + 1.010, take: 1)
+        statistics.recordPresented(at: start + 1.050, reportedAt: start + 1.060, take: 1)
+        let before = statistics.current()
+        XCTAssertEqual(before.firstCommitMS, -1, "a frame of the take before set this take's first commit")
+        XCTAssertEqual(before.firstPresentedMS, -1, "a report of the take before set this take's first report")
+        XCTAssertEqual(before.presented, 0, "a report of the take before was counted in this take")
+        statistics.recordCommit(now: start + 1.020, take: 2)
+        statistics.recordPresented(at: start + 1.100, reportedAt: start + 1.130, take: 2)
+        let summary = try XCTUnwrap(statistics.finishTake())
+        XCTAssertEqual(summary.firstCommitMS, 20, accuracy: 0.001)
+        XCTAssertEqual(summary.firstPresentedMS, 130, accuracy: 0.001)
+        XCTAssertEqual(summary.presented, 1)
+    }
+
     /// A pause is not an interval between two frames.
     func testAPauseIsNotCountedAsAGap() throws {
         let statistics = VisualizerPresenterStatistics()

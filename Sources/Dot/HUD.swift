@@ -199,22 +199,32 @@ final class HUD {
     /// Whether the visualizer's own thread owns the take that is live.
     ///
     /// Until the display has reported one of that thread's frames on screen
-    /// (``presenterTakeShown``), this thread draws the take itself, from its
-    /// own meter, exactly as it does with no presenter, so a presenter whose
-    /// frames are late, dropped or never drawn never stops the visualizer.
-    /// From then on this thread does not feed the meter: it reads the values
-    /// of the frame the other thread committed last, and it pushes that frame
-    /// to its own layer whenever that thread stops showing its frames. The
-    /// other thread hides and shows this thread's layer, so these frames are
-    /// only seen when they should be.
+    /// for the thread's current clock (``presenterShownEpoch``), this thread
+    /// draws the take itself, from its own meter, exactly as it does with no
+    /// presenter, so a presenter whose frames are late, dropped or never drawn
+    /// never stops the visualizer. From then on this thread does not feed the
+    /// meter: it reads the values of the frame the other thread committed
+    /// last, and it pushes that frame to its own layer whenever that thread
+    /// stops showing its frames. The other thread hides and shows this
+    /// thread's layer, so these frames are only seen when they should be.
+    ///
+    /// The state that decides this is per clock, not per take: a clock the
+    /// thread restarts mid-take (the displays wake, the card changes backing
+    /// scale) hides its layer again until the new clock commits and presents,
+    /// and the island draws the take again in the meantime.
     private var presenterDrivesTake = false
     /// Whether this thread last saw the visualizer's thread showing frames.
     private var presenterShowing = false
-    /// Whether the visualizer's thread has shown its frames in this take,
-    /// which is when the card became its to draw.
+    /// Whether the visualizer's thread has shown its frames at any point of
+    /// this take, which is when the card became its to draw.
     private var presenterTakeShown = false
-    /// Whether the take has had a frame of the visualizer's thread on screen.
-    private var presenterTakePresented = false
+    /// The epoch of the visualizer's thread this thread last gave the card to,
+    /// or -1 while it has given it to none. The thread's layer is the card's
+    /// only while the reading's epoch is this one.
+    private var presenterShownEpoch = -1
+    /// The epoch of the visualizer's thread whose frames the display has
+    /// reported on screen in this take, or -1 while none has been reported.
+    private var presenterPresentedEpoch = -1
     /// The last of the thread's frames this thread pushed to its own layer.
     private var lastPushedPresenterSequence = -1
     /// Whether the rest of a take handed back is still on its way, and since
@@ -562,7 +572,9 @@ final class HUD {
         reconcileVisualizerPresenter()
         let isRecording = if case .recording = model.mode { true } else { false }
         guard model.isVisible, isRecording || frameModel.reveal > 0 else { return }
-        if !(presenterDrivesTake && presenterTakeShown) {
+        // The thread draws only once it has the card for its current clock.
+        let threadDraws = visualizerPresenter?.reading().isShowing ?? false
+        if !(presenterDrivesTake && threadDraws) {
             frameModel.visualizerSink.push(
                 frameModel.currentVisualizerFrame(
                     visualizer: model.visualizer,
@@ -3233,8 +3245,9 @@ final class HUD {
         presenterHandoffPending = false
         presenter.beginTake(calibration: calibration)
         presenterDrivesTake = true
-        presenterTakePresented = false
+        presenterPresentedEpoch = -1
         presenterTakeShown = false
+        presenterShownEpoch = -1
         presenterShowing = false
         lastPushedPresenterSequence = -1
         VisualizerPresenterStatistics.isDrivingTake = true
@@ -3309,15 +3322,24 @@ final class HUD {
 
     /// Follows the visualizer's thread for one frame.
     ///
-    /// Before the take was shown this thread draws it, and does nothing here.
-    /// After, it pushes the thread's frames to this thread's layer while that
-    /// thread is not showing them itself.
+    /// Before the thread's current clock has shown frames this thread draws
+    /// the take, and does nothing here. After, in that same clock, it pushes
+    /// the thread's frames to this thread's layer while that thread is not
+    /// showing them itself.
+    ///
+    /// A clock the thread restarts mid-take is not the one this thread gave
+    /// the card to: the thread's layer is hidden until the new clock commits
+    /// and the display reports one of its frames, so this thread draws the
+    /// take itself again from its own meter until then.
     ///
     /// - Returns: whether the thread's frames are the card's to draw this
     ///   frame, rather than this thread's own.
     private func mirrorPresenter(_ reading: VisualizerPresenterReading) -> Bool {
-        if reading.hasPresented, !presenterTakePresented {
-            presenterTakePresented = true
+        if reading.hasPresented, presenterPresentedEpoch != reading.epoch {
+            // A clock of this take has put a frame on screen. A clock that
+            // stops presenting after a restart falls back and counts towards
+            // the same streak as a take that never presented.
+            presenterPresentedEpoch = reading.epoch
             Self.noPresentationStreak = 0
         }
         let sink = frameModel.visualizerSink
@@ -3328,10 +3350,16 @@ final class HUD {
                 frameStats.resetCanvasCadence()
             }
             presenterTakeShown = true
+            presenterShownEpoch = reading.epoch
             presenterShowing = true
             return true
         }
-        guard presenterTakeShown else { return false }
+        guard presenterShownEpoch == reading.epoch else {
+            // A new clock: its layer is not the card's until it commits and
+            // the display reports a frame of it.
+            presenterShowing = false
+            return false
+        }
         let resumed = presenterShowing
         presenterShowing = false
         if let publication = reading.publication {
@@ -3449,8 +3477,11 @@ final class HUD {
     /// will not get better, so the process stops using the thread. A display
     /// that showed no frame in time falls back for this take only; three such
     /// takes in a row stop it too, and a take that shows a frame starts the
-    /// count again. Every fallback writes one line, and the take's frame line
-    /// is written as for any other take.
+    /// count again. A clock the thread restarts mid-take that never presents
+    /// falls back the same way and counts towards the same streak, because a
+    /// thread that stops presenting after the displays wake is broken too; the
+    /// island draws the take itself until that fallback. Every fallback writes
+    /// one line, and the take's frame line is written as for any other take.
     ///
     /// - Parameter reason: `no_metal_device`, `start_failed`, `link_failed`,
     ///   `no_commit` or `no_presentation`.

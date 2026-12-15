@@ -572,7 +572,11 @@ final class VisualizerPresenterCompositeTests: XCTestCase {
                 + " resumed vs island-only \(resumedDelta.maxDelta);"
                 + " switch transactions \(transactions.map { String(format: "%.3f", $0) })"
         )
-        XCTAssertEqual(atCommit.maxDelta, 0, "the first commit showed both layers")
+        XCTAssertEqual(
+            atCommit.maxDelta,
+            0,
+            "once the display reported the first commit's frame the card did not show the thread's frame alone"
+        )
         XCTAssertEqual(atCommit.alphaDiffers, 0)
         XCTAssertEqual(blocked, Array(repeating: 0, count: 2), "a blocked island showed its stale frame")
         XCTAssertEqual(islandShown, 0, "a later commit showed the island's layer")

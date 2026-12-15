@@ -63,6 +63,10 @@ final class VisualizerPresenterStatistics: Sendable {
     /// take after take; a take only moves the cursors back.
     private struct Window: Sendable {
         var active = false
+        /// Which take this window measures. A frame or a report that arrives
+        /// for an earlier take is not counted here: a drawable of the take
+        /// before can still be in flight when the next take begins.
+        var take = 0
         /// When the take began, on the media clock, for the two firsts below.
         var startedAt: CFTimeInterval = 0
         var presented = 0
@@ -157,20 +161,26 @@ final class VisualizerPresenterStatistics: Sendable {
 
     /// Starts a take's window.
     ///
-    /// - Parameter now: when the take began, on the media clock.
-    func beginTake(now: CFTimeInterval = CACurrentMediaTime()) {
+    /// - Parameters:
+    ///   - now: when the take began, on the media clock.
+    ///   - take: which take the window measures; frames and reports that name
+    ///     another take are not counted in it.
+    func beginTake(now: CFTimeInterval = CACurrentMediaTime(), take: Int = 0) {
         window.withLock {
             $0.reset(active: true)
             $0.startedAt = now
+            $0.take = take
         }
     }
 
     /// Notes that the thread committed its first drawable of the take.
     ///
-    /// - Parameter now: when it was committed, on the media clock.
-    func recordCommit(now: CFTimeInterval = CACurrentMediaTime()) {
+    /// - Parameters:
+    ///   - now: when it was committed, on the media clock.
+    ///   - take: the take the frame belongs to.
+    func recordCommit(now: CFTimeInterval = CACurrentMediaTime(), take: Int = 0) {
         window.withLock { window in
-            guard window.active, window.firstCommitAt == nil else { return }
+            guard window.active, window.take == take, window.firstCommitAt == nil else { return }
             window.firstCommitAt = now
         }
     }
@@ -196,11 +206,16 @@ final class VisualizerPresenterStatistics: Sendable {
     ///   - time: the drawable's `presentedTime`, on the media clock.
     ///   - reportedAt: when the report arrived, on the media clock, for the
     ///     take's first report.
-    func recordPresented(at time: CFTimeInterval, reportedAt: CFTimeInterval = CACurrentMediaTime()) {
+    ///   - take: the take the frame belongs to.
+    func recordPresented(
+        at time: CFTimeInterval,
+        reportedAt: CFTimeInterval = CACurrentMediaTime(),
+        take: Int = 0
+    ) {
         guard time > 0 else { return }
         Self.presentedCounter.withLock { $0 += 1 }
         window.withLock { window in
-            guard window.active else { return }
+            guard window.active, window.take == take else { return }
             if window.firstPresentedAt == nil { window.firstPresentedAt = reportedAt }
             window.presented += 1
             if let last = window.lastPresentedAt, time > last {

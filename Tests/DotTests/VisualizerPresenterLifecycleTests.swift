@@ -1186,6 +1186,179 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         XCTAssertTrue(HUD.debugPresenterDisabled)
     }
 
+    // MARK: - A clock restarted mid-take
+
+    /// A thread whose clock restarts mid-take has to be shown to the island
+    /// again: its layer is hidden until the new clock commits and the display
+    /// reports one of its frames, so the island draws the take itself until
+    /// then, exactly as it does at the start. If it does not, it holds the
+    /// frame from before the restart and stops feeding its own meter until
+    /// the new clock commits, which freezes the visualizer in the middle of a
+    /// take.
+    ///
+    /// The thread is held inside its reading of the microphone while the new
+    /// clock starts, and the display withholds its report, so each window the
+    /// island has to draw through is observed rather than raced through.
+    ///
+    /// - Parameter restart: what restarts the thread's clock.
+    private func theIslandDrawsUntilTheRestartedClockIsPresented(
+        line: UInt = #line,
+        restart: (_ hud: HUD, _ scale: ScaleBox, _ view: LiveVisualizerNSView?) -> Void
+    ) throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: true)
+        let hold = HoldGate()
+        let scale = ScaleBox()
+        let presenter = VisualizerPresenter(
+            reader: VisualizerAudioReader {
+                hold.pass()
+                return ScriptedVoice.reading(at: CACurrentMediaTime())
+            },
+            environment: environment(collector: collector, presents: presents, scale: { _ in scale.value })
+        )
+        presenters.append(presenter)
+        presenter.warmUp()
+        let hud = makeRecordingHUD(presenter)
+        defer {
+            hold.release()
+            hud.hide()
+        }
+        hud.debugStopRenderLoop()
+        let sink = hud.debugFrameModel.visualizerSink
+        // The thread takes the card over.
+        var takenOver = false
+        for _ in 0..<200 {
+            hud.debugTick(now: CACurrentMediaTime())
+            if hud.debugPresenterShowing {
+                takenOver = true
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertTrue(takenOver, "the thread's frames never took over", line: line)
+        XCTAssertTrue(sink.debugLayerIsHidden, line: line)
+        let before = presenter.channel.state.withLock { $0.epoch }
+        // The display withholds its report and the thread's next reading of the
+        // microphone is held, so the new clock cannot commit while the island's
+        // ticks are counted.
+        presents.isOpen = false
+        hold.close()
+        restart(hud, scale, findLiveView(in: hud.debugRootView))
+        let epoch = presenter.channel.state.withLock { $0.epoch }
+        XCTAssertGreaterThan(epoch, before, "the restart did not start a new clock", line: line)
+        XCTAssertTrue(hold.waitUntilHeld(seconds: 1), "the thread never reached its next frame", line: line)
+        // Ticks while the new clock has committed nothing: the island draws
+        // every one of them from its own meter.
+        var ticks = 0
+        var stalled = 0
+        var levels = Set<UInt64>()
+        for _ in 0..<8 {
+            let pushes = sink.debugPushCount
+            hud.debugTick(now: CACurrentMediaTime())
+            ticks += 1
+            if sink.debugPushCount == pushes { stalled += 1 }
+            if let level = sink.latestFrame?.level { levels.insert(level.bitPattern) }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        let committed = presenter.channel.state.withLock { $0.committedEpoch }
+        let fallbacks = try log.lines("visualizer.presenter.fallback")
+        print(
+            "PRESENTER-RESTART epoch \(before) to \(epoch), ticks before the new commit \(ticks),"
+                + " ticks with no frame \(stalled), distinct levels \(levels.count),"
+                + " committed \(committed), fallbacks \(fallbacks.count)"
+        )
+        XCTAssertLessThan(committed, epoch, "the new clock committed while its thread was held", line: line)
+        XCTAssertEqual(
+            stalled,
+            0,
+            "the island drew no frame on \(stalled) of \(ticks) ticks while the new clock had not committed",
+            line: line
+        )
+        XCTAssertGreaterThanOrEqual(
+            levels.count,
+            FrameTiming.minimumCount(2),
+            "the island's frames did not follow the voice",
+            line: line
+        )
+        // Let the held frame through: the new clock commits, and the display
+        // still withholds its report, so the island goes on drawing.
+        hold.release()
+        var beforeCommit = 0
+        var beforeCommitStalled = 0
+        while presenter.channel.state.withLock({ $0.committedEpoch }) < epoch, beforeCommit < 60 {
+            let pushes = sink.debugPushCount
+            hud.debugTick(now: CACurrentMediaTime())
+            beforeCommit += 1
+            if sink.debugPushCount == pushes { beforeCommitStalled += 1 }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertGreaterThanOrEqual(
+            presenter.channel.state.withLock { $0.committedEpoch },
+            epoch,
+            "the new clock never committed",
+            line: line
+        )
+        XCTAssertEqual(
+            beforeCommitStalled,
+            0,
+            "the island drew no frame on \(beforeCommitStalled) of \(beforeCommit) ticks until the new clock committed",
+            line: line
+        )
+        var afterCommit = 0
+        var afterCommitStalled = 0
+        for _ in 0..<3 {
+            let pushes = sink.debugPushCount
+            hud.debugTick(now: CACurrentMediaTime())
+            afterCommit += 1
+            if sink.debugPushCount == pushes { afterCommitStalled += 1 }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertEqual(
+            afterCommitStalled,
+            0,
+            "the island drew no frame on \(afterCommitStalled) of \(afterCommit) ticks after the new clock committed and before its frames were reported",
+            line: line
+        )
+        // The display reports a frame of the new clock: the thread takes the
+        // card over again and the island stops drawing.
+        presents.isOpen = true
+        var takenAgain = false
+        for _ in 0..<120 {
+            hud.debugTick(now: CACurrentMediaTime())
+            if hud.debugPresenterShowing {
+                takenAgain = true
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertTrue(takenAgain, "the new clock's frames never took the card over", line: line)
+        XCTAssertTrue(sink.debugLayerIsHidden, line: line)
+        let pushes = sink.debugPushCount
+        hud.debugTick(now: CACurrentMediaTime())
+        XCTAssertEqual(sink.debugPushCount, pushes, "the island drew under a layer the display was reporting", line: line)
+    }
+
+    /// The displays sleep and wake in the middle of a take: the thread's clock
+    /// restarts, and the island draws the take until its frames are on screen
+    /// again.
+    func testTheIslandDrawsAgainWhenTheDisplaysSleepAndWakeMidTake() throws {
+        try theIslandDrawsUntilTheRestartedClockIsPresented { hud, _, _ in
+            hud.debugDisplaysDidSleep()
+            hud.debugDisplaysDidWake()
+        }
+    }
+
+    /// The card changes backing scale in the middle of a take, as it does when
+    /// a window moves to a display of another scale: the thread's clock
+    /// restarts, and the island draws the take until its frames are on screen
+    /// again.
+    func testTheIslandDrawsAgainWhenTheBackingScaleChangesMidTake() throws {
+        try theIslandDrawsUntilTheRestartedClockIsPresented { _, scale, view in
+            scale.value = 1
+            view?.viewDidChangeBackingProperties()
+        }
+    }
+
     /// A thread that pauses in the middle of a take gives the island's layer
     /// back on the next frame.
     func testAPauseMidTakeGivesTheLayerBackOnTheNextTick() throws {
@@ -1323,5 +1496,36 @@ final class ReaderGate: Sendable {
 
     func open() {
         release.signal()
+    }
+}
+
+/// Holds the visualizer's thread inside every reading of the microphone
+/// while the test keeps it closed: the next reading waits until ``release()``,
+/// and every reading after it goes straight through.
+final class HoldGate: Sendable {
+    private let closed = OSAllocatedUnfairLock(initialState: false)
+    private let held = DispatchSemaphore(value: 0)
+    private let released = DispatchSemaphore(value: 0)
+
+    /// Closes the gate: the thread's next reading of the microphone waits.
+    func close() {
+        closed.withLock { $0 = true }
+    }
+
+    /// Called by the visualizer's thread.
+    func pass() {
+        guard closed.withLock({ $0 }) else { return }
+        held.signal()
+        _ = released.wait(timeout: .now() + 5)
+    }
+
+    func waitUntilHeld(seconds: TimeInterval) -> Bool {
+        held.wait(timeout: .now() + seconds) == .success
+    }
+
+    /// Lets the thread through and leaves the gate open.
+    func release() {
+        closed.withLock { $0 = false }
+        released.signal()
     }
 }
