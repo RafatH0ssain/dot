@@ -72,7 +72,12 @@ struct StopHandoff {
     let observe: (
         [Int16], Double, String?, [String: MicrophoneCalibration], Date
     ) async -> StopCalibrationLearning?
-    let transcribe: ([Int16], String) async throws -> String
+    /// Sends the tail the stop still owes.
+    ///
+    /// The request names the take and the range of the tail; the host copies,
+    /// trims and counts it away from the main actor, so nothing that scales
+    /// with the length of the take runs on the card's actor.
+    let transcribe: (StopTailRequest, String) async throws -> String
     /// Called with the take once the audio queue has drained it, before the card
     /// decides what the stop still owes. The app writes the take's final numbers
     /// here, where they are known.
@@ -258,10 +263,17 @@ enum StopResponse {
         let lastTranscribed = handoff.ledger.provisional?.endSample
             ?? handoff.ledger.committedSamples
         let uncoveredCount = max(0, samples - lastTranscribed)
-        let uncoveredHasSpeech = Self.uncoveredHasSpeech(
+        // The scan reads the uncovered tail frame by frame, so it runs off the
+        // main actor beside the trim. The card's owner is checked again after
+        // it, as after every other suspension in a stop.
+        let uncoveredHasSpeech = await StopTailWork.scanUncoveredSpeech(
             in: recording.samples,
             uncoveredCount: uncoveredCount
         )
+        guard mayContinue(handoff) else {
+            drop(handoff)
+            return
+        }
 
         // The display text join happens only in the branch that reuses it.
         if handoff.liveTask != nil, !uncoveredHasSpeech {
@@ -286,9 +298,9 @@ enum StopResponse {
         case .alreadyFinal(let text):
             handoff.deliver(text, .complete, samples)
         case .send(let range, let prefix):
-            let piece = Array(recording.samples[range])
+            let request = StopTailRequest(samples: recording.samples, range: range)
             do {
-                let transcript = try await handoff.transcribe(piece, prefix)
+                let transcript = try await handoff.transcribe(request, prefix)
                 guard mayContinue(handoff) else {
                     drop(handoff)
                     return
@@ -367,29 +379,6 @@ enum StopResponse {
             device: deviceUID,
             now: learning.at
         )
-    }
-
-    /// Whether the audio after the last live response contains speech.
-    static func uncoveredHasSpeech(in samples: [Int16], uncoveredCount: Int) -> Bool {
-        guard uncoveredCount > 0 else { return false }
-        let start = max(0, samples.count - uncoveredCount)
-        guard start < samples.count else { return false }
-        let hop = 256
-        let frames = uncoveredCount / hop
-        guard frames > 0 else { return false }
-        var maxRMS = 0.0
-        for f in 0..<frames {
-            var sumSq = 0.0
-            let fStart = start + f * hop
-            for i in fStart..<(fStart + hop) {
-                let s = Double(samples[i]) / 32768.0
-                sumSq += s * s
-            }
-            let rms = sqrt(sumSq / Double(hop))
-            if rms > maxRMS { maxRMS = rms }
-            if maxRMS > 0.015 { return true }
-        }
-        return false
     }
 
     /// The tail the stop still owes after live transcription.
