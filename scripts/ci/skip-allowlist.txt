@@ -3,6 +3,12 @@
 
 DotCoreTests.AppleSpeechProviderTests/testATranscriptionOfASineEitherAnswersOrSaysThereWasNoSpeech
 DotCoreTests.PromptEvalTests/testThePromptEvalMeasuresTheContentEachStyleAdds
+# The away-frame cost harness skips unless DOT_ABOUT_AWAY_COST names the build;
+# the reference-frame tests skip unless DOT_ABOUT_AWAY_FRAMES or
+# DOT_ABOUT_AWAY_REFERENCE names a directory. Measurements, not gates.
+DotTests.AboutAwayFrameCostTests/testTheAwayFrameCost
+DotTests.AboutCompanionAboveLatticeTests/testTheFramesMatchTheUnfixedBuild
+DotTests.AboutCompanionAboveLatticeTests/testWriteTheCompanionAboveLatticeFrames
 DotTests.AboutLiquidRenderTests/testRenderTheLiquidStudy
 # The row icons' parts are fitted to the macOS 27 SF Symbols glyphs, which
 # the hosted macOS 26 runners draw differently; the fit reference skips there.

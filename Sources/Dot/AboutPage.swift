@@ -897,11 +897,14 @@ struct AboutPage: View {
     /// the same presented pose. Away from its corner the disc becomes a white
     /// dot in an overlay above the plate, composited with a difference blend
     /// and clipped to the plate's shape, so it inverts exactly the plate's
-    /// own pixels and nothing outside it. The overlay exists only while the
-    /// disc is out: parked, the plate carries no blend layer. The plate stays
-    /// one compositing group either way; without it the lattice rasterises
-    /// differently and an offscreen frame costs more, not less. Each content
-    /// group reads the same store clock through its own entrance wrapper.
+    /// own pixels and nothing outside it. The matrix leaf clips the lattice,
+    /// the sheen and the packet out of that same ellipse, so the dot covers
+    /// them rather than inverting them, while the plate's text still inverts.
+    /// The overlay exists only while the disc is out: parked, the plate
+    /// carries no blend layer. The plate stays one compositing group either
+    /// way; without it the lattice rasterises differently and an offscreen
+    /// frame costs more, not less. Each content group reads the same store
+    /// clock through its own entrance wrapper.
     private func plate(context: AboutMotionContext) -> some View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: DotTheme.cardCorner, style: .continuous)
@@ -2087,15 +2090,100 @@ private struct AboutMatrixLeaf: View {
         let buckets = buckets
         return Canvas { context, size in
             let start = CFAbsoluteTimeGetCurrent()
+            // The frame has one pose: the clip, the lattice's hole and the
+            // dots this frame skips are all read from it, so the dot and the
+            // hole are one shape in one frame.
+            let pose = AboutMotion.companionPose(input: input, plateSize: size)
+            // Away from its corner the disc is white in a difference blend
+            // above the plate, so it inverts the plate's own pixels. Nothing
+            // this leaf draws may sit under it: the lattice, the sheen and the
+            // packet are clipped out of the disc's ellipse, taken from the
+            // same pose the companion leaf draws. The plate and its text are
+            // below the blend and still invert inside the dot.
+            //
+            // The porcelain disc is drawn only when no clip is in force, so
+            // the leaf draws straight into its own context rather than a copy.
+            if input.companion != nil, !input.reduceMotion {
+                context.clip(
+                    to: AboutMatrixLeaf.outside(pose, size: size),
+                    style: FillStyle(eoFill: true, antialiased: true)
+                )
+            }
             drawGrazingSheen(&context, size: size, input: input)
-            drawDots(&context, input: input, size: size, buckets: buckets)
+            drawDots(&context, input: input, size: size, buckets: buckets, pose: pose)
             drawPacket(&context, size: size, opacity: AboutMotion.Matrix.packetOpacity(input))
             // Parked, the porcelain disc is part of the plate. Once it has
             // left, the companion leaf draws it over the white dot instead.
             if input.reduceMotion || input.companion == nil {
-                AboutDiscDrawing.porcelain(&context, size: size, input: input, opacity: 1)
+                AboutDiscDrawing.porcelain(&context, size: size, input: input, opacity: 1, pose: pose)
             }
             onCanvasDraw?((CFAbsoluteTimeGetCurrent() - start) * 1000)
+        }
+    }
+
+    /// The plate's own rectangle, built once per size: the away clip cuts the
+    /// disc's ellipse out of it every frame.
+    private static let plateRects = OSAllocatedUnfairLock<(size: CGSize, path: Path)?>(initialState: nil)
+
+    private static func plateRect(_ size: CGSize) -> Path {
+        if let cached = plateRects.withLock({ $0 }), cached.size == size { return cached.path }
+        let path = Path(CGRect(origin: .zero, size: size))
+        plateRects.withLock { $0 = (size, path) }
+        return path
+    }
+
+    /// The plate's rectangle with the disc's ellipse cut out of it, as an
+    /// even-odd path: the matrix leaf draws only outside the disc while the
+    /// dot is away, with the clip's own antialiased edge. The path is built in
+    /// one allocation from the cached plate shape, the ellipse added in place.
+    private static func outside(_ pose: AboutCompanionPose, size: CGSize) -> Path {
+        let plate = plateRect(size)
+        let halfMajor = pose.majorAxis / 2
+        let halfMinor = pose.minorAxis / 2
+        let ellipse = CGRect(
+            x: -halfMajor,
+            y: -halfMinor,
+            width: halfMajor * 2,
+            height: halfMinor * 2
+        )
+        let transform = CGAffineTransform(translationX: pose.centre.x, y: pose.centre.y)
+            .rotated(by: pose.angle)
+        return Path { path in
+            path.addPath(plate)
+            path.addEllipse(in: ellipse, transform: transform)
+        }
+    }
+
+    /// The away dot's ellipse as a cheap test for a lattice dot that lies
+    /// wholly inside it, with the trigonometry done once per frame.
+    private struct AwayEllipse {
+        let x: Double
+        let y: Double
+        let cosine: Double
+        let sine: Double
+        let inverseMajor: Double
+        let inverseMinor: Double
+
+        init(_ pose: AboutCompanionPose) {
+            x = Double(pose.centre.x)
+            y = Double(pose.centre.y)
+            cosine = cos(Double(pose.angle))
+            sine = sin(Double(pose.angle))
+            let a = Double(pose.majorAxis) / 2
+            let b = Double(pose.minorAxis) / 2
+            inverseMajor = a > 0 ? 1 / (a * a) : 0
+            inverseMinor = b > 0 ? 1 / (b * b) : 0
+        }
+
+        /// Whether a disc of `radius` at `centre` lies wholly inside the
+        /// ellipse: adding the radius to each projection bounds the whole
+        /// circle. The clip hides such a dot anyway, so the frame skips it.
+        func holds(_ centre: CGPoint, radius: Double) -> Bool {
+            let dx = Double(centre.x) - x
+            let dy = Double(centre.y) - y
+            let u = abs(dx * cosine + dy * sine) + radius
+            let v = abs(-dx * sine + dy * cosine) + radius
+            return u * u * inverseMajor + v * v * inverseMinor <= 1
         }
     }
 
@@ -2137,17 +2225,29 @@ private struct AboutMatrixLeaf: View {
     /// The bucket slots are the leaf's own and are emptied each frame; only a
     /// bucket that receives a dot allocates a path. The dots are drawn as the
     /// lattice yields them, so no array of dots is built.
+    ///
+    /// Away from its corner the leaf clips the dots out of the disc's ellipse,
+    /// so a dot whose whole circle lies inside that ellipse is not bucketed.
     private func drawDots(
         _ context: inout GraphicsContext,
         input: AboutMotionInput,
         size: CGSize,
-        buckets: AboutDotBuckets
+        buckets: AboutDotBuckets,
+        pose: AboutCompanionPose
     ) {
         let top = AboutDotBuckets.count - 1
         for bucket in 0...top { buckets.paths[bucket] = nil }
-        AboutMotion.Matrix.forEachDot(input: input, plateSize: size, knockoutFrames: frames) { dot in
+        let away = input.companion != nil && !input.reduceMotion ? AwayEllipse(pose) : nil
+        AboutMotion.Matrix.forEachDot(
+            input: input,
+            plateSize: size,
+            knockoutFrames: frames,
+            pose: pose
+        ) { dot in
             let radius = max(0, dot.radius)
             guard radius > 0 else { return }
+            let centre = CGPoint(x: dot.x + dot.offsetX, y: dot.y + dot.offsetY)
+            if let away, away.holds(centre, radius: Double(radius)) { return }
             let level = min(1, max(0, dot.opacity / AboutMotion.Matrix.maxDotOpacity))
             let bucket = min(top, Int((level * Double(top)).rounded()))
             let path: CGMutablePath
@@ -2158,8 +2258,8 @@ private struct AboutMatrixLeaf: View {
                 buckets.paths[bucket] = path
             }
             path.addEllipse(in: CGRect(
-                x: dot.x + dot.offsetX - radius,
-                y: dot.y + dot.offsetY - radius,
+                x: centre.x - radius,
+                y: centre.y - radius,
                 width: radius * 2,
                 height: radius * 2
             ))
@@ -2219,13 +2319,16 @@ enum AboutDiscDrawing {
     /// The sculpted porcelain resonator dome, drawn from the same pose as the
     /// lattice hole so the two stay locked together. Parked it is drawn
     /// exactly as it always was.
+    ///
+    /// The caller passes the frame's pose, so a frame reads the companion's
+    /// geometry once and the disc, the hole and the dot cannot disagree.
     static func porcelain(
         _ context: inout GraphicsContext,
         size: CGSize,
         input: AboutMotionInput,
-        opacity: Double
+        opacity: Double,
+        pose: AboutCompanionPose
     ) {
-        let pose = AboutMotion.companionPose(input: input, plateSize: size)
         guard opacity > 0.001 else { return }
         var disc = context
         if opacity < 1 { disc.opacity = opacity }
@@ -2317,10 +2420,12 @@ private struct AboutCompanionOverlay: View {
 ///
 /// It is drawn above everything on the plate with a difference blend,
 /// clipped to the plate, so the title, the tagline, the cells, the controls
-/// and the lattice under it are inverted and nothing outside it is touched. It reads the same store, the same frame reading and the same
-/// pause state as the matrix leaf, which cuts its hole from the same pose, so
-/// the dot and the hole are always drawn at one instant. Parked, the leaf
-/// draws nothing and the porcelain disc in the matrix leaf is the whole mark.
+/// and the rules under it are inverted and nothing outside it is touched. It
+/// reads the same store, the same frame reading and the same pause state as
+/// the matrix leaf, which takes the disc's shape from the same pose and clips
+/// its lattice, sheen and packet out of it, so the dot and the hole are one
+/// shape drawn at one instant. Parked, the leaf draws nothing and the
+/// porcelain disc in the matrix leaf is the whole mark.
 private struct AboutCompanionLeaf: View {
     let store: AboutMotionStore?
     let entranceTime: Double?
@@ -2363,27 +2468,54 @@ private struct AboutCompanionLeaf: View {
     /// The white dot at full strength under the porcelain face, which fades
     /// out over the first 24 points alone. Crossfading two half-opaque layers,
     /// one of them a difference, would pass through a grey disc.
+    ///
+    /// The leaf reads the frame's pose once, from the plate's size, and both
+    /// canvases and the porcelain dome take that one pose: the white dot and
+    /// the disc drawn over it cannot disagree.
     private func canvas(input: AboutMotionInput) -> some View {
         probe?.companionSamples += 1
-        return ZStack {
-            Canvas { context, size in
-                guard !input.reduceMotion, input.companion != nil else { return }
-                context.clip(to: Self.plateShape(size))
-                let pose = AboutMotion.companionPose(input: input, plateSize: size)
-                context.fill(Path(pose.cgPath), with: .color(.white))
-            }
-            .blendMode(AboutMeasurement.companionBlend)
-            Canvas { context, size in
-                guard !input.reduceMotion, input.companion != nil else { return }
-                context.clip(to: Self.plateShape(size))
-                let pose = AboutMotion.companionPose(input: input, plateSize: size)
-                AboutDiscDrawing.porcelain(&context, size: size, input: input, opacity: 1 - pose.inversion)
+        return GeometryReader { geometry in
+            let pose = AboutMotion.companionPose(input: input, plateSize: geometry.size)
+            ZStack {
+                Canvas { context, size in
+                    guard !input.reduceMotion, input.companion != nil else { return }
+                    context.clip(to: Self.plateShape(size))
+                    context.fill(Self.dotPath(pose), with: .color(.white))
+                }
+                .blendMode(AboutMeasurement.companionBlend)
+                Canvas { context, size in
+                    guard !input.reduceMotion, input.companion != nil else { return }
+                    context.clip(to: Self.plateShape(size))
+                    AboutDiscDrawing.porcelain(
+                        &context,
+                        size: size,
+                        input: input,
+                        opacity: 1 - pose.inversion,
+                        pose: pose
+                    )
+                }
             }
         }
     }
 
-    /// The plate's outline. The canvases clip to it themselves, so the
-    /// blended view itself carries no clip modifier.
+    /// The dot's ellipse as one lazily built path: the pose's axes and angle
+    /// under `Path(ellipseIn:)`, applied in place. One allocation a frame
+    /// against the two of a CGPath and a `Path(cgPath:)` copy.
+    private static func dotPath(_ pose: AboutCompanionPose) -> Path {
+        let halfMajor = pose.majorAxis / 2
+        let halfMinor = pose.minorAxis / 2
+        return Path(ellipseIn: CGRect(
+            x: -halfMajor,
+            y: -halfMinor,
+            width: halfMajor * 2,
+            height: halfMinor * 2
+        ))
+        .applying(
+            CGAffineTransform(translationX: pose.centre.x, y: pose.centre.y)
+                .rotated(by: pose.angle)
+        )
+    }
+
     /// The plate's outline, built once per size: both companion canvases
     /// clip to it on every frame.
     private static let plateShapes = OSAllocatedUnfairLock<(size: CGSize, path: Path)?>(initialState: nil)
