@@ -1985,15 +1985,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     )
                 }.value
             },
-            transcribe: { [weak self] piece, prefix in
+            transcribe: { [weak self] request, prefix in
                 guard let self else { return "" }
-                let segments = self.plannedSegments(for: piece)
+                // The copy of the tail, its trim and its segment count all
+                // scale with the length of the take. They run off the main
+                // actor so a long stop leaves the card, the menu and the paste
+                // free, and only the copied tail and the plan come back.
+                let tail = await StopTailWork.prepare(
+                    request,
+                    noiseFloorDBFS: self.silenceFloorDBFS,
+                    maxSegmentSeconds: self.maxSegmentSeconds(self.provider)
+                )
                 Log.shared.info("transcription.tail", [
-                    "samples": .int(piece.count),
-                    "segments": .int(segments),
+                    "samples": .int(tail.samples.count),
+                    "segments": .int(tail.segments),
                     "final_samples": .int(ledgerSnapshot.committedSamples),
                 ])
-                return try await self.transcribe(samples: piece, prefix: prefix, total: segments)
+                return try await self.transcribe(
+                    samples: tail.samples,
+                    prefix: prefix,
+                    total: tail.segments
+                )
             },
             drained: { [weak self] recording in
                 self?.recordingElapsed = recording.duration
@@ -2564,24 +2576,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         return WAVWriter.encode(samples: Array(samples[trim.range]))
     }
 
-    /// How many requests a piece of audio will need once its room tone is cut.
-    ///
-    /// The transcriber counts its own segments from the audio it sends, and the
-    /// transcriber is what cuts the room tone. The number announced before the
-    /// call is this one, measured with the same trimmer on the same audio, so
-    /// the count names the requests that will really be made and a take whose
-    /// lead-in was cut is not reported as replanned.
-    ///
-    /// - Parameter samples: the piece that is about to be sent.
-    private func plannedSegments(for samples: [Int16]) -> Int {
-        let seconds = maxSegmentSeconds(provider)
-        guard let floor = silenceFloorDBFS else {
-            return Segmenter.segmentCount(samples: samples.count, seconds: seconds)
-        }
-        let trim = SilenceTrim.trim(samples, noiseFloorDBFS: floor)
-        return Segmenter.segmentCount(samples: trim.range.count, seconds: seconds)
-    }
-
     /// The longest segment one request may carry, in seconds.
     ///
     /// The length is a capability of the provider: it is what the service
@@ -2713,18 +2707,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 ])
                 self.handleTranscript(text)
             case .send(let range, let prefix):
-                let piece = Array(recording.samples[range])
-                let segments = self.plannedSegments(for: piece)
+                // The same off-main preparation the normal stop uses: the
+                // recovery tail can be the whole take after a failure.
+                let tail = await StopTailWork.prepare(
+                    StopTailRequest(samples: recording.samples, range: range),
+                    noiseFloorDBFS: self.silenceFloorDBFS,
+                    maxSegmentSeconds: self.maxSegmentSeconds(self.provider)
+                )
                 Log.shared.info("recording.failed.tail", [
-                    "samples": .int(piece.count),
-                    "segments": .int(segments),
+                    "samples": .int(tail.samples.count),
+                    "segments": .int(tail.segments),
                     "final_samples": .int(currentLedger.committedSamples),
                 ])
                 do {
                     let transcript = try await self.transcribe(
-                        samples: piece,
+                        samples: tail.samples,
                         prefix: prefix,
-                        total: segments
+                        total: tail.segments
                     )
                     // The upload is the second await. A quit that arrived while
                     // it was on the wire owns the take: the answer is dropped

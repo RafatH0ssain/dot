@@ -72,7 +72,12 @@ struct StopHandoff {
     let observe: (
         [Int16], Double, String?, [String: MicrophoneCalibration], Date
     ) async -> StopCalibrationLearning?
-    let transcribe: ([Int16], String) async throws -> String
+    /// Sends the tail the stop still owes.
+    ///
+    /// The request names the take and the range of the tail; the host copies,
+    /// trims and counts it away from the main actor, so nothing that scales
+    /// with the length of the take runs on the card's actor.
+    let transcribe: (StopTailRequest, String) async throws -> String
     /// Called with the take once the audio queue has drained it, before the card
     /// decides what the stop still owes. The app writes the take's final numbers
     /// here, where they are known.
@@ -286,9 +291,9 @@ enum StopResponse {
         case .alreadyFinal(let text):
             handoff.deliver(text, .complete, samples)
         case .send(let range, let prefix):
-            let piece = Array(recording.samples[range])
+            let request = StopTailRequest(samples: recording.samples, range: range)
             do {
-                let transcript = try await handoff.transcribe(piece, prefix)
+                let transcript = try await handoff.transcribe(request, prefix)
                 guard mayContinue(handoff) else {
                     drop(handoff)
                     return
