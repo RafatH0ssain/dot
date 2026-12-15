@@ -1,0 +1,205 @@
+import Foundation
+
+/// Reads the configuration file, and moves aside what cannot be read.
+///
+/// The file at the configuration path belongs to the person who wrote it: it
+/// carries the endpoint of every service they configured, their shortcuts and
+/// the microphone book. A launch that cannot read it must not let the next save
+/// replace it with the defaults, so such a file is renamed, byte for byte, to a
+/// name beside it and only then do the defaults apply. The name is
+///
+///     config-unreadable-20260101T120000Z.json
+///
+/// The name carries the UTC second the move happened in, and the load says so
+/// on one `config.set_aside` line that names the new file and nothing of its
+/// contents.
+/// A file that cannot be moved stays where it is, is reported on one
+/// `config.set_aside_failed` line with the `errno`, and is closed to every save
+/// of this run by ``ConfigWriteBarrier``.
+enum ConfigFile {
+    /// Why a file at the configuration path was not read.
+    ///
+    /// The spelling is the `reason` field of the `config.set_aside` line, so a
+    /// log reader can tell a file that was too large from one that was not a
+    /// file at all.
+    enum Refusal: String {
+        /// The file is larger than ``DotConfig/maximumFileBytes``.
+        case tooLarge = "too_large"
+        /// The path is not a regular file.
+        case notRegular = "not_regular"
+        /// The bytes are not a configuration this build can decode.
+        case decodeFailed = "decode_failed"
+    }
+
+    /// The stem of the name a refused configuration is moved to.
+    static let setAsideStem = "config-unreadable"
+
+    /// How many numbered names beside one stamp are tried before the file is
+    /// left where it is.
+    ///
+    /// Only a file refused in the same second as an earlier refusal needs a
+    /// number at all, so a handful is enough for any real launch history; the
+    /// bound is what keeps the loop finite on a folder full of them.
+    static let setAsideAttempts = 100
+
+    /// Reads the configuration, or the defaults when there is none to read.
+    ///
+    /// A file that is missing is the first launch: the defaults apply and
+    /// nothing is logged. A file that is there and cannot be used is set aside
+    /// first, so the defaults never land on top of it.
+    ///
+    /// - Parameters:
+    ///   - url: the file to read.
+    ///   - log: the log the refusal is written to.
+    /// - Returns: the stored configuration, or the defaults.
+    static func load(from url: URL, log: Log) -> DotConfig {
+        guard let information = status(at: url) else { return .default }
+        guard information.st_mode & S_IFMT == S_IFREG else {
+            setAside(url, reason: .notRegular, tighten: false, log: log)
+            return .default
+        }
+        let size = Int(information.st_size)
+        if size > DotConfig.maximumFileBytes {
+            log.warn("config.too_large", [
+                "path": .string(url.path),
+                "bytes": .int(size),
+            ])
+            setAside(url, reason: .tooLarge, tighten: true, log: log)
+            return .default
+        }
+        guard let data = try? Data(contentsOf: url) else { return .default }
+        // A file an older build wrote is still `0644`, and it names every
+        // endpoint the app talks to. Reading it is the moment to restrict it.
+        SecureFile.tighten(url)
+        do {
+            return try JSONDecoder().decode(DotConfig.self, from: data)
+        } catch {
+            log.warn("config.unreadable", [
+                "path": .string(url.path),
+                "error": .string(error.localizedDescription),
+            ])
+            setAside(url, reason: .decodeFailed, tighten: true, log: log)
+            return .default
+        }
+    }
+
+    /// Moves a file this launch could not read to a name beside it.
+    ///
+    /// A rename keeps the bytes and moves the file in one step: nothing is
+    /// copied, so a file past the ceiling costs no memory to preserve, and no
+    /// reader can find a half-moved file. A regular file is restricted to its
+    /// owner first, because what it holds is the endpoints and the microphone
+    /// book. A path that is not a regular file keeps the mode it has: a link's
+    /// own mode means nothing, and a folder's is not Dot's to change.
+    ///
+    /// A name already taken gets `-2`, `-3` and so on, so a refusal never
+    /// overwrites what an earlier refusal preserved. The name is exclusive, so
+    /// two launches cannot take the same one.
+    ///
+    /// When every name is taken, or the rename is refused, the file is left
+    /// where it is, `config.set_aside_failed` records why, and
+    /// ``ConfigWriteBarrier`` closes the path to this run's saves: a file that
+    /// was never read is never replaced.
+    ///
+    /// - Parameters:
+    ///   - url: the file to move.
+    ///   - reason: why it was not read.
+    ///   - tighten: whether the file is a regular file to restrict first.
+    ///   - log: the log the move is written to.
+    /// - Returns: `true` when the file was moved.
+    @discardableResult
+    static func setAside(_ url: URL, reason: Refusal, tighten: Bool, log: Log) -> Bool {
+        if tighten { SecureFile.tighten(url) }
+        let directory = url.deletingLastPathComponent()
+        let stamp = utcStamp()
+        var failure: Int32 = EEXIST
+        for attempt in 1...setAsideAttempts {
+            let name = attempt == 1
+                ? "\(setAsideStem)-\(stamp).json"
+                : "\(setAsideStem)-\(stamp)-\(attempt).json"
+            let destination = directory.appendingPathComponent(name)
+            if renamex_np(url.path, destination.path, UInt32(RENAME_EXCL)) == 0 {
+                log.warn("config.set_aside", [
+                    "reason": .string(reason.rawValue),
+                    "file": .string(name),
+                ])
+                return true
+            }
+            failure = errno
+            guard failure == EEXIST else { break }
+        }
+        log.warn("config.set_aside_failed", [
+            "reason": .string(reason.rawValue),
+            "path": .string(url.path),
+            "errno": .int(Int(failure)),
+            "error": .string(String(cString: strerror(failure))),
+        ])
+        ConfigWriteBarrier.close(url.path)
+        return false
+    }
+
+    /// What is at `url`, following a symbolic link.
+    ///
+    /// The link is followed on purpose: a configuration a person keeps in a
+    /// dotfiles repository is a link, and it keeps working. A link is also the
+    /// only thing set aside for a path that turns out to lead somewhere other
+    /// than a regular file; the file it points at is not Dot's to move.
+    ///
+    /// - Parameter url: the path to read.
+    /// - Returns: the status of what is there, or `nil` when nothing is.
+    private static func status(at url: URL) -> stat? {
+        var information = stat()
+        guard stat(url.path, &information) == 0 else { return nil }
+        return information
+    }
+
+    /// The current UTC time as a set-aside name writes it.
+    ///
+    /// `strftime` rather than a formatter: the format is fixed and has no
+    /// locale, and the call is nothing next to the rename it names.
+    ///
+    /// - Parameter date: the moment to spell.
+    /// - Returns: the time as `yyyyMMdd'T'HHmmss'Z'`.
+    static func utcStamp(_ date: Date = Date()) -> String {
+        var seconds = time_t(date.timeIntervalSince1970)
+        var parts = tm()
+        _ = gmtime_r(&seconds, &parts)
+        var buffer = [CChar](repeating: 0, count: 32)
+        _ = strftime(&buffer, buffer.count, "%Y%m%dT%H%M%SZ", &parts)
+        return String(cString: buffer)
+    }
+}
+
+/// The configuration files this run must not write.
+///
+/// A load that could not read a file and could not move it aside leaves the
+/// person's bytes where they are, and every save of the run has to leave them
+/// alone too: the defaults a save would write are not what the file says, and
+/// replacing a file that was never read is how a configuration is lost. The set
+/// is per process, which is exactly the run the file belongs to; nothing is
+/// written down, so the next launch tries the file again.
+enum ConfigWriteBarrier {
+    /// Guards ``closedPaths``, which ``DotConfig/save(to:)`` reads from a save
+    /// queue and ``ConfigFile`` writes from the launch path.
+    private static let lock = NSLock()
+
+    nonisolated(unsafe) private static var closedPaths: Set<String> = []
+
+    /// Refuses every later write to `path` in this run.
+    ///
+    /// - Parameter path: the configuration path to protect.
+    static func close(_ path: String) {
+        lock.lock()
+        closedPaths.insert(path)
+        lock.unlock()
+    }
+
+    /// Whether a write to `path` is refused.
+    ///
+    /// - Parameter path: the configuration path to ask about.
+    static func isClosed(_ path: String) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return closedPaths.contains(path)
+    }
+}

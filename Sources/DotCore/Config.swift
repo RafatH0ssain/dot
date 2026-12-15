@@ -677,7 +677,11 @@ public struct DotConfig: Codable, Sendable, Equatable {
     /// A broken file is never fatal: Dot logs it and starts with the defaults
     /// so a typo cannot make the app unusable. A file past
     /// ``maximumFileBytes`` is refused the same way, and the line says how
-    /// large it was so the cause is in the log rather than guessed.
+    /// large it was so the cause is in the log rather than guessed. A file that
+    /// is refused, for its size, for not being a regular file or for not
+    /// decoding, is first moved aside, unchanged, by ``ConfigFile``: the
+    /// defaults the next save writes must never land on a file this launch
+    /// could not read.
     ///
     /// Decoding is pure: it knows nothing about the Keychain and nothing about
     /// which providers can be built, so a file that names a retired provider
@@ -690,36 +694,7 @@ public struct DotConfig: Codable, Sendable, Equatable {
     ///   - log: the log the refusal is written to.
     /// - Returns: the stored configuration, or the defaults.
     public static func load(from url: URL = defaultURL(), log: Log = .shared) -> DotConfig {
-        guard let size = fileSize(at: url) else { return .default }
-        if size > maximumFileBytes {
-            log.warn("config.too_large", [
-                "path": .string(url.path),
-                "bytes": .int(size),
-            ])
-            return .default
-        }
-        guard let data = try? Data(contentsOf: url) else { return .default }
-        // A file an older build wrote is still `0644`, and it names every
-        // endpoint the app talks to. Reading it is the moment to restrict it.
-        SecureFile.tighten(url)
-        do {
-            return try JSONDecoder().decode(DotConfig.self, from: data)
-        } catch {
-            log.warn("config.unreadable", [
-                "path": .string(url.path),
-                "error": .string(error.localizedDescription),
-            ])
-            return .default
-        }
-    }
-
-    /// The size in bytes of the file at `url`, or `nil` when there is no such
-    /// file.
-    private static func fileSize(at url: URL) -> Int? {
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: url.path),
-              let size = attributes[.size] as? NSNumber
-        else { return nil }
-        return size.intValue
+        ConfigFile.load(from: url, log: log)
     }
 
     /// Writes the configuration.
@@ -729,11 +704,17 @@ public struct DotConfig: Codable, Sendable, Equatable {
     ///   builds, so an id that cannot be built must never reach it; the launch
     ///   correction runs before the first save, so this refusal only fires on a
     ///   bug.
+    ///   ``ConfigError/fileLeftInPlace(_:)`` when the launch could not read the
+    ///   file at `url` and could not move it aside: that file is the person's
+    ///   and this run must not write over it, so every save is refused instead.
     /// The file is written `0600` in a folder that is `0700`: the endpoint of
     /// every configured service is in it, and so is the microphone book.
     public func save(to url: URL = defaultURL()) throws {
         guard ProviderRegistry.knows(provider) else {
             throw ConfigError.retiredProvider(provider)
+        }
+        guard !ConfigWriteBarrier.isClosed(url.path) else {
+            throw ConfigError.fileLeftInPlace(url.path)
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
@@ -746,11 +727,16 @@ public struct DotConfig: Codable, Sendable, Equatable {
 public enum ConfigError: Error, Equatable, LocalizedError {
     /// The selected provider id is not one Dot ships.
     case retiredProvider(String)
+    /// The configuration file could not be read and could not be moved aside,
+    /// so this run must not write over it.
+    case fileLeftInPlace(String)
 
     public var errorDescription: String? {
         switch self {
         case .retiredProvider(let id):
             "The configuration cannot be saved: there is no provider called '\(id)'."
+        case .fileLeftInPlace(let path):
+            "The configuration cannot be saved: \(path) could not be read and was left where it is."
         }
     }
 }
