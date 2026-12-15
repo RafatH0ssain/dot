@@ -384,6 +384,43 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertEqual(stats.longestGapMS, 1000.0 / 120 + 32, accuracy: 1e-6)
     }
 
+    /// A 25.2 ms interval on a 60 Hz clock is over one and a half frames of the
+    /// median the visit delivered, and is counted: a gap that lands in the
+    /// same histogram bin as the threshold is not dropped.
+    func testAFrameJustOverOneAndAHalfFramesAtSixtyHertzIsCounted() {
+        var stats = AboutVisitStatistics(displayHz: 60)
+        var time = 0.0
+        for frame in 0..<120 {
+            stats.tick(at: time)
+            // Three frames arrive 8.53 ms late: a 25.2 ms interval.
+            time += 1000.0 / 60 + (frame == 20 || frame == 60 || frame == 100 ? 8.5333 : 0)
+        }
+        let halfBin = AboutVisitStatistics.intervalBinWidthMS / 2
+        XCTAssertEqual(stats.frames, 119)
+        XCTAssertEqual(stats.frameIntervalMS, 1000.0 / 60, accuracy: halfBin, "the median is not the 60 Hz frame")
+        XCTAssertEqual(stats.longestGapMS, 25.2, accuracy: 0.001)
+        XCTAssertEqual(stats.gapsOverOneAndAHalfFrames, 3, "the 25.2 ms gaps were dropped")
+    }
+
+    /// A clock slower than the histogram's last bin still counts the gaps over
+    /// one and a half frames of its median: a 250 ms clock reports its stalls
+    /// instead of none.
+    func testASlowClockCountsTheGapsOverOneAndAHalfFrames() {
+        var stats = AboutVisitStatistics(displayHz: 60)
+        var time = 0.0
+        for frame in 0..<60 {
+            stats.tick(at: time)
+            // Two frames arrive 150 ms late: a 400 ms interval on a 250 ms clock.
+            time += frame == 20 || frame == 40 ? 400 : 250
+        }
+        XCTAssertEqual(stats.frames, 59)
+        XCTAssertEqual(stats.longestGapMS, 400, accuracy: 0.001)
+        // The median lands in the histogram's last bin, whose centre is the
+        // slowest median the histogram can report.
+        XCTAssertEqual(stats.frameIntervalMS, 199.75, accuracy: 0.001)
+        XCTAssertEqual(stats.gapsOverOneAndAHalfFrames, 2, "a slow clock reported no stalls")
+    }
+
     /// One log line per visit with every field, from the store's own frames.
     func testAVisitLogsOneLineWithItsStatistics() {
         let clock = TestClockBox()
