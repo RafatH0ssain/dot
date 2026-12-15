@@ -164,21 +164,12 @@ jobs:
 
       # The proof that the secrets did what they claim. An ad-hoc build has a
       # cdhash for a requirement, which no release should publish by accident when
-      # the identity was meant to be used.
+      # the identity was meant to be used. The certificate leaf hash in the
+      # requirement is also compared with the pin scripts/install-remote.sh
+      # installs by, so a rotated identity cannot ship an artifact the remote
+      # installer refuses.
       - name: Check the designated requirement
-        run: |
-          set -euo pipefail
-          requirement="$(codesign --display --requirements - build/Dot.app 2>&1 | sed -n 's/^#* *designated => //p')"
-          echo "designated requirement: $requirement"
-          if [ "${{ steps.identity.outputs.signed }}" = "true" ]; then
-            case "$requirement" in
-              *"certificate leaf"*) ;;
-              *)
-                echo "::error::the identity was imported but the build is not signed with it: $requirement"
-                exit 1
-                ;;
-            esac
-          fi
+        run: ./scripts/ci/check_signer_pin.sh build/Dot.app
 
       - name: Show what was built
         run: |
