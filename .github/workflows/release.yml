@@ -162,22 +162,30 @@ jobs:
       - name: Verify the rebuilt bundle
         run: python3 scripts/ci/verify_bundle.py --require-modern-icon build/Dot.app
 
-      # The proof that the secrets did what they claim. An ad-hoc build has a
-      # cdhash for a requirement, which no release should publish by accident when
-      # the identity was meant to be used.
+      # The proof that the secrets did what they claim, run only when the identity
+      # was imported. An ad-hoc build has a cdhash for a requirement, which no
+      # release should publish by accident when the identity was meant to be used.
+      # For a signed build, the app's whole designated requirement, identifier and
+      # certificate leaf hash together, is compared with the requirement
+      # scripts/install-remote.sh pins, so a rotated identity cannot ship an
+      # artifact the remote installer refuses. A fork that signs with its own
+      # identity has to update that pin in scripts/install-remote.sh to match,
+      # because its users' installer checks the same line. An ad-hoc release has
+      # no certificate to compare: the requirement is printed and the notice says
+      # the signer was not checked.
       - name: Check the designated requirement
         run: |
           set -euo pipefail
-          requirement="$(codesign --display --requirements - build/Dot.app 2>&1 | sed -n 's/^#* *designated => //p')"
-          echo "designated requirement: $requirement"
           if [ "${{ steps.identity.outputs.signed }}" = "true" ]; then
-            case "$requirement" in
-              *"certificate leaf"*) ;;
-              *)
-                echo "::error::the identity was imported but the build is not signed with it: $requirement"
-                exit 1
-                ;;
-            esac
+            ./scripts/ci/check_signer_pin.sh build/Dot.app
+          else
+            requirement="$(codesign -d -r- build/Dot.app 2>&1)" || {
+              printf '%s\n' "$requirement"
+              echo "::error::codesign could not read the designated requirement of build/Dot.app"
+              exit 1
+            }
+            printf '%s\n' "$requirement"
+            echo "::notice::This is an ad-hoc signed build, so its signer was not checked against the pin in scripts/install-remote.sh."
           fi
 
       - name: Show what was built

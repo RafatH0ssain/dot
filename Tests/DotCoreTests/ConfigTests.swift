@@ -151,6 +151,48 @@ final class ConfigTests: XCTestCase {
         XCTAssertEqual(DotConfig.load(from: url), .default)
     }
 
+    /// A configuration past the ceiling is refused, not loaded.
+    ///
+    /// A configuration is kilobytes. A file past four megabytes is treated the
+    /// way a broken one is, and the line names the size so the reason is in the
+    /// log rather than guessed.
+    func testAConfigurationPastTheCeilingIsRefused() throws {
+        let url = directory.appendingPathComponent("config.json")
+        let size = DotConfig.maximumFileBytes + 1
+        var data = Data(repeating: 0x20, count: size)
+        let valid = Data(#"{"provider":"groq"}"#.utf8)
+        data.replaceSubrange(0..<valid.count, with: valid)
+        try data.write(to: url)
+
+        let logURL = directory.appendingPathComponent("Dot.log")
+        let log = Log()
+        XCTAssertTrue(log.openFile(at: logURL))
+        let loaded = DotConfig.load(from: url, log: log)
+        XCTAssertEqual(loaded, .default, "a configuration past the ceiling was loaded")
+        log.flush()
+
+        let lines = try String(contentsOf: logURL, encoding: .utf8)
+            .split(separator: "\n")
+            .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
+        let line = try XCTUnwrap(
+            lines.first { $0["event"] as? String == "config.too_large" },
+            "the refusal was not logged"
+        )
+        XCTAssertEqual(line["bytes"] as? Int, size)
+        XCTAssertEqual(line["path"] as? String, url.path)
+    }
+
+    /// The ceiling itself is allowed: the check is `>` and not `>=`.
+    func testAConfigurationAtTheCeilingIsStillRead() throws {
+        let url = directory.appendingPathComponent("at-ceiling.json")
+        let valid = Data(#"{"provider":"groq"}"#.utf8)
+        var data = Data(repeating: 0x20, count: DotConfig.maximumFileBytes)
+        data.replaceSubrange(0..<valid.count, with: valid)
+        try data.write(to: url)
+
+        XCTAssertEqual(DotConfig.load(from: url).provider, "groq")
+    }
+
     func testAPartialFileKeepsTheOtherDefaults() throws {
         let url = directory.appendingPathComponent("config.json")
         try #"{"autoPaste": false}"#.write(to: url, atomically: true, encoding: .utf8)

@@ -127,6 +127,48 @@ public enum EndpointPolicy {
         validate(url) == nil
     }
 
+    /// Whether a redirect may be followed.
+    ///
+    /// `URLSession` follows a 3xx to whatever address the answer names and
+    /// sends the request headers there again. It drops `Authorization` when
+    /// the host changes, but not the headers the speech services carry their
+    /// key in (`xi-api-key`, `api-key`, `Ocp-Apim-Subscription-Key`,
+    /// `x-api-key`), so a redirect chosen by a service or by a proxy in
+    /// between would hand the key to a host the person never typed and that
+    /// ``validate(_:)`` was never asked about. A redirect is followed only
+    /// when it stays on the scheme, host and port of the request that started
+    /// the chain and the destination still passes ``validate(_:)``.
+    ///
+    /// - Parameters:
+    ///   - origin: the address of the original request.
+    ///   - destination: the address the redirect points at.
+    /// - Returns: `true` when the redirect may be followed.
+    public static func allowsRedirect(from origin: URL, to destination: URL) -> Bool {
+        guard validate(destination) == nil else { return false }
+        guard let originScheme = origin.scheme?.lowercased(),
+              let destinationScheme = destination.scheme?.lowercased(),
+              originScheme == destinationScheme
+        else { return false }
+        guard let originHost = origin.host?.lowercased(), !originHost.isEmpty,
+              let destinationHost = destination.host?.lowercased(),
+              originHost == destinationHost
+        else { return false }
+        return port(of: origin, scheme: originScheme) == port(of: destination, scheme: destinationScheme)
+    }
+
+    /// The port an address reaches: the one it names, or the scheme's default.
+    ///
+    /// `https://host/` and `https://host:443/` are the same address, and a URL
+    /// that names no port reports none.
+    private static func port(of url: URL, scheme: String) -> Int? {
+        if let port = url.port { return port }
+        switch scheme {
+        case secureScheme: return 443
+        case cleartextScheme: return 80
+        default: return nil
+        }
+    }
+
     /// Reads a typed address and checks it.
     ///
     /// - Parameter string: the address as it was typed or stored.
