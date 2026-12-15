@@ -103,10 +103,56 @@ enum AboutRowIcon: String, CaseIterable, Sendable {
     /// would thicken the rim, and is hidden behind it, so the two on the limb
     /// are not drawn at rest. The rim and the parallels do not move; a turn
     /// about the axis leaves them in place, and they are built once.
+    ///
+    /// At rest the globe is the glyph the row drew before the stories, in
+    /// main's own paths and strokes: the rim, the axis, one ellipse for the
+    /// two outer meridians, and the parallels. The turning globe draws those
+    /// same strokes as separate meridians whose width follows the turn, which
+    /// composites their overlap at the poles differently; the rest frame keeps
+    /// main's drawing byte for byte.
     private static func globe<Sink: AboutIconInkSink>(turn: Double, into sink: inout Sink) {
+        let g = globeGeometry
+        guard turn.magnitude > globeRestTurn else {
+            sink.stroke(globeRing, width: g.rim, opacity: 1, clip: nil)
+            sink.stroke(globeRestAxis, width: g.grid, opacity: 1, clip: nil)
+            sink.stroke(globeRestMeridian, width: g.grid, opacity: 1, clip: nil)
+            sink.stroke(globeParallels, width: g.grid, opacity: 1, clip: nil)
+            return
+        }
         globeFrame(turn: turn, into: &sink)
-        sink.stroke(globeParallels, width: globeGeometry.grid, opacity: 1, clip: nil)
+        sink.stroke(globeParallels, width: g.grid, opacity: 1, clip: nil)
     }
+
+    /// A turn this small moves the widest meridian by a hundred-thousandth of
+    /// a point, below what a stroke can draw: the frame is the rest frame, so
+    /// a story that starts or ends on it starts and ends on the glyph.
+    static let globeRestTurn: Double = 1e-4
+
+    /// The globe's axis at rest, as main drew it: a line from pole to pole.
+    private static let globeRestAxis: Path = {
+        let g = globeGeometry
+        var axis = Path()
+        axis.move(to: CGPoint(x: g.centre.x, y: g.centre.y - g.radius))
+        axis.addLine(to: CGPoint(x: g.centre.x, y: g.centre.y + g.radius))
+        return axis
+    }()
+
+    /// The globe's outer meridians at rest, as main drew them: one full
+    /// ellipse whose half-width is `R sin(phi)`, sampled from angle zero all
+    /// the way round.
+    private static let globeRestMeridian: Path = {
+        let g = globeGeometry
+        let phi = asin(Double(g.halfWidth / g.radius))
+        var meridian = Path()
+        meridian.addEllipseArc(
+            centre: g.centre,
+            rx: g.radius * CGFloat(sin(phi)),
+            ry: g.radius,
+            from: 0,
+            to: 4 * quarter
+        )
+        return meridian
+    }()
 
     static let globeGeometry = (
         centre: CGPoint(x: 9.5676, y: 9.5741),
