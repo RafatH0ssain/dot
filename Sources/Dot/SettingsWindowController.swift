@@ -34,7 +34,7 @@ final class SettingsWindowController {
         providers: [MenuProvider],
         tab: Int = 0,
         onChange: @escaping () -> Void,
-        onSetAPIKey: @escaping (String, String) async -> String?,
+        onSetAPIKey: @escaping (String, String, URL?) async -> String?,
         onDeleteAPIKey: @escaping (String) async -> String? = { _ in nil },
         onDeleteAllAPIKeys: @escaping () async -> String? = { nil },
         onChangeShortcut: @escaping () -> Void,
@@ -43,6 +43,8 @@ final class SettingsWindowController {
         onOpenWelcome: @escaping () -> Void = {},
         onClose: @escaping () -> Void = {},
         credentialAccess: CredentialAccessControl? = nil,
+        credentialEndpoint: CredentialEndpointControl? = nil,
+        credentialBundle: CredentialBundleStore = .shared,
         selectionBinding: SettingsReplaySelection? = nil,
         keyField suppliedKeyField: KeyField? = nil
     ) {
@@ -72,10 +74,13 @@ final class SettingsWindowController {
                     onChangePasteShortcut: onChangePasteShortcut,
                     onChangePaletteShortcut: onChangePaletteShortcut,
                     onOpenWelcome: onOpenWelcome,
-                    keyField: field
+                    keyField: field,
+                    credentialEndpoint: credentialEndpoint,
+                    credentialBundle: credentialBundle
                 )
                 .environment(\.settingsHeadless, headless)
                 .environment(\.credentialAccess, credentialAccess)
+                .environment(\.credentialEndpoint, credentialEndpoint)
                 .environment(\.settingsPageRequest, request)
                 .environment(\.settingsRetainedContent, true)
                 #if DEBUG

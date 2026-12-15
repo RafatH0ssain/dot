@@ -59,9 +59,21 @@ final class StoredEndpointShapeTests: XCTestCase {
             baseURL: "http://127.0.0.1:\(server.port)/v1"
         )
         stored.providers[ProviderIdentifier.xiaomi]?.authStyle = .apiKey
-        let cache = CredentialCache(reader: { _ in .key("secret-key") }, logsReads: false)
+        let cache = CredentialCache(reader: { _ in .missing }, logsReads: false)
+        cache.store("secret-key", for: ProviderIdentifier.xiaomi)
+        // The key was saved for this endpoint, so the binding allows it there.
+        let keychain = MemoryCredentialKeychain()
+        keychain.seed([
+            ProviderIdentifier.xiaomi: "secret-key",
+            "endpoint-origin:\(ProviderIdentifier.xiaomi)": "http://127.0.0.1:\(server.port)",
+        ])
+        let bundle = keychain.store(account: "com.anandlo.dot.shape-memory")
 
-        let provider = try ProviderRegistry.selectedProvider(config: stored, credentials: cache)
+        let provider = try ProviderRegistry.selectedProvider(
+            config: stored,
+            credentials: cache,
+            bundle: bundle
+        )
         _ = try await provider.transcribe(wav: makeWAV(), model: nil, language: nil)
 
         let request = try XCTUnwrap(server.requests.first)

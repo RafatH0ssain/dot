@@ -112,7 +112,9 @@ public enum CredentialEndpointBinding {
     ///
     /// The key is the one the credential cache has already resolved: this
     /// call never decrypts the Keychain item, so it cannot put a system
-    /// prompt on screen by itself. The bundle is read from memory when the key
+    /// prompt on screen by itself. A caller that needs the decrypt awaits
+    /// ``CredentialCache/resolved(for:)`` or ``CredentialCache/resolveFound(_:)``
+    /// off the main actor first. The bundle is read from memory when the key
     /// read loaded it, which is the same read that produced the key.
     ///
     /// - Parameters:
@@ -129,9 +131,8 @@ public enum CredentialEndpointBinding {
         credentials: CredentialCache = .shared,
         bundle: CredentialBundleStore = .shared
     ) -> Authorization {
-        guard let origin = EndpointOrigin(url: endpoint)?.description,
-              let key = credentials.resolvedKey(for: providerID), !key.isEmpty
-        else { return .notChecked }
+        guard let origin = EndpointOrigin(url: endpoint)?.description else { return .notChecked }
+        guard let key = credentials.resolvedKey(for: providerID), !key.isEmpty else { return .notChecked }
 
         let binding: String?
         do {
@@ -208,7 +209,14 @@ public enum CredentialEndpointBinding {
         case ProviderIdentifier.azure: url = AzureSpeechProvider.defaultBaseURL
         default: url = nil
         }
-        return url.flatMap(EndpointOrigin.init(url:))
+        if let url { return EndpointOrigin(url: url) }
+        // The assistant vendors keep their built-in addresses in the catalogue,
+        // so the default origin is read from there rather than copied.
+        if let row = AssistantProviderCatalogue.shippedRow(for: providerID),
+           let base = row.defaultBaseURL {
+            return EndpointOrigin(url: base)
+        }
+        return nil
     }
 
     /// The value stored under the reserved key for one provider.

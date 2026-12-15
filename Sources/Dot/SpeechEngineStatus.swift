@@ -122,6 +122,12 @@ final class SpeechCredentialChecks: ObservableObject {
     private let cache: CredentialCache
     /// Where a fresh answer is kept.
     private let checkCache: any CredentialCheckCaching
+    /// Where the bindings of stored keys live.
+    private let bundle: CredentialBundleStore
+    /// The confirmation a Check the person pressed may owe before a stored key
+    /// goes to a new address. The page sets it from the environment; a check
+    /// without one treats the mismatch as not checked.
+    var endpointControl: CredentialEndpointControl?
     /// The clock a result is stamped with.
     private let now: () -> Date
     /// Which check is the current one.
@@ -158,16 +164,20 @@ final class SpeechCredentialChecks: ObservableObject {
     ///   - checkCache: where answered questions are kept.
     ///   - now: the clock a result is stamped with.
     ///   - keyDeadline: how long a stored-key read may take.
+    ///   - bundle: the Keychain item that holds the key bindings. Tests pass an
+    ///     in-memory store so they never read the login Keychain.
     init(
         cache: CredentialCache = .shared,
         checkCache: any CredentialCheckCaching = CredentialCheckCache.shared,
         now: @escaping () -> Date = Date.init,
-        keyDeadline: Duration = .seconds(5)
+        keyDeadline: Duration = .seconds(5),
+        bundle: CredentialBundleStore = .shared
     ) {
         self.cache = cache
         self.checkCache = checkCache
         self.now = now
         self.keyDeadline = keyDeadline
+        self.bundle = bundle
     }
 
     /// Starts a check, replacing whatever was running.
@@ -183,6 +193,10 @@ final class SpeechCredentialChecks: ObservableObject {
     ///     case a missing one is answered here instead of with a request.
     ///   - immediate: whether the check is the answer to an action rather than
     ///     the end of an edit, in which case it does not wait.
+    ///   - userInitiated: whether the person pressed Check. Only that request
+    ///     is active: it may bind a stored key to the provider's own address or
+    ///     ask before a custom one. Every other check is passive and never
+    ///     binds, and never sends a key that is unbound or bound elsewhere.
     func check(
         providerID: String,
         config: DotConfig,
@@ -190,11 +204,13 @@ final class SpeechCredentialChecks: ObservableObject {
         serviceName: String,
         requiresKey: Bool,
         allowsKey: Bool = true,
-        immediate: Bool
+        immediate: Bool,
+        userInitiated: Bool = false
     ) {
         task?.cancel()
         generation += 1
         let generation = generation
+        let purpose: CredentialEndpointBinding.Purpose = userInitiated ? .active : .passive
         let settings = config.settings(for: providerID)
         let baseURL = settings.baseURL
         let authStyle = settings.authStyle?.rawValue
@@ -224,19 +240,26 @@ final class SpeechCredentialChecks: ObservableObject {
             guard self.isCurrent(generation) else { return }
             let key: String?
             let unsaved: Bool
-            let storedUnknown: Bool
+            let undecided: Bool
             if allowsKey {
-                (key, unsaved, storedUnknown) = await credentials(for: providerID, typed: typedKey)
+                (key, unsaved, undecided) = await credentials(
+                    for: providerID,
+                    typed: typedKey,
+                    config: config,
+                    purpose: purpose
+                )
                 guard self.isCurrent(generation) else { return }
             } else {
                 key = nil
                 unsaved = false
-                storedUnknown = false
+                undecided = false
             }
             if requiresKey, key == nil {
-                // A saved key that could not be read is not a missing key: the
-                // row offers Check, which explains the prompt and reads again.
-                if storedUnknown {
+                // A saved key that could not be read, or that may not go to
+                // this address without an answer, is not a missing key: the
+                // row offers Check, which is the explicit action that reads
+                // again or asks.
+                if undecided {
                     status = .notChecked
                     return
                 }
@@ -437,17 +460,8 @@ final class SpeechCredentialChecks: ObservableObject {
         }
     }
 
-    /// What the Keychain had to say about the stored key.
-    private enum StoredKey {
-        /// A read completed: the key, or a definite absence.
-        case read(String?)
-        /// No read completed: it timed out, failed, or another caller is
-        /// holding it. The comparison cannot be made.
-        case unknown
-    }
-
     /// The key to check with, whether it is unsaved text in the field, and
-    /// whether the stored key is unknown.
+    /// whether the stored key is undecided.
     ///
     /// The stored key is read even when the field holds a key: the two are
     /// compared, because text that happens to be the stored key is not an
@@ -455,44 +469,69 @@ final class SpeechCredentialChecks: ObservableObject {
     /// arrive is not a difference, so an unknown stored key leaves the row
     /// with the plain check answer instead of "Key not saved".
     ///
+    /// A stored key is used only when
+    /// ``CredentialEndpointBinding/authorize(providerID:endpoint:purpose:credentials:bundle:)``
+    /// allows it for the address the configuration names. The check the person
+    /// pressed is active: it binds the provider's built-in address silently and
+    /// asks before a custom one. An automatic check is passive and never binds,
+    /// nor sends a key that is unbound or bound elsewhere. A key the binding
+    /// stops leaves the row with no key to send and `undecided` set, so the
+    /// page offers Check rather than saying the key is missing.
+    ///
     /// - Parameters:
     ///   - providerID: the provider whose key is checked.
     ///   - typed: the text in the field, when there is any.
+    ///   - config: the configuration the provider's settings come from.
+    ///   - purpose: whether the person pressed Check.
     /// - Returns: the key the request should carry, whether that key is text
-    ///   the Keychain definitely does not hold, and whether no read of the
-    ///   stored key completed.
+    ///   the Keychain definitely does not hold, and whether the stored key is
+    ///   undecided for this check.
     private func credentials(
         for providerID: String,
-        typed: String?
-    ) async -> (key: String?, unsaved: Bool, storedUnknown: Bool) {
+        typed: String?,
+        config: DotConfig,
+        purpose: CredentialEndpointBinding.Purpose
+    ) async -> (key: String?, unsaved: Bool, undecided: Bool) {
         let typed = CredentialVerifier.credential(typed)
-        switch await storedKey(for: providerID) {
-        case .unknown:
-            return (typed, false, true)
-        case .read(let stored):
-            guard let typed else { return (stored, false, false) }
-            return (typed, typed != stored, false)
+        if cache.readFailed(providerID) { return (typed, false, true) }
+        _ = await cache.resolveFound(providerID)
+        guard cache.isResolved(providerID) else { return (typed, false, true) }
+        if let typed {
+            let matches = cache.resolvedKeyMatches(typed, for: providerID) ?? false
+            return (typed, !matches, false)
         }
+        guard cache.hasResolvedKey(for: providerID) else { return (nil, false, false) }
+        guard let key = await authorizedStoredKey(for: providerID, config: config, purpose: purpose) else {
+            return (nil, false, true)
+        }
+        return (key, false, false)
     }
 
-    /// The stored key, when a read produced an answer.
+    /// The stored key, when it may go to the address the configuration names.
     ///
-    /// ``CredentialCache/key(for:)`` answers `nil` for three different
-    /// situations: no key, a read that failed, and a read another caller is
-    /// already making. Only the first is a fact. A read that finished is
-    /// definite when the cache resolved it; one that timed out, failed or was
-    /// still in progress is unknown. A failed read is not tried again until
-    /// an explicit action clears the refusal in the cache, so a denied prompt
-    /// is not repeated on every pause in the field.
-    ///
-    /// - Parameter providerID: the provider whose key is read.
-    /// - Returns: the definite answer, or ``StoredKey/unknown``.
-    private func storedKey(for providerID: String) async -> StoredKey {
-        let cache = self.cache
-        if cache.readFailed(providerID) { return .unknown }
-        _ = await cache.resolved(for: providerID)
-        guard cache.isResolved(providerID) else { return .unknown }
-        return .read(cache.resolvedKey(for: providerID))
+    /// - Parameters:
+    ///   - providerID: the provider whose key is checked.
+    ///   - config: the configuration the provider's settings come from.
+    ///   - purpose: whether the person pressed Check.
+    /// - Returns: the key, or `nil` when the binding does not allow it here.
+    private func authorizedStoredKey(
+        for providerID: String,
+        config: DotConfig,
+        purpose: CredentialEndpointBinding.Purpose
+    ) async -> String? {
+        guard let endpoint = ProviderRegistry.requestEndpoint(for: providerID, config: config) else {
+            return nil
+        }
+        let decision = await CredentialEndpointFlow.authorize(
+            providerID: providerID,
+            endpoint: endpoint,
+            purpose: purpose,
+            control: purpose == .active ? endpointControl : nil,
+            credentials: cache,
+            bundle: bundle
+        )
+        guard case .allowed(let key) = decision else { return nil }
+        return key
     }
 }
 

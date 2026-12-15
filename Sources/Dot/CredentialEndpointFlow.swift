@@ -128,6 +128,21 @@ extension CredentialEndpointControl {
     }
 }
 
+/// The confirmation and the binding store the app uses.
+///
+/// Injected as one value, the way ``CredentialAccessEnvironment`` is, so a test
+/// drives the endpoint confirmation without a dialog and seeds the bindings
+/// without the login Keychain.
+@MainActor
+struct CredentialEndpointEnvironment {
+    var control: CredentialEndpointControl
+    var bundle: CredentialBundleStore
+
+    static var live: CredentialEndpointEnvironment {
+        CredentialEndpointEnvironment(control: .live(), bundle: .shared)
+    }
+}
+
 /// The decision a keyed request takes before it is sent.
 ///
 /// The binding rules live in DotCore (``CredentialEndpointBinding``); what an
@@ -166,9 +181,46 @@ enum CredentialEndpointFlow {
             credentials: credentials,
             bundle: bundle
         )
-        guard case .needsConfirmation(let oldOrigin, let newOrigin) = first,
+        return await continuing(
+            first,
+            providerID: providerID,
+            endpoint: endpoint,
+            purpose: purpose,
+            control: control,
+            credentials: credentials,
+            bundle: bundle
+        )
+    }
+
+    /// Carries on from a decision that is already made.
+    ///
+    /// A caller that had to look at the decision synchronously (the press
+    /// flow decides whether the alert takes the press before it starts a task)
+    /// hands it here rather than asking DotCore a second time and logging the
+    /// mismatch twice. Every other answer is returned unchanged.
+    ///
+    /// - Parameters:
+    ///   - decision: what ``CredentialEndpointBinding/authorize(providerID:endpoint:purpose:credentials:bundle:)``
+    ///     answered.
+    ///   - providerID: the provider whose key is about to be sent.
+    ///   - endpoint: the address the request will be sent to.
+    ///   - purpose: whether a person asked for this request.
+    ///   - control: the confirmation, when the app has one.
+    ///   - credentials: the cache that holds the resolved key.
+    ///   - bundle: the Keychain item that holds the bindings.
+    /// - Returns: what may be done with the key.
+    static func continuing(
+        _ decision: CredentialEndpointBinding.Authorization,
+        providerID: String,
+        endpoint: URL,
+        purpose: CredentialEndpointBinding.Purpose,
+        control: CredentialEndpointControl?,
+        credentials: CredentialCache = .shared,
+        bundle: CredentialBundleStore = .shared
+    ) async -> CredentialEndpointBinding.Authorization {
+        guard case .needsConfirmation(let oldOrigin, let newOrigin) = decision,
               let control
-        else { return first }
+        else { return decision }
 
         let oldHost = CredentialEndpointNotice.host(of: oldOrigin)
         let newHost = CredentialEndpointNotice.host(of: newOrigin) ?? newOrigin

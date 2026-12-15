@@ -250,7 +250,7 @@ final class SpeechStatusRowTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in false },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {}
         )
         .environment(\.settingsHeadless, true)

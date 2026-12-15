@@ -93,13 +93,20 @@ struct AssistantPage: View {
     /// Called after a change that a rebuild or a save depends on.
     let onChange: () -> Void
     /// Stores a key. Returns an error message, or `nil` on success.
-    let onSetKey: (String, String) async -> String?
+    ///
+    /// The third argument is the address the assistant's requests go to now,
+    /// so the key is bound to it in the same Keychain write.
+    let onSetKey: (String, String, URL?) async -> String?
     /// Deletes a key. Returns an error message, or `nil` on success.
     let onDeleteKey: (String) async -> String?
     /// Whether this tab is currently visible in Settings.
     var isActive: Bool = true
     var credentialAccessOverride: CredentialAccessControl? = nil
+    var credentialEndpointOverride: CredentialEndpointControl? = nil
     var credentialCache: CredentialCache = .shared
+    /// Where the key bindings live. Tests pass an in-memory store so they
+    /// never read the login Keychain.
+    var credentialBundle: CredentialBundleStore = .shared
     var keyedProvidersOverride: Set<String>? = nil
     var checkObserver: (@Sendable () -> Void)? = nil
     var connectionBinding: Binding<AssistantConnectionState>? = nil
@@ -108,9 +115,13 @@ struct AssistantPage: View {
     @Environment(\.assistantKeyedProviders) private var keyedProviders
     @Environment(\.assistantConnectionPreview) private var connectionPreview
     @Environment(\.credentialAccess) private var credentialAccessEnvironment
+    @Environment(\.credentialEndpoint) private var credentialEndpointEnvironment
 
     private var credentialAccess: CredentialAccessControl? {
         credentialAccessOverride ?? credentialAccessEnvironment
+    }
+    private var credentialEndpoint: CredentialEndpointControl? {
+        credentialEndpointOverride ?? credentialEndpointEnvironment
     }
     @Environment(\.assistantDiscoveredModelsPreview) private var modelsPreview
     @Environment(\.assistantStyleSelectionPreview) private var stylePreview
@@ -1582,7 +1593,7 @@ struct AssistantPage: View {
         let serviceID = row.id
         if userInitiated {
             guard let request = credentialAccess?.request else {
-                performCheck(forced: forced, serviceID: serviceID)
+                performCheck(forced: forced, serviceID: serviceID, userInitiated: true)
                 return
             }
             let explained = request(serviceID) { allowed in
@@ -1590,9 +1601,9 @@ struct AssistantPage: View {
                     self.apply(.checkDeferred)
                     return
                 }
-                self.performCheck(forced: forced, serviceID: serviceID)
+                self.performCheck(forced: forced, serviceID: serviceID, userInitiated: true)
             }
-            if !explained { performCheck(forced: forced, serviceID: serviceID) }
+            if !explained { performCheck(forced: forced, serviceID: serviceID, userInitiated: true) }
             return
         }
         if let decision = credentialAccess?.decision,
@@ -1600,15 +1611,21 @@ struct AssistantPage: View {
             apply(.checkDeferred)
             return
         }
-        performCheck(forced: forced, serviceID: serviceID)
+        performCheck(forced: forced, serviceID: serviceID, userInitiated: false)
     }
 
-    private func performCheck(forced: Bool, serviceID: String) {
+    /// Asks the service whether it answers.
+    ///
+    /// The request is passive unless the person pressed Check: a check the page
+    /// runs on its own never sends a stored key that is unbound or bound to
+    /// another address, and never binds one.
+    private func performCheck(forced: Bool, serviceID: String, userInitiated: Bool) {
         checkObserver?()
         let settings = config.assistant.chat
         let service = AssistantConnectionCache.serviceKey(settings)
         let cache = AssistantConnectionCache.shared
         let needsKey = row.requiresKey
+        let purpose: CredentialEndpointBinding.Purpose = userInitiated ? .active : .passive
         checkTask = Task { @MainActor in
             if !forced, let fresh = await cache.result(for: service, now: Date()) {
                 connection = fresh.state
@@ -1616,7 +1633,9 @@ struct AssistantPage: View {
                 return
             }
             apply(.checkStarted)
-            let key = needsKey ? await AssistantCredentials.resolvedKey(for: serviceID, cache: credentialCache) : nil
+            let key = needsKey
+                ? await authorizedKey(for: serviceID, settings: settings, purpose: purpose)
+                : nil
             guard !Task.isCancelled else { return }
             let result = await AssistantConnectionVerifier.verify(
                 settings: settings,
@@ -1682,7 +1701,19 @@ struct AssistantPage: View {
         note = nil
         focusedField = nil
         defer { connecting = false }
-        if let message = await onSetKey(secret, service.id) {
+        // A key that belongs to the vendor's other plan moves the address to
+        // that plan, and says so: a request sent to the wrong host of a vendor
+        // that runs two of them is refused for a reason no one would guess. The
+        // key is bound to the address it will be used at, which is that one.
+        let moved = AssistantProviderCatalogue.movedPlan(
+            forStoredKey: secret,
+            settings: config.assistant.chat,
+            row: service
+        )
+        var effective = config.assistant.chat
+        if let moved { effective.baseURL = moved.baseURL?.absoluteString }
+        let endpoint = try? AssistantProviderCatalogue.requestBaseURL(settings: effective)
+        if let message = await onSetKey(secret, service.id, endpoint) {
             note = KeyNote(detail: message, tone: .bad)
             focusedField = .apiKey
             return
@@ -1693,14 +1724,7 @@ struct AssistantPage: View {
             AssistantStoredKeysCache.keys = updated
         }
         keyField = ""
-        // A key that belongs to the vendor's other plan moves the address to
-        // that plan, and says so: a request sent to the wrong host of a vendor
-        // that runs two of them is refused for a reason no one would guess.
-        if let moved = AssistantProviderCatalogue.movedPlan(
-            forStoredKey: secret,
-            settings: config.assistant.chat,
-            row: service
-        ) {
+        if let moved {
             config.assistant.chat.baseURL = moved.baseURL?.absoluteString
             note = KeyNote(detail: "Using the \(moved.title) address.", tone: .neutral)
         } else {
@@ -1816,13 +1840,49 @@ struct AssistantPage: View {
         performLoadModels()
     }
 
+    /// The stored key of an assistant provider, when the binding allows it for
+    /// the address the settings name.
+    ///
+    /// A passive request (the page appearing, the model list, the automatic
+    /// check) never binds and never sends a key that is unbound or bound
+    /// elsewhere. A request the person pressed is active: it may bind the
+    /// service's own address silently, and asks before a custom one.
+    ///
+    /// - Parameters:
+    ///   - providerID: the assistant provider id.
+    ///   - settings: the chat settings, which name the address.
+    ///   - purpose: whether the person asked for this request.
+    /// - Returns: the key, or `nil` when none may be sent.
+    private func authorizedKey(
+        for providerID: String,
+        settings: AssistantSettings,
+        purpose: CredentialEndpointBinding.Purpose
+    ) async -> String? {
+        // The read is the caller's and happens off the actor; the binding
+        // decides afterwards whether the key may go to this address.
+        _ = await credentialCache.resolveFound(providerID)
+        guard let endpoint = try? AssistantProviderCatalogue.requestBaseURL(settings: settings) else {
+            return nil
+        }
+        let decision = await CredentialEndpointFlow.authorize(
+            providerID: providerID,
+            endpoint: endpoint,
+            purpose: purpose,
+            control: purpose == .active ? credentialEndpoint : nil,
+            credentials: credentialCache,
+            bundle: credentialBundle
+        )
+        guard case .allowed(let key) = decision else { return nil }
+        return key
+    }
+
     private func performLoadModels() {
         catalogState = .loading
         let settings = config.assistant.chat
         let service = row
         modelsTask = Task { @MainActor in
             let key = service.requiresKey
-                ? await AssistantCredentials.resolvedKey(for: service.id, cache: credentialCache)
+                ? await authorizedKey(for: service.id, settings: settings, purpose: .passive)
                 : nil
             let result: (models: [DiscoveredModel], succeeded: Bool, complete: Bool)
             if let modelFetch {

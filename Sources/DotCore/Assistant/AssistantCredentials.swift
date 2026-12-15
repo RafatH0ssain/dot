@@ -9,9 +9,10 @@ import Foundation
 ///
 /// The split is the one the rest of the app keeps. "Is there a key?" is
 /// answered from the item's attributes and never decrypts
-/// (``hasKey(for:)``); the key itself is read through ``CredentialCache``, once
-/// per session, off the caller's actor, and registered as a secret the moment
-/// it is read.
+/// (``hasKey(for:)``); the key itself is handed out only by
+/// ``authorize(for:endpoint:purpose:cache:bundle:)``, which asks
+/// ``CredentialEndpointBinding`` whether it may go to the address the request
+/// names.
 public enum AssistantCredentials {
     /// Whether a chat provider has a key, without decrypting the item.
     public static func hasKey(for providerID: String) -> Bool {
@@ -23,40 +24,34 @@ public enum AssistantCredentials {
         CredentialStore.hasKeys(for: providerIDs)
     }
 
-    /// The key of a chat provider, resolved once per session.
+    /// Whether the stored key of a chat provider may go to an address.
     ///
-    /// This decrypts on the first call. The main actor must not be the caller;
-    /// use ``resolvedKey(for:cache:within:)`` from anything that draws.
-    public static func key(for providerID: String, cache: CredentialCache = .shared) -> String? {
-        cache.key(for: providerID)
-    }
-
-    /// The key only if this session already resolved it, without decrypting.
-    public static func cachedKey(
-        for providerID: String,
-        cache: CredentialCache = .shared
-    ) -> String? {
-        cache.resolvedKey(for: providerID)
-    }
-
-    /// Reads the key off the caller's actor, with a deadline.
-    ///
-    /// A decrypting Keychain read blocks its thread and, on a re-signed build,
-    /// can wait for an answer on screen. The read therefore happens on a global
-    /// utility queue and the caller gets the key or `nil` at the deadline
-    /// instead of waiting for it.
+    /// The key is the one ``CredentialCache`` already resolved: this never
+    /// decrypts, so a caller awaits ``CredentialCache/resolved(for:)`` off the
+    /// main actor before asking when the key has not been read yet.
     ///
     /// - Parameters:
-    ///   - providerID: the provider id.
+    ///   - providerID: the chat provider id.
+    ///   - endpoint: the address the request will be sent to.
+    ///   - purpose: whether a person asked for this request.
     ///   - cache: the session cache every read goes through.
-    ///   - timeout: how long the caller is willing to wait.
-    /// - Returns: the key, or `nil` when there is none or the read did not
-    ///   finish in time.
-    public static func resolvedKey(
+    ///   - bundle: the Keychain item that holds the bindings.
+    /// - Returns: what may be done with the key. Only
+    ///   ``CredentialEndpointBinding/Authorization/allowed(_:)`` carries it.
+    public static func authorize(
         for providerID: String,
-        cache: CredentialCache = .shared
-    ) async -> String? {
-        await cache.resolved(for: providerID)
+        endpoint: URL,
+        purpose: CredentialEndpointBinding.Purpose,
+        cache: CredentialCache = .shared,
+        bundle: CredentialBundleStore = .shared
+    ) -> CredentialEndpointBinding.Authorization {
+        CredentialEndpointBinding.authorize(
+            providerID: providerID,
+            endpoint: endpoint,
+            purpose: purpose,
+            credentials: cache,
+            bundle: bundle
+        )
     }
 
     /// Stores a key, registers it as a secret, and updates the cache.
@@ -64,15 +59,22 @@ public enum AssistantCredentials {
     /// - Parameters:
     ///   - key: the secret. It is written to the Keychain and nowhere else.
     ///   - providerID: the provider id.
+    ///   - endpoint: the address the provider sends to now. When one is given,
+    ///     the origin is bound beside the key in the same Keychain write.
     ///   - cache: the session cache, so the next request does not decrypt.
     /// - Throws: ``CredentialError`` when the Keychain refuses the write.
     public static func store(
         _ key: String,
         for providerID: String,
+        endpoint: URL? = nil,
         cache: CredentialCache = .shared
     ) async throws {
         let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await CredentialStore.write(trimmed, providerID: providerID)
+        if let endpoint {
+            try await CredentialStore.write(trimmed, providerID: providerID, endpoint: endpoint)
+        } else {
+            try await CredentialStore.write(trimmed, providerID: providerID)
+        }
         Log.shared.registerSecret(trimmed)
         cache.store(trimmed, for: providerID)
     }

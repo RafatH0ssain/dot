@@ -93,7 +93,7 @@ final class VisualizerStillSwatchTests: XCTestCase {
                 providers: MenuBuilder.providerRows(config: store.config) { _ in false },
                 tab: 3,
                 onChange: {},
-                onSetAPIKey: { _, _ in nil },
+                onSetAPIKey: { _, _, _ in nil },
                 onChangeShortcut: {}
             )
             let host = NSHostingView(rootView: AnyView(view.environment(\.settingsHeadless, true)))
@@ -202,7 +202,7 @@ final class VisualizerStillSwatchTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: store.config) { _ in false },
             tab: 3,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {}
         )
         let host = NSHostingView(rootView: AnyView(view.environment(\.settingsHeadless, true)))

@@ -32,6 +32,12 @@ struct AssistantRewriteProviderFactory: RewriteProviderFactory {
     let configuration: () -> AssistantConfiguration
     /// The one explanation a user action may owe before a key read.
     let accessRequest: @MainActor (String, @escaping @MainActor (Bool) -> Void) -> Bool
+    /// The confirmation a key bound to another address owes before a rewrite
+    /// sends it. Without one a mismatch is treated as not checked.
+    let endpointControl: CredentialEndpointControl?
+    /// Where the key bindings live. Tests pass an in-memory store so they
+    /// never read the login Keychain.
+    let bundle: CredentialBundleStore
 
     init(
         credentials: CredentialCache,
@@ -39,11 +45,15 @@ struct AssistantRewriteProviderFactory: RewriteProviderFactory {
         accessRequest: @escaping @MainActor (String, @escaping @MainActor (Bool) -> Void) -> Bool = { _, completion in
             completion(true)
             return true
-        }
+        },
+        endpointControl: CredentialEndpointControl? = nil,
+        bundle: CredentialBundleStore = .shared
     ) {
         self.credentials = credentials
         self.configuration = configuration
         self.accessRequest = accessRequest
+        self.endpointControl = endpointControl
+        self.bundle = bundle
     }
 
     var assistant: AssistantConfiguration { configuration() }
@@ -76,7 +86,27 @@ struct AssistantRewriteProviderFactory: RewriteProviderFactory {
                 if !consumed { continuation.resume(returning: true) }
             }
             guard resolved else { throw RewriteAccessDeferredError.deferred }
-            key = await AssistantCredentials.resolvedKey(for: providerID, cache: credentials)
+            _ = await credentials.resolveFound(providerID)
+            // A rewrite is a user action, so the key is asked for actively: an
+            // unbound key binds to the service's own address without a question
+            // and a key bound elsewhere asks once. Not Now sends nothing and
+            // goes back to the offer.
+            let endpoint = try AssistantProviderCatalogue.requestBaseURL(settings: chat)
+            guard let endpoint else {
+                throw ProviderError.unavailable("Add the address of the \(row.name) endpoint.")
+            }
+            let decision = await CredentialEndpointFlow.authorize(
+                providerID: providerID,
+                endpoint: endpoint,
+                purpose: .active,
+                control: endpointControl,
+                credentials: credentials,
+                bundle: bundle
+            )
+            guard case .allowed(let allowed) = decision else {
+                throw RewriteAccessDeferredError.deferred
+            }
+            key = allowed
         } else {
             key = nil
         }

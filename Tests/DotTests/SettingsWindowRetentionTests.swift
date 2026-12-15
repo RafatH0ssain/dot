@@ -527,7 +527,7 @@ final class SettingsWindowRetentionTests: XCTestCase {
             providers: providers,
             tab: tab,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             onClose: onClose,
             selectionBinding: selection,

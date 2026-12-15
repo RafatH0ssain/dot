@@ -161,6 +161,8 @@ public final class CredentialCache: @unchecked Sendable {
     /// The store behind the default reader.
     private let bundle: CredentialBundleStore?
     private let recorder: CredentialReadRecorder?
+    /// The cache another cache answers from, for a view that never reads.
+    private let source: CredentialCache?
 #if DEBUG
     /// A test hook that runs after admission and before the flight is joined.
     var afterAdmissionForTesting: (@Sendable (String) async -> Void)? {
@@ -198,6 +200,29 @@ public final class CredentialCache: @unchecked Sendable {
         self.logsReads = logsReads
         self.bundle = bundle
         self.recorder = recorder
+        self.source = nil
+    }
+
+    /// A view of another cache that answers only from keys it has resolved.
+    ///
+    /// Building a provider is synchronous and often happens on the main actor.
+    /// It must never be the call that reads the Keychain, so a caller that may
+    /// not wait hands this view instead: every question about a key is answered
+    /// from what the other cache already holds, and no call starts a read of
+    /// its own.
+    ///
+    /// - Parameter cache: the cache that owns the reads.
+    /// - Returns: a cache that only looks at what `cache` holds in memory.
+    public static func memoryOnly(of cache: CredentialCache) -> CredentialCache {
+        CredentialCache(source: cache)
+    }
+
+    private init(source: CredentialCache) {
+        self.reader = { _ in .missing }
+        self.logsReads = false
+        self.bundle = nil
+        self.recorder = nil
+        self.source = source
     }
 
     /// The key of a provider.
@@ -209,6 +234,7 @@ public final class CredentialCache: @unchecked Sendable {
     /// - Parameter providerID: the provider id, e.g. `openai`.
     /// - Returns: the key, or `nil` when the provider has none.
     public func key(for providerID: String) -> String? {
+        if let source { return source.resolvedKey(for: providerID) }
         lock.lock()
         if resolved.contains(providerID) {
             let cached = values[providerID]
@@ -350,6 +376,7 @@ public final class CredentialCache: @unchecked Sendable {
     /// - Parameter providerID: the provider id.
     /// - Returns: the key, or `nil` when it has not been resolved yet.
     public func resolvedKey(for providerID: String) -> String? {
+        if let source { return source.resolvedKey(for: providerID) }
         lock.lock()
         defer { lock.unlock() }
         guard resolved.contains(providerID) else { return nil }
@@ -360,9 +387,43 @@ public final class CredentialCache: @unchecked Sendable {
     ///
     /// - Parameter providerID: the provider id.
     public func isResolved(_ providerID: String) -> Bool {
+        if let source { return source.isResolved(providerID) }
         lock.lock()
         defer { lock.unlock() }
         return resolved.contains(providerID)
+    }
+
+    /// Whether a key for this provider is in memory.
+    ///
+    /// Answers the one question a rebuild decision needs (did a key turn up)
+    /// without handing the key to the caller.
+    ///
+    /// - Parameter providerID: the provider id.
+    /// - Returns: whether a resolved key is held for the provider.
+    public func hasResolvedKey(for providerID: String) -> Bool {
+        if let source { return source.hasResolvedKey(for: providerID) }
+        lock.lock()
+        defer { lock.unlock() }
+        guard resolved.contains(providerID), let value = values[providerID] else { return false }
+        return !value.isEmpty
+    }
+
+    /// Whether the resolved key of a provider is exactly this text.
+    ///
+    /// A read that has not finished, or failed, has no answer: `nil` keeps the
+    /// comparison three-valued. A provider resolved to no key answers `false`,
+    /// because the text is definitely not the stored key.
+    ///
+    /// - Parameters:
+    ///   - text: the key as the person typed it.
+    ///   - providerID: the provider id.
+    /// - Returns: whether the two are the same, or `nil` when no answer is known.
+    public func resolvedKeyMatches(_ text: String, for providerID: String) -> Bool? {
+        if let source { return source.resolvedKeyMatches(text, for: providerID) }
+        lock.lock()
+        defer { lock.unlock() }
+        guard resolved.contains(providerID) else { return nil }
+        return values[providerID] == text
     }
 
     /// Whether the last read of a provider's key failed.
@@ -375,6 +436,7 @@ public final class CredentialCache: @unchecked Sendable {
     /// - Parameter providerID: the provider id.
     /// - Returns: whether the last completed read failed.
     public func readFailed(_ providerID: String) -> Bool {
+        if let source { return source.readFailed(providerID) }
         lock.lock()
         defer { lock.unlock() }
         return failures.contains(providerID)
@@ -482,6 +544,7 @@ public final class CredentialCache: @unchecked Sendable {
     /// therefore wait for the real answer. Callers that arrive while a read is
     /// running await the same task instead of starting a second decryption.
     public func resolved(for providerID: String) async -> String? {
+        if let source { return source.resolvedKey(for: providerID) }
         let admission = self.admission(for: providerID)
         if admission.known { return admission.key }
         let generation = admission.generation
@@ -540,6 +603,19 @@ public final class CredentialCache: @unchecked Sendable {
         // The commit already checked the generation; a stale task must also
         // hand its caller no answer.
         return self.generation(for: providerID) == generation ? key : nil
+    }
+
+    /// Resolves a key off the caller's actor and reports whether one was found.
+    ///
+    /// The key itself is not handed back: a caller that will send one asks
+    /// ``CredentialEndpointBinding/authorize(providerID:endpoint:purpose:credentials:bundle:)``
+    /// after this returns.
+    ///
+    /// - Parameter providerID: the provider id.
+    /// - Returns: whether a key was resolved.
+    public func resolveFound(_ providerID: String) async -> Bool {
+        let key = await resolved(for: providerID)
+        return key != nil
     }
 
     /// Lets an explicit action try a read the person denied.
@@ -757,7 +833,7 @@ public enum CredentialFirstUse {
             await onResolved()
             return true
         }
-        let found = await cache.resolved(for: providerID) != nil
+        let found = await cache.resolveFound(providerID)
         await onResolved()
         return found
     }
@@ -784,7 +860,7 @@ public enum CredentialFirstUse {
         buildGeneration: UInt64? = nil
     ) -> Bool {
         guard providerAvailable else { return true }
-        if providerBuiltWithoutKey, cache.resolvedKey(for: providerID) != nil { return true }
+        if providerBuiltWithoutKey, cache.hasResolvedKey(for: providerID) { return true }
         if let buildGeneration, buildGeneration != cache.generation(for: providerID) { return true }
         return false
     }

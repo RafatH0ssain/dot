@@ -416,6 +416,28 @@ extension AssistantProviderCatalogue {
         return row.defaultBaseURL
     }
 
+    /// The address the next request of a chat provider is sent to.
+    ///
+    /// The route a discovered model names is used when it is one the row
+    /// trusts, exactly as ``makeProvider(settings:apiKey:session:temperature:forRewrite:)``
+    /// uses it; otherwise the typed address or the row's own. A caller that
+    /// decides whether a stored key may be sent asks this question, so the
+    /// origin it names is the address the request really goes to.
+    ///
+    /// - Parameter settings: the chat settings, which name the service, any
+    ///   typed address and the discovered model.
+    /// - Returns: the address, or `nil` when none is known.
+    /// - Throws: ``EndpointPolicy/Rejection`` when the address is refused.
+    public static func requestBaseURL(settings: AssistantSettings) throws -> URL? {
+        let settings = settings.sanitized()
+        if let route = discoveredRoute(settings: settings, discovered: settings.discoveredModel) {
+            if let rejection = EndpointPolicy.validate(route.baseURL) { throw rejection }
+            return route.baseURL
+        }
+        let row = row(for: settings.resolvedProviderID)
+        return try resolvedBaseURL(settings: settings, row: row)
+    }
+
     /// The model id a provider is asked for.
     public static func model(for settings: AssistantSettings) -> String {
         settings.resolvedModel(using: row(for: settings.resolvedProviderID).defaultModels)
