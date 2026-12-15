@@ -212,11 +212,11 @@ final class AboutCompanionAboveLatticeTests: XCTestCase {
     // MARK: Reference frames
 
     /// Writes the frames the before and after runs are compared on, and the
-    /// PNGs the fix is judged by, when `DOT_ABOUT_COMPANION_DIR` names a
+    /// PNGs the fix is judged by, when `DOT_ABOUT_AWAY_FRAMES` names a
     /// directory; otherwise it is skipped.
     func testWriteTheCompanionAboveLatticeFrames() throws {
-        guard let path = ProcessInfo.processInfo.environment["DOT_ABOUT_COMPANION_DIR"] else {
-            throw XCTSkip("set DOT_ABOUT_COMPANION_DIR to write the frames")
+        guard let path = ProcessInfo.processInfo.environment["DOT_ABOUT_AWAY_FRAMES"] else {
+            throw XCTSkip("set DOT_ABOUT_AWAY_FRAMES to write the frames")
         }
         FontFixture.register()
         let directory = URL(fileURLWithPath: path, isDirectory: true)
@@ -255,12 +255,12 @@ final class AboutCompanionAboveLatticeTests: XCTestCase {
     }
 
     /// Compares the current frames against the ones an unfixed build wrote when
-    /// `DOT_ABOUT_COMPANION_REFERENCE` names that build's directory: the parked
+    /// `DOT_ABOUT_AWAY_REFERENCE` names that build's directory: the parked
     /// and Reduce Motion frames are byte-identical, and so are the title's glyph
     /// pixels under the dot, where no lattice dot lies beneath them.
     func testTheFramesMatchTheUnfixedBuild() throws {
-        guard let path = ProcessInfo.processInfo.environment["DOT_ABOUT_COMPANION_REFERENCE"] else {
-            throw XCTSkip("set DOT_ABOUT_COMPANION_REFERENCE to compare against an unfixed build")
+        guard let path = ProcessInfo.processInfo.environment["DOT_ABOUT_AWAY_REFERENCE"] else {
+            throw XCTSkip("set DOT_ABOUT_AWAY_REFERENCE to compare against an unfixed build")
         }
         FontFixture.register()
         let directory = URL(fileURLWithPath: path, isDirectory: true)
