@@ -30,11 +30,16 @@ final class ConfigSetAsideTests: XCTestCase {
 
     override func tearDownWithError() throws {
         // A test that made the folder read-only restores it first: neither the
-        // folder nor anything in it can be removed otherwise.
+        // folder nor anything in it can be removed otherwise. A file a test
+        // made unreadable is restored too, before the folder goes.
         try? FileManager.default.setAttributes(
             [.posixPermissions: NSNumber(value: 0o700)],
             ofItemAtPath: directory.path
         )
+        var information = stat()
+        if lstat(url.path, &information) == 0, information.st_mode & S_IFMT == S_IFREG {
+            _ = chmod(url.path, 0o600)
+        }
         try? FileManager.default.removeItem(at: directory)
     }
 
@@ -120,6 +125,51 @@ final class ConfigSetAsideTests: XCTestCase {
             FileManager.default.fileExists(atPath: moved.url.appendingPathComponent("kept.txt").path),
             "the save reached into the set-aside folder"
         )
+    }
+
+    // MARK: - A file that cannot be opened
+
+    /// A file that cannot be opened is neither moved aside nor replaced.
+    ///
+    /// Any error from `open` other than "no such file" is a failure to look,
+    /// not a verdict on the bytes: too many open files, an I/O error or a mode
+    /// that keeps this account out may pass, and the file may be perfectly
+    /// good. So the file stays where it is, the defaults apply for this run,
+    /// and every save is refused. A mode 000 file is the stand-in: nothing can
+    /// open it, and what is behind it is a valid configuration.
+    func testAConfigThatCannotBeOpenedIsLeftInPlaceAndRefusesEverySave() throws {
+        try XCTSkipIf(geteuid() == 0, "a root account opens a mode 000 file, so open does not fail")
+        let original = Data(#"{"provider": "groq"}"#.utf8)
+        try original.write(to: url)
+        XCTAssertEqual(chmod(url.path, 0o000), 0)
+
+        XCTAssertEqual(DotConfig.load(from: url, log: log), .default, "a file that could not be opened was loaded")
+
+        XCTAssertEqual(
+            try setAsideFiles().count,
+            0,
+            "a file that could not be opened was moved aside"
+        )
+        let lines = try logLines("config.unreadable")
+        XCTAssertEqual(lines.count, 1, "expected one config.unreadable line, found \(lines)")
+        let line = try XCTUnwrap(lines.first)
+        XCTAssertEqual(line["reason"] as? String, "open_failed")
+        XCTAssertEqual(line["errno"] as? Int, Int(EACCES), "the line does not name the errno")
+        XCTAssertEqual(line["path"] as? String, url.path)
+        XCTAssertFalse(try logText().contains("groq"), "the log line carries the file's contents")
+
+        XCTAssertThrowsError(try DotConfig.default.save(to: url)) { error in
+            XCTAssertEqual(
+                error as? ConfigError,
+                ConfigError.fileLeftInPlace(url.path),
+                "the save was not refused by the configuration: \(error)"
+            )
+        }
+        XCTAssertEqual(SecureFile.permissions(of: url), 0o000, "the unreadable file's mode was changed")
+
+        // Readable again only to compare the bytes it kept.
+        XCTAssertEqual(chmod(url.path, 0o600), 0)
+        XCTAssertEqual(try Data(contentsOf: url), original, "the configuration file was replaced")
     }
 
     // MARK: - A move that fails
@@ -230,11 +280,16 @@ final class ConfigSetAsideTests: XCTestCase {
         return try String(contentsOf: logURL, encoding: .utf8)
     }
 
-    /// The first line of the log whose event is `event`.
-    private func logLine(_ event: String) throws -> [String: Any]? {
+    /// Every line of the log whose event is `event`.
+    private func logLines(_ event: String) throws -> [[String: Any]] {
         try logText()
             .split(separator: "\n")
             .compactMap { try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any] }
-            .first { $0["event"] as? String == event }
+            .filter { $0["event"] as? String == event }
+    }
+
+    /// The first line of the log whose event is `event`.
+    private func logLine(_ event: String) throws -> [String: Any]? {
+        try logLines(event).first
     }
 }

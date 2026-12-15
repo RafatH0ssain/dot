@@ -685,7 +685,10 @@ public struct DotConfig: Codable, Sendable, Equatable {
     /// is refused, for its size, for not being a regular file or for not
     /// decoding, is first moved aside, unchanged, by ``ConfigFile``: the
     /// defaults the next save writes must never land on a file this launch
-    /// could not read.
+    /// could not read. A file that cannot even be opened, examined or read is
+    /// not moved aside, since the failure may pass and the file may be good:
+    /// its path is closed to this run's saves instead, and the next launch
+    /// tries the file again.
     ///
     /// Decoding is pure: it knows nothing about the Keychain and nothing about
     /// which providers can be built, so a file that names a retired provider
@@ -709,8 +712,10 @@ public struct DotConfig: Codable, Sendable, Equatable {
     ///   correction runs before the first save, so this refusal only fires on a
     ///   bug.
     ///   ``ConfigError/fileLeftInPlace(_:)`` when the launch could not read the
-    ///   file at `url` and could not move it aside: that file is the person's
-    ///   and this run must not write over it, so every save is refused instead.
+    ///   file at `url` and left it where it is, because the move aside failed
+    ///   or because the file could not be opened, examined or read: that file
+    ///   is the person's and this run must not write over it, so every save is
+    ///   refused instead.
     /// The file is written `0600` in a folder that is `0700`: the endpoint of
     /// every configured service is in it, and so is the microphone book.
     public func save(to url: URL = defaultURL()) throws {
@@ -731,8 +736,9 @@ public struct DotConfig: Codable, Sendable, Equatable {
 public enum ConfigError: Error, Equatable, LocalizedError {
     /// The selected provider id is not one Dot ships.
     case retiredProvider(String)
-    /// The configuration file could not be read and could not be moved aside,
-    /// so this run must not write over it.
+    /// The configuration file could not be read and was left where it is: the
+    /// move aside failed, or the file could not be opened, examined or read.
+    /// This run must not write over it.
     case fileLeftInPlace(String)
 
     public var errorDescription: String? {
