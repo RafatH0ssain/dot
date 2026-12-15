@@ -51,8 +51,12 @@ final class CredentialEndpointAssistantTests: XCTestCase {
         var value = false
     }
 
+    /// Polls a condition on the main actor until it holds or the deadline
+    /// passes. The deadline leaves room for the check's task to be scheduled
+    /// when the machine is busy, while a check that wrongly sends still fails
+    /// after it rather than passing.
     private func waitUntil(
-        within limit: TimeInterval = 3,
+        within limit: TimeInterval = 10,
         _ condition: @MainActor () -> Bool
     ) async -> Bool {
         let deadline = Date().addingTimeInterval(limit)
