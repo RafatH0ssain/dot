@@ -47,9 +47,6 @@ DotTests.HUDEmergenceTests/testTheRestedCardsAreThePixelsTheCardAlwaysDrew
 DotTests.HUDMainThreadReplayProbeTests/testColdAndWarmTakeTransitions
 DotTests.HUDMainThreadReplayProbeTests/testMainThreadStretchesAcrossVisualizerTextAndRaster
 DotTests.HUDMotionPolishTests/testTheArcIsCapturedFromTheRunLoop
-# Needs a 1x display (the three-pixel residue is the appearance's on a 1x
-# screen); it skips on a Retina Mac, so local full-suite runs see it skip.
-DotTests.HUDRailWheelTests/testTheCorrectionRestoresAThreePixelResidueOnAOneXDisplay
 DotTests.HUDRewriteEditRenderTests/testFinishedVersionRendersWithASelection
 DotTests.HUDRewriteEditRenderTests/testStreamingVersionRendersWithoutASelection
 DotTests.HUDStopPathMeasurementTests/testStreamFrameCost
