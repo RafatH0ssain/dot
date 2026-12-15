@@ -2993,6 +2993,60 @@ final class HUD {
         )
     }
 
+    /// Keeps the rail on the position the person gave it while the card arrives.
+    ///
+    /// Each frame of the card's appearance reaches the rail as a frame
+    /// transform, and AppKit answers it by re-deriving the clip's bounds: the
+    /// offset it leaves is a rounding of the scaled geometry, and the next
+    /// frame's transform is answered from the bounds that one left. The residue
+    /// is therefore the sum of every frame's rounding, and it grows with the
+    /// number of frames the arrival is drawn over. An idle display draws it in a
+    /// handful of frames and the sum stays inside the window the opening
+    /// correction reads the residue in; a machine delivering more frames of the
+    /// same arrival sums to several points, past that window, and the correction
+    /// then reads the residue as a position somebody chose and leaves it. Writing
+    /// the position back every tick wipes each frame's rounding before the next
+    /// frame's transform arrives, so what the appearance can leave at rest is one
+    /// frame's, which is inside the window on every display.
+    ///
+    /// What is written is the position the person last gave the rail, not zero,
+    /// and it is a position the rail itself held, so it is inside the document's
+    /// travel already. The rail scrolls sideways only, so the vertical travel is
+    /// zero and the origin is written flat. A write the card is following as the
+    /// person's reveal is already the clip's origin, so a reveal's steps are left
+    /// alone.
+    ///
+    /// Only the window's reach is written back. A clip further than that from
+    /// the position is a position of its own and is left where it is, the same
+    /// way ``railOpeningOrigin(origin:intended:window:scrollRange:)`` leaves it:
+    /// a reveal that landed before the card read the row is one, and a gesture
+    /// the record has not taken yet is another.
+    ///
+    /// The write is not marked as the card's own, so what it leaves is read the
+    /// way every other write is. The row is SwiftUI's, and a write to its clip
+    /// can make the row put its own position back on it in the same turn: a
+    /// reveal that the row runs while the card arrives applies that way. Marking
+    /// this write would drop the row's answer as the card's, the record would
+    /// keep the position the card wrote, and the next tick would put the rail
+    /// back there, undoing the reveal.
+    ///
+    /// - Parameter rail: the card's rail.
+    private func keepTheRailOnItsIntendedOrigin(_ rail: NSScrollView) {
+        guard !railPositionRestored, !debugAppearanceAtRest else { return }
+        let clip = rail.contentView
+        let origin = CGPoint(x: railIntendedOrigin.x, y: 0)
+        let clipOrigin = clip.bounds.origin
+        guard clipOrigin != origin,
+              !Self.railWriteIsPersons(
+                  origin: clipOrigin,
+                  intended: origin,
+                  window: Self.railResidueWindow(for: rail)
+              )
+        else { return }
+        clip.scroll(to: origin)
+        rail.reflectScrolledClipView(clip)
+    }
+
     /// Puts the style rail back on the position the person gave it once the card has arrived.
     ///
     /// SwiftUI hands the card's appearance scale and offset to the scroll view
@@ -3000,7 +3054,10 @@ final class HUD {
     /// re-deriving the rail's clip bounds: the clip is left a couple of points
     /// inside its content, a residue that depends on the frames the appearance
     /// happened to take. Nothing else writes it back, so the card restores it
-    /// itself once per appearance.
+    /// itself once per appearance. The residue is the sum of every frame's
+    /// rounding, so it is also written back on every tick of the arrival, which
+    /// is what keeps it inside the window this correction reads it in: see
+    /// ``keepTheRailOnItsIntendedOrigin(_:)``.
     ///
     /// What it restores is the position the person last wrote, not zero. Every
     /// way of reaching a position is the person's, whether it is the wheel, the
@@ -3013,6 +3070,7 @@ final class HUD {
         guard let rail = cardRail() else { return }
         observeTheRailsOrigin(of: rail)
         trackTheRailsOriginToRest(rail, now: now)
+        keepTheRailOnItsIntendedOrigin(rail)
         guard !railPositionRestored, !debugHoldTheOpeningCorrection, debugAppearanceAtRest else { return }
         // The rail's frame changes while the card's own size springs to the
         // layer's height, and a correction made during that would be answered by

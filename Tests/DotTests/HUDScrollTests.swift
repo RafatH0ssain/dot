@@ -411,6 +411,70 @@ final class HUDScrollTests: XCTestCase {
         )
     }
 
+    /// The rail rests on its first style however many frames its arrival takes.
+    ///
+    /// The card's appearance reaches the rail's scroll view as a frame
+    /// transform, and AppKit answers each frame of it by re-deriving the clip's
+    /// bounds: the clip is left a rounding of the scaled geometry, and it stays
+    /// in the clip. A card that arrives over a few frames leaves one rounding;
+    /// one that arrives over many leaves the sum of them, which reaches several
+    /// points and so passes the window the opening correction reads the residue
+    /// in. The rail rested at 4.0 points on the CI runner, whose display draws
+    /// the arrival in about forty frames, while an idle 2x display draws it in a
+    /// handful and rests inside a point.
+    ///
+    /// The number of frames is a property of the machine delivering them, so
+    /// the arrival is driven here by hand: the appearance clock is held and
+    /// stepped by a millisecond per run-loop turn, which is one rendered frame
+    /// each, and the rail is read once the card has come to rest.
+    func testTheStyleRailRestsOnItsFirstStyleHoweverManyFramesTheArrivalTakes() throws {
+        try WindowCapture.requireFullMotion()
+        let card = overflowingCard()
+        let hud = HUD(offscreen: true)
+        hud.dwell = 60
+        hud.debugHoldAppearance(true)
+        hud.showTranscript(text: card.original, delivery: .copied, elapsed: "0:04")
+        hud.setRewrite(card)
+        hud.debugPointer(inside: true)
+        defer {
+            hud.debugHoldAppearance(false)
+            hud.hide()
+            spin(for: 0.4)
+        }
+
+        let rail = try XCTUnwrap(waitForRail(hud), "the card's style rail was not found")
+        let clip = rail.contentView
+        // One frame of the arrival per run-loop turn, so every step's transform
+        // is answered by AppKit before the next one is asked for. 0.24 s of the
+        // HUD's own clock is inside the entrance, where the appearance moves on
+        // every frame.
+        for _ in 0 ..< 240 {
+            hud.debugAdvanceAppearance(by: 0.001)
+            RunLoop.main.run(mode: .default, before: Date().addingTimeInterval(0.004))
+            hud.debugRootView.layoutSubtreeIfNeeded()
+        }
+        XCTAssertFalse(
+            hud.debugAppearanceAtRest,
+            "the card arrived while its clock was held, so those frames did not meet its appearance"
+        )
+        hud.debugHoldAppearance(false)
+
+        XCTAssertTrue(
+            waitForRailToRest(hud, rail),
+            "the card's appearance never came to rest, so the rail's resting position is unknown"
+        )
+        XCTAssertTrue(
+            waitForTheOpeningCorrection(hud),
+            "the card's opening correction was never decided, so the rail's resting position is unknown"
+        )
+        XCTAssertEqual(
+            clip.bounds.origin.x,
+            0,
+            accuracy: 0.5,
+            "the rail rested away from its first style after an arrival of many frames"
+        )
+    }
+
     /// A wheel of one device pixel is the person's, and the card keeps it.
     ///
     /// The card corrects the residue its appearance leaves in the rail's clip.
