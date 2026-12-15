@@ -284,8 +284,24 @@ final class AboutMotionStore {
         Log.shared.info("about.motion", fields)
     }
 
-    /// Whether the plate needs display frames now.
-    var wantsTicks: Bool { attached && presented && !paused }
+    /// Whether a row icon's story is playing or settling. The icons draw from
+    /// the shared tick rather than a clock of their own, so a story holds the
+    /// frame demand while its parts move and gives it back the moment the
+    /// last icon is home.
+    @ObservationIgnored private(set) var iconDemand = false
+
+    /// Whether the plate needs display frames now: the plate's own clock is
+    /// running, or an icon story is moving.
+    var wantsTicks: Bool { attached && presented && (!paused || iconDemand) }
+
+    /// An icon's phase changed. The stories hold the frame demand through the
+    /// ticker's owner token below, so a story keeps the ticker running even
+    /// while the plate's own clock is parked, and lets it stop when it ends.
+    func setIconDemand(_ wants: Bool) {
+        guard iconDemand != wants else { return }
+        iconDemand = wants
+        syncTickDemand()
+    }
 
     /// `owner` takes the frame demand callback, replacing any earlier
     /// owner's. The ticker starts itself when the store already wants ticks.
@@ -305,10 +321,17 @@ final class AboutMotionStore {
 
     /// The plate's view reports whether it is on screen. `reason` names why a
     /// presented stretch ended and is what the visit's log line carries.
+    ///
+    /// A plate nobody can see draws nothing: every row icon stops and goes to
+    /// rest with it, and its story is not resumed when the page is shown
+    /// again.
     func setPresented(_ value: Bool, reason: AboutVisitEnd = .detached) {
         guard presented != value else { return }
         presented = value
-        if !value { endVisit(reason: reason) }
+        if !value {
+            stopAllIcons()
+            endVisit(reason: reason)
+        }
         syncTickDemand()
     }
 

@@ -1554,6 +1554,7 @@ struct AboutPage: View {
         return AnyView(AboutRowIconLeaf(
             icon: icon,
             state: context.sample == nil && context.clock == nil ? context.store?.iconState(index) : nil,
+            store: context.sample == nil && context.clock == nil ? context.store : nil,
             now: context.frameNow,
             probe: context.probe
         ))

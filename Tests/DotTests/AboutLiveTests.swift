@@ -1430,6 +1430,213 @@ final class AboutLiveTests: XCTestCase {
         _ = live
     }
 
+    // MARK: Icon stories on the plate's shared tick
+
+    /// An off-screen window AppKit reports as visible, so the plate inside it
+    /// is presented and its own ticker runs, as in the Settings window.
+    private final class VisibleWindow: OffscreenWindow {
+        override var occlusionState: NSWindow.OcclusionState { .visible }
+    }
+
+    private struct TickingLive {
+        let hosting: NSHostingView<AnyView>
+        let window: VisibleWindow
+        let probe: AboutLiveProbe
+    }
+
+    /// Runs the main loop until `condition` holds, or `seconds` pass.
+    @discardableResult
+    private func wait(until condition: () -> Bool, seconds: Double = 3) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        while !condition(), Date() < deadline {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+        }
+        return condition()
+    }
+
+    /// The plate's ticker inside a view tree.
+    private func plateTicker(in view: NSView?) -> AboutPlateTicker? {
+        guard let view else { return nil }
+        if let plate = view as? AboutPlateClickView { return plate.ticker }
+        for sub in view.subviews {
+            if let found = plateTicker(in: sub) { return found }
+        }
+        return nil
+    }
+
+    /// The page on the production clock and wake timers, in an off-screen
+    /// window the plate reads as presented, so its own ticker — not an
+    /// injected one — delivers the shared tick. The entrance is suppressed
+    /// through its cooldown branch, so the only thing that can move on the
+    /// page is a row icon, and the plate's own clock parks.
+    private func makeTickingLive() throws -> TickingLive {
+        AboutEntranceGate.lastStartedAt = AboutTimebase.now()
+        let probe = AboutLiveProbe()
+        let page = AboutPage(version: "1.0", build: "1", updateCheck: { .upToDate }, probe: probe)
+        let hosting = NSHostingView(rootView: AnyView(
+            DotPageScrollContainer(content: page.padding(.horizontal, 28).frame(maxWidth: .infinity, alignment: .leading))
+                .frame(width: 820, height: 600)
+        ))
+        hosting.frame = NSRect(x: 0, y: 0, width: 820, height: 600)
+        let window = VisibleWindow(size: CGSize(width: 820, height: 600))
+        window.contentView = hosting
+        // The window is on screen before the page builds its plate, as the
+        // Settings window is when it opens: a plate built while its window is
+        // still ordered out reports itself unseen and reads no order note.
+        window.orderFrontRegardless()
+        let attached = wait(until: { probe.store != nil && probe.windowPresent == true })
+        let store = try XCTUnwrap(probe.store, "no store")
+        let presented = wait(until: { store.presented }, seconds: 2)
+        XCTAssertTrue(
+            attached && presented,
+            "the page never presented the plate: attached \(attached) presented \(store.presented) visible \(window.isVisible) screen \(window.screen != nil) occlusion \(window.occlusionState.contains(.visible))")
+        XCTAssertTrue(wait(until: { store.paused }), "the idle plate never parked")
+        XCTAssertTrue(wait(until: { store.paused }), "the idle plate never parked")
+        return TickingLive(hosting: hosting, window: window, probe: probe)
+    }
+
+    /// A story's frames come from the plate's shared tick, so they are counted
+    /// in the visit's statistics like every other frame the plate draws. The
+    /// plate is parked while the story runs: the story is what holds the
+    /// frame demand.
+    func testAnIconStorysFramesAreCountedInTheVisitStatistics() throws {
+        let live = try makeTickingLive()
+        defer { live.window.close() }
+        let store = try XCTUnwrap(live.probe.store)
+        let icon = try XCTUnwrap(store.iconState(0))
+        XCTAssertTrue(store.paused, "the plate was not parked before the hover")
+        XCTAssertEqual(store.visit.frames, 0, "the parked plate drew frames")
+
+        live.probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(wait(until: { icon.drawingParts }, seconds: 2), "the dwell did not start the story")
+        let before = store.tick
+        XCTAssertTrue(wait(until: { store.tick > before }, seconds: 1), "the story did not tick")
+        // A stretch's first frame only opens it; every frame after that is
+        // counted, and the two counts rise together.
+        let frames = store.visit.frames
+        let ticks = store.tick
+        let samples = live.probe.iconSamples
+        XCTAssertTrue(wait(until: { store.visit.frames >= frames + 10 }, seconds: 1), "the story drew no frames")
+        print("ICON-TICK frames \(store.visit.frames - frames) ticks \(store.tick - ticks) samples \(live.probe.iconSamples - samples) demand \(store.iconDemand) paused \(store.paused)")
+        XCTAssertEqual(store.tick - ticks, store.visit.frames - frames, "a story frame was not counted in the visit")
+        XCTAssertGreaterThan(store.tick - ticks, 5, "the story's frames did not reach the shared tick")
+        XCTAssertGreaterThan(live.probe.iconSamples, samples + 3, "the icon leaf did not draw from the shared tick")
+        XCTAssertTrue(store.iconDemand, "the story did not hold the frame demand")
+        XCTAssertTrue(store.paused, "the plate itself was not parked during the story")
+    }
+
+    /// The story holds the frame demand while its parts move and gives it back
+    /// when the last icon is home: the store reads as wanting nothing, the
+    /// ticker stops, and nothing ticks until something else moves.
+    func testTheIconStoriesReleaseTheFrameDemandWhenTheStoryEnds() throws {
+        let live = try makeTickingLive()
+        defer { live.window.close() }
+        let store = try XCTUnwrap(live.probe.store)
+        let icon = try XCTUnwrap(store.iconState(0))
+        let ticker = try XCTUnwrap(plateTicker(in: live.hosting), "the plate has no ticker")
+        XCTAssertFalse(ticker.isRunning, "the parked plate's ticker is running before any story")
+
+        live.probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(wait(until: { icon.drawingParts }, seconds: 2), "the dwell did not start the story")
+        XCTAssertTrue(wait(until: { store.tick > 0 }, seconds: 1), "the story did not tick")
+        XCTAssertTrue(store.iconDemand, "the story did not hold the frame demand")
+        XCTAssertTrue(store.wantsTicks, "the store did not want ticks for the story")
+        XCTAssertTrue(ticker.isRunning, "the story did not run the plate's ticker")
+
+        XCTAssertTrue(
+            wait(until: { !icon.drawingParts }, seconds: icon.timeline.duration / 1000 + 1.5),
+            "the story did not come home")
+        XCTAssertFalse(store.iconDemand, "the store kept the icons' frame demand after the story")
+        XCTAssertFalse(store.wantsTicks, "the store still wants ticks with no story and no plate motion")
+        XCTAssertTrue(wait(until: { !ticker.isRunning }, seconds: 0.5), "the ticker kept running after the story ended")
+        let ticks = store.tick
+        let frames = store.visit.frames
+        pump(40)
+        XCTAssertEqual(store.tick, ticks, "the tick kept coming after the story ended")
+        XCTAssertEqual(store.visit.frames, frames, "the visit counted frames after the story ended")
+        XCTAssertEqual(icon.timeline.pose(at: AboutTimebase.now()), .rest, "the icon did not come home")
+    }
+
+    /// With Reduce Motion on, a hovered icon claims no frame demand at all:
+    /// the parked plate stays parked, draws no frame and never starts the
+    /// ticker. Turning Reduce Motion on during a story gives the demand back.
+    func testReduceMotionClaimsNoIconFrameDemand() throws {
+        let live = try makeTickingLive()
+        defer { live.window.close() }
+        let store = try XCTUnwrap(live.probe.store)
+        let icon = try XCTUnwrap(store.iconState(0))
+        let ticker = try XCTUnwrap(plateTicker(in: live.hosting), "the plate has no ticker")
+
+        store.setReduceMotion(true)
+        live.probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        // Past the dwell, and long enough for a story to have shown frames.
+        pump(60)
+        XCTAssertFalse(store.iconDemand, "Reduce Motion let the icons claim the frame demand")
+        XCTAssertFalse(icon.drawingParts, "Reduce Motion drew moving parts")
+        XCTAssertFalse(store.wantsTicks, "Reduce Motion left the store wanting ticks")
+        XCTAssertEqual(store.tick, 0, "Reduce Motion let the plate tick")
+        XCTAssertEqual(store.visit.frames, 0, "Reduce Motion let the visit count frames")
+        XCTAssertFalse(ticker.isRunning, "Reduce Motion started the ticker")
+
+        // With Reduce Motion off the story holds the demand again, and turning
+        // it on mid-story lets the demand go.
+        store.setReduceMotion(false)
+        live.probe.hoverRow?(0, .ended)
+        pump()
+        live.probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(wait(until: { icon.drawingParts }, seconds: 2), "the story did not start with Reduce Motion off")
+        XCTAssertTrue(wait(until: { store.iconDemand }, seconds: 0.5), "the story did not hold the frame demand")
+        store.setReduceMotion(true)
+        XCTAssertFalse(icon.drawingParts, "the icon kept moving once Reduce Motion was on")
+        XCTAssertFalse(store.iconDemand, "Reduce Motion kept the icons' frame demand")
+        XCTAssertFalse(store.wantsTicks, "the store kept wanting ticks after Reduce Motion")
+        XCTAssertTrue(wait(until: { !ticker.isRunning }, seconds: 0.5), "the ticker kept running after Reduce Motion")
+    }
+
+    /// A hidden plate's stories stop: setPresented(false) ends every story and
+    /// puts the icons at rest, and once the window is ordered out no icon leaf
+    /// is evaluated and no tick arrives. Showing the page again shows the
+    /// icons at rest: nothing replays.
+    func testAHiddenPlateStopsTheIconStories() throws {
+        let live = try makeTickingLive()
+        defer { live.window.close() }
+        let store = try XCTUnwrap(live.probe.store)
+        let icon = try XCTUnwrap(store.iconState(0))
+
+        live.probe.hoverRow?(0, .active(CGPoint(x: 10, y: 10)))
+        XCTAssertTrue(wait(until: { icon.drawingParts }, seconds: 2), "the dwell did not start the story")
+        XCTAssertTrue(
+            wait(until: { store.tick > 0 && live.probe.iconSamples > 0 }, seconds: 1),
+            "the story did not tick")
+
+        // The page goes away: its icons stop and go to rest with it.
+        store.setPresented(false, reason: .orderedOut)
+        live.window.orderOut(nil)
+        XCTAssertFalse(icon.drawingParts, "the hidden page kept drawing the story")
+        XCTAssertFalse(store.iconDemand, "the hidden page kept the icons' frame demand")
+        let samples = live.probe.iconSamples
+        let ticks = store.tick
+        // The story would have had most of a second left to run.
+        pump(120)
+        print("ICON-HIDDEN samples \(live.probe.iconSamples - samples) ticks \(store.tick - ticks)")
+        XCTAssertEqual(live.probe.iconSamples, samples, "the icon leaf was evaluated after the page was hidden")
+        XCTAssertEqual(store.tick, ticks, "the plate ticked after the page was hidden")
+        XCTAssertEqual(icon.timeline.pose(at: AboutTimebase.now()), .rest, "the hidden icon was not at rest")
+
+        // Showing the page again shows the icons at rest: nothing replays.
+        live.window.orderFrontRegardless()
+        if !wait(until: { store.presented }, seconds: 0.3) {
+            // An off-screen window's occlusion note is what tells the plate it
+            // is visible again; post it as AppKit does when a window returns.
+            NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: live.window)
+            XCTAssertTrue(wait(until: { store.presented }, seconds: 2), "the page did not come back")
+        }
+        pump(40)
+        XCTAssertEqual(live.probe.iconSamples, samples, "showing the page replayed a story")
+        XCTAssertEqual(store.tick, ticks, "showing the page restarted the plate")
+        XCTAssertFalse(icon.drawingParts, "the shown page drew moving parts")
+    }
+
     /// Parked, the disc has no leaf in the tree: a ripple animates the plate
     /// while the companion samples nothing. Once the disc leaves, its leaf
     /// ticks with the plate; once it parks again, it is gone.

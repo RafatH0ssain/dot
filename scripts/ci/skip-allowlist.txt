@@ -92,13 +92,13 @@ DotTests.MatrixRenderTests/testTheHighlightStartsAboveHalfHeatAndStaysInsideTheD
 DotTests.WaveInkTests/testContrastThresholds
 DotTests.WaveInkTests/testRenderedBlackSpeechIsTheStop
 
-# The row icons' parts are fitted to the macOS 27 SF Symbols glyphs, which
-# the hosted macOS 26 runners draw differently; the fit reference skips there.
-DotTests.AboutRowIconTests/testTheAssembledPartsCoverTheSymbol
-
 # Writes the row icons' story contact sheets and 60 fps clips for review;
 # skipped unless DOT_ICON_STORY_DIR names a directory.
 DotTests.AboutRowIconStoryEvidenceTests/testTheStoriesRenderToSheetsAndClips
+
+# The row icons' parts are fitted to the macOS 27 SF Symbols glyphs, which
+# the hosted macOS 26 runners draw differently; the fit reference skips there.
+DotTests.AboutRowIconTests/testTheAssembledPartsCoverTheSymbol
 
 # Need a Metal device (Core Animation's CARenderer composites, or a CAMetalLayer's
 # drawable size). They skip on a runner without a usable one (presenterTestDevice).

@@ -980,6 +980,7 @@ extension AboutMotionStore {
 
     private func apply(_ timeline: AboutIconTimeline, to state: AboutIconState, at time: Double) {
         state.set(timeline, at: time)
+        setIconDemand(iconStates.contains { $0.drawingParts })
         if let token = state.token {
             iconScheduler.cancel(token)
             state.token = nil
@@ -1003,13 +1004,20 @@ extension AboutMotionStore {
 /// when a play starts or ends: the symbols draw differently from one macOS to
 /// the next, and the parts are fitted to one of them. The leaf's size is that
 /// system's symbol box, fixed, so the row places it the same way everywhere.
-/// The leaf observes only its own icon's `drawingParts`,
-/// which flips twice per play; at rest it draws one static canvas, and it
-/// ticks inside its own `TimelineView` only while the parts move. A hover, a
-/// move or a frame of the play never evaluates the row or the page.
+///
+/// The leaf has no frame source of its own. It observes its own icon's
+/// `drawingParts`, which flips twice per play, and while the parts move it
+/// reads the plate's shared tick, so a story is drawn by the same display
+/// frame as every other leaf and its frames go through the visit's
+/// statistics. The store holds the frame demand for the story while it runs,
+/// so the ticker runs even with the plate parked, and the ticker stops when
+/// the story is over, the page is hidden or the app is detached. At rest the
+/// leaf reads nothing per frame; a hover, a move or a frame of the play never
+/// evaluates the row or the page.
 struct AboutRowIconLeaf: View {
     let icon: AboutRowIcon
     let state: AboutIconState?
+    var store: AboutMotionStore?
     let now: @MainActor @Sendable () -> Double
     var probe: AboutLiveProbe?
 
@@ -1018,10 +1026,9 @@ struct AboutRowIconLeaf: View {
         Self.slot(icon)
             .overlay(alignment: .topLeading) {
                 if drawing, let state {
-                    TimelineView(.animation) { _ in
-                        parts(state.timeline.pose(at: now()))
-                    }
-                    .padding(-icon.canvasMargin)
+                    let _ = store?.tick
+                    parts(state.timeline.pose(at: now()))
+                        .padding(-icon.canvasMargin)
                 } else {
                     Self.parts(icon, pose: .rest)
                         .padding(-icon.canvasMargin)
