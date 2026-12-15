@@ -99,6 +99,13 @@ final class HUDFrameStatistics: @unchecked Sendable {
         }
     }
 
+    /// Starts the next canvas gap afresh, when the visualizer's own thread
+    /// takes the card over and the canvas, hidden under its frames, stops
+    /// drawing: the time it is hidden is not a gap between two frames seen.
+    func resetCanvasCadence() {
+        lock.withLock { lastCanvasTimestamp = nil }
+    }
+
     /// Records one completed Canvas draw pass and its gap from the previous draw.
     func recordCanvasDraw(now: CFTimeInterval, durationMS: Double) {
         lock.withLock {
