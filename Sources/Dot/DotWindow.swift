@@ -12,6 +12,14 @@ private final class OffscreenDotWindow: NSWindow {
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
         frameRect
     }
+
+    /// An off-screen window is on no display, so the window server never
+    /// reports it visible, and it cannot be covered by another window either.
+    /// While it is ordered in, a view that asks whether it is on screen gets
+    /// the answer for a window nobody can see: it is not occluded.
+    override var occlusionState: NSWindow.OcclusionState {
+        isVisible ? .visible : []
+    }
 }
 
 /// The shared light window: transparent title bar, native traffic lights,
