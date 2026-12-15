@@ -377,8 +377,17 @@ final class AboutPlateClickView: NSView {
     }
 
     func reportPresence() {
+        // A page rebuilt in the make-before-dismantle order is bound before
+        // the old one is dismantled. When the new page's ticker has already
+        // claimed the frame demand, the presentation, the screen's rate and
+        // the ticker's source are the new page's to report: the old view's
+        // last report must not withdraw the visible plate's presentation,
+        // change the rate logged for it or restart its own ticker.
+        guard let store,
+              store.tickDemandOwner == nil || store.tickDemandOwner == ticker.demandOwner
+        else { return }
         if let screen = window?.screen {
-            store?.displayHz = Double(screen.maximumFramesPerSecond)
+            store.displayHz = Double(screen.maximumFramesPerSecond)
         }
         let reason = unseenReason
         // A timer fallback must give way to the link of a screen the window
@@ -389,7 +398,7 @@ final class AboutPlateClickView: NSView {
         if reason == nil {
             ticker.restartForScreenIfNeeded()
         }
-        store?.setPresented(reason == nil, reason: reason ?? .detached)
+        store.setPresented(reason == nil, reason: reason ?? .detached)
     }
 
     override func viewDidMoveToWindow() {

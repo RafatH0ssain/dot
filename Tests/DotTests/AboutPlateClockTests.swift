@@ -11,12 +11,20 @@ import XCTest
 /// counts stalls, and its frame cost stays inside the budget.
 @MainActor
 final class AboutPlateClockTests: XCTestCase {
-    /// An off-screen window whose occlusion the test sets.
+    /// An off-screen window whose occlusion and screen the test sets.
     private final class OcclusionWindow: OffscreenWindow {
         var occlusion: NSWindow.OcclusionState = .visible {
             didSet { NotificationCenter.default.post(name: NSWindow.didChangeOcclusionStateNotification, object: self) }
         }
+        var screenOverride: NSScreen?
         override var occlusionState: NSWindow.OcclusionState { occlusion }
+        override var screen: NSScreen? { screenOverride ?? super.screen }
+    }
+
+    /// A screen at a rate no real display reports, so a report that writes a
+    /// real screen's rate cannot pass for the rate the test set.
+    private final class TestScreen: NSScreen {
+        override var maximumFramesPerSecond: Int { 241 }
     }
 
     private struct Host {
@@ -38,6 +46,38 @@ final class AboutPlateClockTests: XCTestCase {
             RunLoop.current.run(until: Date().addingTimeInterval(0.005))
         }
         return condition()
+    }
+
+    /// Runs the main loop until `condition` holds, or `seconds` pass, keeping
+    /// a ring alive on the plate on every pass.
+    ///
+    /// The pause loop unparks on a task the main actor runs when the run loop
+    /// yields, and it unpauses only while the clock is unsettled. A ring lives
+    /// 1.4 s, so a pass the machine holds for longer than that expires the
+    /// ring armed before it, and the loop parks the clock at rest. The ring is
+    /// therefore re-armed after every pass as well as before the first, and
+    /// once the deadline passes the ring just armed still gets one more pass
+    /// to reach the clock. The deadline is generous so only a real failure
+    /// exhausts it.
+    @discardableResult
+    private func waitTicking(
+        in store: AboutMotionStore,
+        seconds: Double = 10,
+        until condition: () -> Bool
+    ) -> Bool {
+        let deadline = Date().addingTimeInterval(seconds)
+        keepMoving(store)
+        while !condition() {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+            if condition() { return true }
+            keepMoving(store)
+            if Date() >= deadline {
+                // The ring just armed gets one more pass to reach the clock.
+                RunLoop.current.run(until: Date().addingTimeInterval(0.005))
+                return condition()
+            }
+        }
+        return true
     }
 
     private func makeHost(now: (@MainActor @Sendable () -> Double)? = nil) throws -> Host {
@@ -64,9 +104,10 @@ final class AboutPlateClockTests: XCTestCase {
     }
 
     /// Keeps a ring alive on the plate so the clock always has something to
-    /// draw while the test watches it.
+    /// draw while the test watches it. The ring is stamped with the store's
+    /// own clock, so a store driven by a test clock sees it as current.
     private func keepMoving(_ store: AboutMotionStore) {
-        store.emitRipple(at: CGPoint(x: 200, y: 60), at: AboutTimebase.now())
+        store.emitRipple(at: CGPoint(x: 200, y: 60), at: store.now())
     }
 
     /// Ticks the shared clock delivers over `seconds`, refreshing a ring
@@ -360,6 +401,43 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertEqual(stats.longestGapMS, 1000.0 / 120 + 32, accuracy: 1e-6)
     }
 
+    /// A 25.2 ms interval on a 60 Hz clock is over one and a half frames of the
+    /// median the visit delivered, and is counted: a gap that lands in the
+    /// same histogram bin as the threshold is not dropped.
+    func testAFrameJustOverOneAndAHalfFramesAtSixtyHertzIsCounted() {
+        var stats = AboutVisitStatistics(displayHz: 60)
+        var time = 0.0
+        for frame in 0..<120 {
+            stats.tick(at: time)
+            // Three frames arrive 8.53 ms late: a 25.2 ms interval.
+            time += 1000.0 / 60 + (frame == 20 || frame == 60 || frame == 100 ? 8.5333 : 0)
+        }
+        let halfBin = AboutVisitStatistics.intervalBinWidthMS / 2
+        XCTAssertEqual(stats.frames, 119)
+        XCTAssertEqual(stats.frameIntervalMS, 1000.0 / 60, accuracy: halfBin, "the median is not the 60 Hz frame")
+        XCTAssertEqual(stats.longestGapMS, 25.2, accuracy: 0.001)
+        XCTAssertEqual(stats.gapsOverOneAndAHalfFrames, 3, "the 25.2 ms gaps were dropped")
+    }
+
+    /// A clock slower than the histogram's last bin still counts the gaps over
+    /// one and a half frames of its median: a 250 ms clock reports its stalls
+    /// instead of none.
+    func testASlowClockCountsTheGapsOverOneAndAHalfFrames() {
+        var stats = AboutVisitStatistics(displayHz: 60)
+        var time = 0.0
+        for frame in 0..<60 {
+            stats.tick(at: time)
+            // Two frames arrive 150 ms late: a 400 ms interval on a 250 ms clock.
+            time += frame == 20 || frame == 40 ? 400 : 250
+        }
+        XCTAssertEqual(stats.frames, 59)
+        XCTAssertEqual(stats.longestGapMS, 400, accuracy: 0.001)
+        // The median lands in the histogram's last bin, whose centre is the
+        // slowest median the histogram can report.
+        XCTAssertEqual(stats.frameIntervalMS, 199.75, accuracy: 0.001)
+        XCTAssertEqual(stats.gapsOverOneAndAHalfFrames, 2, "a slow clock reported no stalls")
+    }
+
     /// One log line per visit with every field, from the store's own frames.
     func testAVisitLogsOneLineWithItsStatistics() {
         let clock = TestClockBox()
@@ -523,12 +601,56 @@ final class AboutPlateClockTests: XCTestCase {
         // Make before dismantle: the page the new ticker belongs to binds it
         // before SwiftUI dismantles the old one.
         oldTicker.bind(nil)
-        store.emitRipple(at: CGPoint(x: 100, y: 60), at: AboutTimebase.now())
-        pump(0.1)
-        XCTAssertFalse(store.paused, "the ring did not wake the clock")
+        keepMoving(store)
+        XCTAssertTrue(
+            waitTicking(in: store, until: { !store.paused }),
+            "the ring did not wake the clock")
         store.setPresented(true)
-        let ticked = wait(until: { store.tick > 0 }, seconds: 2)
+        let ticked = waitTicking(in: store, until: { store.tick > 0 })
         XCTAssertTrue(ticked, "the new ticker did not deliver ticks after the old one released the demand")
+        XCTAssertTrue(newTicker.isRunning, "the new ticker is not the one running")
+        XCTAssertFalse(oldTicker.isRunning, "the dismantled ticker is still running")
+    }
+
+    /// The main actor can be held for longer than a ring lives, as the CI
+    /// runner held it for 1.3 s on the ticker handover: the pause loop's task
+    /// runs only when the main actor yields, and by then the ring that kept
+    /// the clock awake has expired. The plate is at rest then, and it must
+    /// start again as soon as something moves on it. The clock and the wake
+    /// scheduler are driven by hand so the ring's expiry lands before the
+    /// loop's task runs every time.
+    func testANewTickerTicksAfterTheMainActorWasHeldPastTheRingsLife() throws {
+        let clock = TestClockBox()
+        let scheduler = AboutDueScheduler()
+        scheduler.time = clock.time
+        let oldView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let newView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let store = AboutMotionStore(
+            now: { MainActor.assumeIsolated { clock.time } }, scheduler: scheduler)
+        let oldTicker = AboutPlateTicker(view: oldView)
+        let newTicker = AboutPlateTicker(view: newView)
+        defer {
+            oldTicker.stop()
+            newTicker.stop()
+            store.detach()
+        }
+        store.attach()
+        oldTicker.bind(store)
+        newTicker.bind(store)
+        oldTicker.bind(nil)
+        store.emitRipple(at: CGPoint(x: 100, y: 60), at: clock.time)
+        XCTAssertTrue(wait(until: { !store.paused }), "the ring did not wake the clock")
+        // The main actor does not yield for longer than the ring lives: the
+        // clock moves on to the wake the pause loop is waiting for without
+        // the loop's task running in between, so when the task runs the ring
+        // has expired and the clock is settled.
+        clock.time += AboutMotion.Matrix.rippleDuration + 100
+        scheduler.time = clock.time
+        scheduler.fireAll()
+        XCTAssertTrue(wait(until: { store.paused }), "the expired ring left the clock awake")
+        store.setPresented(true)
+        let ticked = waitTicking(in: store, until: { store.tick > 0 })
+        XCTAssertTrue(ticked, "the plate did not tick once the main actor was free")
         XCTAssertTrue(newTicker.isRunning, "the new ticker is not the one running")
         XCTAssertFalse(oldTicker.isRunning, "the dismantled ticker is still running")
     }
@@ -552,7 +674,7 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertTrue(store.presented, "the new page did not present the plate")
         store.emitRipple(at: CGPoint(x: 20, y: 20), at: AboutTimebase.now())
         XCTAssertTrue(
-            wait(until: { newView.ticker.isRunning }, seconds: 2),
+            waitTicking(in: store, seconds: 2, until: { newView.ticker.isRunning }),
             "the new page's ticker never started")
 
         // Make before dismantle: the old view is dismantled after the new one
@@ -567,6 +689,127 @@ final class AboutPlateClockTests: XCTestCase {
             pump(0.05)
         }
         XCTAssertGreaterThan(store.tick, before, "the plate stopped ticking after the old view was dismantled")
+    }
+
+    /// A view replaced in the make-before-dismantle order can still report its
+    /// presence after the new page has bound the same store and claimed its
+    /// ticker. The old view's report must not withdraw the visible page's
+    /// presentation once the new page owns the ticker.
+    func testAnOldViewReportingPresenceCannotWithdrawTheNewPagesPresentation() throws {
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        store.attach()
+        defer { store.detach() }
+        let oldView = AboutPlateClickView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        let oldWindow = OcclusionWindow(size: CGSize(width: 64, height: 64))
+        oldWindow.contentView = oldView
+        oldWindow.orderFrontRegardless()
+        defer { oldWindow.close() }
+        oldView.bind(store)
+        XCTAssertTrue(store.presented, "the old page did not present the plate")
+
+        let newView = AboutPlateClickView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        let newWindow = OcclusionWindow(size: CGSize(width: 64, height: 64))
+        newWindow.contentView = newView
+        newWindow.orderFrontRegardless()
+        defer { newWindow.close() }
+        newView.bind(store)
+        XCTAssertTrue(store.presented, "the new page did not present the plate")
+
+        // A report from a view that no longer owns the demand is not the new
+        // page's to make, even while the old view's own window can still be
+        // seen: it must not change the rate logged for the page.
+        oldWindow.screenOverride = TestScreen()
+        store.displayHz = 137
+        oldView.reportPresence()
+        XCTAssertEqual(store.displayHz, 137, "the old view changed the new page's display rate")
+        XCTAssertTrue(store.presented, "the old view withdrew the new page's presentation")
+        oldWindow.screenOverride = nil
+
+        // The old page's window goes away before the old view is dismantled,
+        // and the old view reports that its plate can no longer be seen.
+        oldWindow.orderOut(nil)
+        oldView.reportPresence()
+        XCTAssertTrue(store.presented, "the old view withdrew the new page's presentation")
+    }
+
+    /// A ticker whose page is gone without the page dismantling it, as a
+    /// display link's strong target keeps one alive, must not withdraw the new
+    /// page's presentation or stop the ticker that owns the frame demand.
+    func testAnOrphanTickerLeavesTheNewPagesPresentationAndTickerAlone() throws {
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        store.attach()
+        defer { store.detach() }
+        let oldView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let newView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let oldTicker = AboutPlateTicker(view: oldView)
+        let newTicker = AboutPlateTicker(view: newView)
+        defer {
+            oldTicker.stop()
+            newTicker.stop()
+        }
+        // The page the old ticker belonged to is gone: its view reports the
+        // plate cannot be seen, and nothing ever bound the ticker to nil.
+        oldTicker.presence = { .detached }
+        oldTicker.bind(store)
+        // Make before dismantle: the new page binds the same store and takes
+        // the frame demand before the old ticker is dismantled.
+        newTicker.bind(store)
+        store.setPresented(true)
+        store.emitRipple(at: CGPoint(x: 100, y: 60), at: AboutTimebase.now())
+        XCTAssertTrue(
+            waitTicking(in: store, until: { newTicker.isRunning && store.tick > 0 }),
+            "the new page's plate never ticked")
+        // The orphan's link or timer is still alive: its next frame arrives.
+        let orphanFrames = oldTicker.deliveredFrames
+        oldTicker.start()
+        XCTAssertTrue(
+            wait(until: { oldTicker.deliveredFrames > orphanFrames }),
+            "the orphan ticker never delivered a frame")
+        XCTAssertTrue(store.presented, "the orphan ticker withdrew the new page's presentation")
+        XCTAssertTrue(newTicker.isRunning, "the orphan ticker stopped the new page's ticker")
+        XCTAssertFalse(oldTicker.isRunning, "a ticker that no longer owns the demand kept running")
+        let before = store.tick
+        XCTAssertTrue(
+            waitTicking(in: store, seconds: 1, until: { store.tick > before }),
+            "the plate stopped ticking after the orphan's frame")
+    }
+
+    /// A page rebuilt in the make-before-dismantle order runs its old ticker
+    /// and its new one side by side until SwiftUI dismantles the old one.
+    /// Only the ticker that owns the frame demand drives the shared clock, so
+    /// the rebuilt page counts each frame once in its visit.
+    func testARebuiltPageCountsEachFrameOnce() throws {
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        store.attach()
+        defer { store.detach() }
+        let oldView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let newView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let oldTicker = AboutPlateTicker(view: oldView)
+        let newTicker = AboutPlateTicker(view: newView)
+        defer {
+            oldTicker.stop()
+            newTicker.stop()
+        }
+        store.setPresented(true)
+        oldTicker.bind(store)
+        oldTicker.start()
+        // Make before dismantle: the new page's ticker takes the frame demand
+        // while the old one is still running.
+        newTicker.bind(store)
+        store.emitRipple(at: CGPoint(x: 100, y: 60), at: AboutTimebase.now())
+        XCTAssertTrue(
+            waitTicking(in: store, until: { newTicker.isRunning && store.tick > 0 }),
+            "the rebuilt page never ticked")
+        let visitBefore = store.visit.frames
+        let newBefore = newTicker.deliveredFrames
+        XCTAssertTrue(
+            waitTicking(in: store, until: { newTicker.deliveredFrames - newBefore > 10 }),
+            "the new ticker delivered no frames")
+        let counted = store.visit.frames - visitBefore
+        let delivered = newTicker.deliveredFrames - newBefore
+        XCTAssertEqual(
+            counted, delivered,
+            "the rebuilt page counted \(counted) visit frames for \(delivered) delivered")
     }
 
     /// A ticker with nothing to drive stops on its first frame, and so does a
