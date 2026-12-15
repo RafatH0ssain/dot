@@ -352,7 +352,9 @@ final class CredentialEndpointNoticeTests: XCTestCase {
         let answers = EndpointAnswerLog()
 
         let join = Task { @MainActor in
-            answers.values.append(await control.ask(first))
+            let answer = await control.ask(first)
+            answers.values.append(answer)
+            return answer
         }
         for _ in 0 ..< 100 where !control.hasPendingQuestion {
             await Task.yield()
@@ -361,31 +363,46 @@ final class CredentialEndpointNoticeTests: XCTestCase {
         XCTAssertEqual(probe.askCount, 1)
 
         let duplicate = Task { @MainActor in
-            answers.values.append(await control.ask(first))
+            let answer = await control.ask(first)
+            answers.values.append(answer)
+            return answer
         }
         for _ in 0 ..< 20 {
             await Task.yield()
         }
-        let refused = await control.ask(second)
-        XCTAssertFalse(refused, "a different question was answered while the first was pending")
+        let refusedAsk = Task { @MainActor in
+            await control.ask(second)
+        }
+        let refused = await AnswerDeadline.wait(for: refusedAsk)
+        XCTAssertEqual(
+            refused,
+            false,
+            "a different question was answered or a second alert stacked on the one on screen"
+        )
         XCTAssertEqual(probe.askCount, 1, "a second alert stacked on the one on screen")
         XCTAssertEqual(probe.questions.first?.newHosts, ["other.example"])
 
         probe.answer(true)
-        _ = await join.value
-        _ = await duplicate.value
+        let joined = await AnswerDeadline.wait(for: join)
+        XCTAssertEqual(joined, true, "the ask on screen never got the answer")
+        let duplicated = await AnswerDeadline.wait(for: duplicate)
+        XCTAssertEqual(duplicated, true, "the ask that joined never got the answer")
         XCTAssertEqual(answers.values, [true, true])
         XCTAssertFalse(control.hasPendingQuestion)
 
+        let beforeNext = probe.askCount
         let next = Task { @MainActor in
-            answers.values.append(await control.ask(second))
+            let answer = await control.ask(second)
+            answers.values.append(answer)
+            return answer
         }
-        for _ in 0 ..< 100 where probe.askCount < 2 {
+        for _ in 0 ..< 100 where probe.askCount == beforeNext {
             await Task.yield()
         }
         XCTAssertEqual(probe.askCount, 2, "the gate did not clear after the answer")
         probe.answer(false)
-        _ = await next.value
+        let nextAnswer = await AnswerDeadline.wait(for: next)
+        XCTAssertEqual(nextAnswer, false, "the next question never got its answer")
         XCTAssertEqual(answers.values, [true, true, false])
     }
 
@@ -455,6 +472,40 @@ final class CredentialEndpointProbe {
 @MainActor
 final class EndpointAnswerLog {
     var values: [Bool] = []
+}
+
+/// A clock deadline for a value a test task hands back.
+///
+/// A continuation that is never resumed hangs the whole test run, so an ask
+/// whose answer never arrives turns into `nil` after `seconds` and the test
+/// fails on its own assertion instead.
+@MainActor
+enum AnswerDeadline {
+    @MainActor
+    private final class Gate {
+        var settled = false
+    }
+
+    static func wait<T: Sendable>(
+        for task: Task<T, Never>,
+        within seconds: TimeInterval = 2
+    ) async -> T? {
+        let gate = Gate()
+        return await withCheckedContinuation { (continuation: CheckedContinuation<T?, Never>) in
+            Task { @MainActor in
+                let value = await task.value
+                guard !gate.settled else { return }
+                gate.settled = true
+                continuation.resume(returning: value)
+            }
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(Int(seconds * 1_000)))
+                guard !gate.settled else { return }
+                gate.settled = true
+                continuation.resume(returning: nil)
+            }
+        }
+    }
 }
 
 /// The steps the focus handover takes, written on the main actor.
