@@ -72,8 +72,8 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         clock: VisualizerPresenterClock = .timer(interval: 1.0 / 120),
         scale: @escaping @MainActor (NSView) -> CGFloat? = { _ in 2 },
         device: @escaping @Sendable () -> (any MTLDevice)? = { presenterTestDevice() },
-        fallbackDelay: TimeInterval = 0.35,
-        presentationDelay: TimeInterval = 1.0
+        fallbackDelay: TimeInterval? = nil,
+        presentationDelay: TimeInterval? = nil
     ) -> VisualizerPresenter.Environment {
         var environment = VisualizerPresenter.Environment()
         environment.clock = clock
@@ -83,8 +83,8 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         environment.delivery = collector.delivery
         environment.reportsPresentation = { presents.isOpen }
         environment.makeDevice = device
-        environment.fallbackDelay = fallbackDelay
-        environment.presentationDelay = presentationDelay
+        if let fallbackDelay { environment.fallbackDelay = fallbackDelay }
+        if let presentationDelay { environment.presentationDelay = presentationDelay }
         return environment
     }
 
@@ -481,6 +481,121 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         XCTAssertNil(hud.debugVisualizerPresenter)
         XCTAssertGreaterThanOrEqual(after.writtenSamples ?? -1, published.frame.writtenSamples ?? .max)
         XCTAssertFalse(after.history.isEmpty)
+    }
+
+    /// A handoff that never comes leaves the card on the take's meter as of
+    /// the held frame, not on the meter the card stopped feeding when the
+    /// thread took over. The meter's clock reads the tick that gave up, so
+    /// the next push advances by the time since that tick and writes the one
+    /// record tick a frame's time is worth, not the quarter second the frozen
+    /// meter would have written.
+    func testAHandBackTimeoutGoesOnFromTheTakeMeterAtTheTickThatGaveUp() throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: false)
+        let presenter = VisualizerPresenter(
+            reader: ScriptedVoice.liveReader,
+            environment: environment(collector: collector, presents: presents)
+        )
+        presenters.append(presenter)
+        presenter.warmUp()
+        let hud = makeRecordingHUD(presenter)
+        defer { hud.hide() }
+        hud.debugStopRenderLoop()
+        // The island draws and feeds its own meter while the thread's frames
+        // are not reported on screen.
+        for _ in 0..<4 {
+            hud.debugTick(now: CACurrentMediaTime())
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 120))
+        }
+        XCTAssertFalse(hud.debugPresenterShowing)
+        let frozen = try XCTUnwrap(
+            mirroredProperty(try XCTUnwrap(cardMeter(hud)).state, "lastUpdate", as: TimeInterval.self),
+            "the island never fed its own meter"
+        )
+        // The thread's frames are reported, and the thread takes the card
+        // over: the island stops feeding its own meter.
+        presents.isOpen = true
+        var takenOver = false
+        for _ in 0..<240 {
+            hud.debugTick(now: CACurrentMediaTime())
+            if hud.debugPresenterShowing {
+                takenOver = true
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertTrue(takenOver, "the thread's frames never took over")
+        // The thread ends, and the handoff it is owed never comes.
+        presenter.channel.requestExit()
+        XCTAssertTrue(
+            spinMainRunLoop(upTo: 2) { VisualizerPresenter.liveWorkerCount == workersAtStart },
+            "the thread did not end"
+        )
+        let held = try XCTUnwrap(presenter.channel.state.withLock { $0.publication })
+        hud.showTranscribing()
+        // The transcribing card presents again, which restarts the frame loop.
+        hud.debugStopRenderLoop()
+        XCTAssertTrue(hud.debugPresenterHandoffPending)
+        var gaveUpAt: CFTimeInterval?
+        let deadline = Date().addingTimeInterval(5)
+        while hud.debugPresenterHandoffPending, Date() < deadline {
+            let now = CACurrentMediaTime()
+            hud.debugTick(now: now)
+            if !hud.debugPresenterHandoffPending { gaveUpAt = now }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 120))
+        }
+        XCTAssertFalse(hud.debugPresenterHandoffPending, "the island never gave up on the take")
+        let now = try XCTUnwrap(gaveUpAt)
+        let meter = try XCTUnwrap(cardMeter(hud))
+        let restored = meter.state
+        let takeMeter = try XCTUnwrap(mirroredProperty(held, "meter", as: VoiceMeter.State.self))
+        XCTAssertEqual(restored.level, takeMeter.level)
+        XCTAssertEqual(restored.envelope, takeMeter.envelope)
+        XCTAssertEqual(restored.shape, takeMeter.shape)
+        XCTAssertEqual(restored.peak, takeMeter.peak)
+        XCTAssertEqual(restored.phase, takeMeter.phase)
+        XCTAssertEqual(restored.scrollPhase, takeMeter.scrollPhase)
+        XCTAssertEqual(restored.calibration, takeMeter.calibration)
+        XCTAssertEqual(restored.floorDBFS, takeMeter.floorDBFS)
+        XCTAssertEqual(restored.writtenSamples, takeMeter.writtenSamples)
+        XCTAssertEqual(meter.orderedHistory, held.frame.history)
+        var speechTops: [Double] = []
+        meter.copyOrderedSpeechTops(into: &speechTops)
+        XCTAssertEqual(speechTops, held.frame.speechTops)
+        XCTAssertEqual(
+            mirroredProperty(restored, "historyIndex", as: Int.self),
+            mirroredProperty(takeMeter, "historyIndex", as: Int.self)
+        )
+        XCTAssertEqual(
+            mirroredProperty(restored, "clock", as: Double.self),
+            mirroredProperty(takeMeter, "clock", as: Double.self)
+        )
+        XCTAssertEqual(
+            mirroredProperty(restored, "previousDBFS", as: Double.self),
+            mirroredProperty(takeMeter, "previousDBFS", as: Double.self)
+        )
+        XCTAssertEqual(
+            mirroredProperty(restored, "steadySeconds", as: TimeInterval.self),
+            mirroredProperty(takeMeter, "steadySeconds", as: TimeInterval.self)
+        )
+        // The meter's clock reads the tick that gave up, and the peak's hold
+        // moved with it, so the time the meter was not running is not counted
+        // against the hold.
+        let lastUpdate = try XCTUnwrap(mirroredProperty(restored, "lastUpdate", as: TimeInterval.self))
+        XCTAssertEqual(lastUpdate, now)
+        XCTAssertGreaterThan(lastUpdate, frozen)
+        let takeLastUpdate = try XCTUnwrap(mirroredProperty(takeMeter, "lastUpdate", as: TimeInterval.self))
+        let takeHold = try XCTUnwrap(mirroredProperty(takeMeter, "peakHoldUntil", as: TimeInterval.self))
+        let hold = try XCTUnwrap(mirroredProperty(restored, "peakHoldUntil", as: TimeInterval.self))
+        XCTAssertEqual(hold, takeHold + (now - takeLastUpdate))
+        // The next push advances by the time since the tick that gave up.
+        let written = restored.writtenSamples
+        meter.push(decibels: AudioLevel.decibels(0.25), now: now + 1.0 / 60)
+        XCTAssertEqual(
+            meter.writtenSamples,
+            written + 1,
+            "the next push wrote \(meter.writtenSamples - written) samples"
+        )
     }
 
     /// A thread that never started drew nothing and will not answer: the card

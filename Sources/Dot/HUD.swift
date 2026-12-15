@@ -230,7 +230,7 @@ final class HUD {
     ///
     /// When the thread's clock restarts and this thread goes back to drawing
     /// the take, its own meter, spectrum and reveal are still where they were
-    /// when the thread took the card. ``resyncOwnMeter(from:)`` puts them
+    /// when the thread took the card. ``resyncOwnMeter(from:now:)`` puts them
     /// where the thread's last published frame left the take, once per
     /// restart, before the first frame this thread draws again.
     private var presenterOwnMeterFrozen = false
@@ -240,8 +240,9 @@ final class HUD {
     /// when, on the media clock.
     private var presenterHandoffPending = false
     private var presenterHandoffRequestedAt: CFTimeInterval = 0
-    /// The last committed frame, held while the rest of its take is on its way.
-    private var presenterHeldFrame: VisualizerFrame?
+    /// The last committed publication, held while the rest of its take is on
+    /// its way: the frame the card settles on and the meter that drew it.
+    private var presenterHeldPublication: VisualizerPresenterPublication?
     /// The presenter the rest of the take comes from, kept even when the
     /// card lets that presenter go in the same moment.
     private var presenterHandoffSource: VisualizerPresenter?
@@ -2623,7 +2624,7 @@ final class HUD {
                 presenter.statistics.recordOverlap()
             }
         }
-        if !drivesVisualizer, collectPresenterHandoff() {
+        if !drivesVisualizer, collectPresenterHandoff(now: now) {
             drivesVisualizer = true
         }
 
@@ -3278,7 +3279,7 @@ final class HUD {
         visualizerPresenter?.statistics.finishTake()
         if !keepingHandoff {
             presenterHandoffPending = false
-            presenterHeldFrame = nil
+            presenterHeldPublication = nil
             presenterHandoffSource = nil
         }
     }
@@ -3288,7 +3289,7 @@ final class HUD {
     /// The last frame that was on screen is pushed to this thread's own layer
     /// in the same transaction that removes the thread's layer, and the card's
     /// values become that frame's. The meter, the spectrum and their rings
-    /// follow as soon as the thread wakes (``collectPresenterHandoff()``), and
+    /// follow as soon as the thread wakes (``collectPresenterHandoff(now:)``), and
     /// until they do this thread holds that frame: the shape the person saw
     /// last is the shape the card goes on from.
     ///
@@ -3303,15 +3304,15 @@ final class HUD {
     /// take would go on from there.
     ///
     /// This thread has not always ticked since the restart, though. When the
-    /// display has already reported a frame of the new clock, the frame the
-    /// thread hands back is the one on screen and the card takes it, whether
-    /// or not a tick has recorded that yet. When it has not, and this thread
-    /// had stopped feeding its own meter, the meter goes on from the thread's
-    /// newest frame: the card's meter and values are put there, and that
-    /// frame is pushed to this thread's layer, so the layer and the meter
-    /// agree before the next tick draws from them. Without that the take
-    /// would resume from the meter it stopped feeding when the thread took
-    /// the card, however long ago that was.
+    /// display has already reported a frame of the new clock, the card takes
+    /// the frame the thread hands back as that clock's, whether or not a tick
+    /// has recorded that yet. When it has not, and this thread had stopped
+    /// feeding its own meter, the meter goes on from the thread's newest
+    /// frame: the card's meter and values are put there, and that frame is
+    /// pushed to this thread's layer, so the layer and the meter agree before
+    /// the next tick draws from them. Without that the take would resume from
+    /// the meter it stopped feeding when the thread took the card, however
+    /// long ago that was.
     private func takeVisualizerBack(threadEnded: Bool = false) {
         guard presenterDrivesTake, let presenter = visualizerPresenter else { return }
         let reading = presenter.reading()
@@ -3327,6 +3328,8 @@ final class HUD {
         // The thread may have taken the card over since this thread last
         // ticked: the display reported a frame of the thread's current clock
         // and hid this thread's layer, so that clock's frame is the card's.
+        // takeBack() hands back the newest frame the clock committed, which
+        // may be a frame or two newer than the one the display last reported.
         if reading.isShowing, publication?.epoch == reading.epoch {
             takeShown = true
             shownEpoch = reading.epoch
@@ -3346,12 +3349,12 @@ final class HUD {
                     reduceMotion: reduceMotion
                 ))
             }
-            presenterHeldFrame = nil
+            presenterHeldPublication = nil
             presenterHandoffPending = false
             presenterHandoffSource = nil
             return
         }
-        presenterHeldFrame = publication?.frame
+        presenterHeldPublication = publication
         if let publication {
             let values = publication.values
             frameModel.level = values.level
@@ -3365,7 +3368,7 @@ final class HUD {
         // A thread that never started drew nothing and will not answer: the
         // card goes on from its own meter, which the take reset, at once.
         guard !(threadEnded && publication == nil) else {
-            presenterHeldFrame = nil
+            presenterHeldPublication = nil
             presenterHandoffPending = false
             presenterHandoffSource = nil
             return
@@ -3471,8 +3474,7 @@ final class HUD {
             orderedHistory: frame.history,
             orderedSpeechTops: frame.speechTops
         ) {
-            meter.restore(state)
-            meter.rebase(to: now)
+            restoreOwnMeter(state, now: now)
         }
         let values = publication.values
         if frameModel.level != values.level { frameModel.level = values.level }
@@ -3481,6 +3483,21 @@ final class HUD {
         if frameModel.phase != values.phase { frameModel.phase = values.phase }
         if frameModel.ceiling != values.ceiling { frameModel.ceiling = values.ceiling }
         if frameModel.speechTop != values.speechTop { frameModel.speechTop = values.speechTop }
+    }
+
+    /// Puts this thread's own meter at `state` and moves its clock to `now`.
+    ///
+    /// The state carries the moment it was last pushed, which may be well
+    /// behind this thread's clock, so the meter is rebased to `now`: the next
+    /// push then advances by the time since this frame instead of writing the
+    /// gap the meter was frozen as one frame of history.
+    ///
+    /// - Parameters:
+    ///   - state: the meter as the thread's publication left it.
+    ///   - now: the moment this thread takes the meter up, on the media clock.
+    private func restoreOwnMeter(_ state: VoiceMeter.State, now: CFTimeInterval) {
+        meter.restore(state)
+        meter.rebase(to: now)
     }
 
     /// How long this thread holds the last committed frame for the rest of a
@@ -3493,15 +3510,17 @@ final class HUD {
     /// again on every frame; it never goes on from its own meter, which is
     /// the one from before the take. A thread that has not answered within
     /// ``handoffTimeout`` has stopped: the process stops using it, and this
-    /// thread goes on from the held frame's rings.
+    /// thread goes on from the held frame's take, its meter and rings
+    /// restored from the publication that drew the frame.
     ///
+    /// - Parameter now: this frame's timestamp, on the media clock.
     /// - Returns: whether this thread should still hold the last frame.
-    private func collectPresenterHandoff() -> Bool {
+    private func collectPresenterHandoff(now: CFTimeInterval) -> Bool {
         guard presenterHandoffPending else { return false }
         if let handoff = presenterHandoffSource?.collectHandoff() {
-            adopt(handoff)
+            adopt(handoff, now: now)
             presenterHandoffPending = false
-            presenterHeldFrame = nil
+            presenterHeldPublication = nil
             presenterHandoffSource = nil
             return false
         }
@@ -3515,33 +3534,13 @@ final class HUD {
             "consecutive": .int(Self.noPresentationStreak),
             "sticky": .bool(true),
         ])
-        if let frame = presenterHeldFrame {
-            adoptRings(of: frame)
-        }
-        presenterHeldFrame = nil
+        resyncOwnMeter(from: presenterHeldPublication, now: now)
+        presenterHeldPublication = nil
         presenterHandoffSource?.shutdown()
         presenterHandoffSource = nil
         visualizerPresenter?.shutdown()
         visualizerPresenter = nil
         return false
-    }
-
-    /// Goes on from a frame's rings when the rest of its take never came: the
-    /// meter and the spectrum hold exactly the samples the frame drew, numbered
-    /// as it numbered them.
-    private func adoptRings(of frame: VisualizerFrame) {
-        let written = adoptRingsAndBuffers(of: frame)
-        var scalars = meter.scalars
-        scalars.writtenSamples = written
-        scalars.envelope = frame.level
-        scalars.phase = frame.phase
-        if let state = VoiceMeter.State(
-            scalars: scalars,
-            orderedHistory: frame.history,
-            orderedSpeechTops: frame.speechTops
-        ) {
-            meter.restore(state)
-        }
     }
 
     /// Puts the spectrum, the copied buffers and the card's rings where a frame
@@ -3566,8 +3565,8 @@ final class HUD {
         return written
     }
 
-    private func adopt(_ handoff: VisualizerHandoff) {
-        meter.restore(handoff.meter)
+    private func adopt(_ handoff: VisualizerHandoff, now: CFTimeInterval) {
+        restoreOwnMeter(handoff.meter, now: now)
         spectrum = handoff.spectrum
         reveal = handoff.reveal
         historyBuffer = handoff.historyBuffer
