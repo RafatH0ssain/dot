@@ -493,6 +493,27 @@ public final class VoiceMeter {
         lastUpdate = state.lastUpdate
     }
 
+    /// Moves the time of the last update to `now` without advancing the meter.
+    ///
+    /// A meter restored from another thread's state carries the moment that
+    /// thread last pushed, which may be well behind this thread's clock (the
+    /// thread stopped, the display slept). The next ``push(decibels:now:)``
+    /// would then see the whole gap as one frame and write up to a quarter
+    /// second of history at once. Rebasing moves that moment to `now`, so the
+    /// next push advances by the time since `now`, and moves the peak's hold
+    /// with it, so the hold the meter had left is not spent by the time the
+    /// meter was not running. The history clock, which counts sample periods,
+    /// does not move.
+    ///
+    /// - Parameter now: the current time, in seconds, on the clock the next
+    ///   push will be given.
+    public func rebase(to now: TimeInterval) {
+        if let lastUpdate {
+            peakHoldUntil += now - lastUpdate
+        }
+        lastUpdate = now
+    }
+
     /// Puts the meter back to zero.
     public func reset() {
         writtenSamples = 0

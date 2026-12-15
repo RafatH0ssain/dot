@@ -1003,12 +1003,28 @@ enum AboutVisitEnd: String, Sendable {
 /// The intervals are counted in a fixed histogram rather than kept as a list,
 /// so a visit of any length costs the same memory. The median is the centre
 /// of the bin that holds it, within half a bin of the delivered interval.
+/// The stalls are counted exactly against that median's threshold: an
+/// interval is compared with the threshold itself, not with a bin that may
+/// hold intervals on either side of it, and no interval is dropped however
+/// slow the clock.
 struct AboutVisitStatistics: Equatable, Sendable {
     /// The width of one histogram bin, in milliseconds.
     static let intervalBinWidthMS = 0.5
     /// The number of bins. An interval longer than
     /// `intervalBinWidthMS * intervalBinCount` is counted in the last bin.
     static let intervalBinCount = 400
+    /// The step the median interval is reported in, in milliseconds.
+    ///
+    /// The median is the centre of the bin that holds the middle interval, or
+    /// the mean of the centres of the two bins that hold the two middle
+    /// intervals, so it is always a whole number of these steps: the centre of
+    /// bin `i` is step `2i + 1`, and the mean of the centres of bins `i` and
+    /// `j` is step `i + j + 1`.
+    static let medianStepMS = intervalBinWidthMS / 2
+    /// The largest median the histogram can report, in steps of
+    /// `medianStepMS`: the centre of the last bin, which holds every interval
+    /// longer than the bins below it.
+    static let maxMedianStep = intervalBinCount * 2 - 1
 
     /// The refresh rate the plate's view reported to the store, in hertz.
     var displayHz: Double = 60
@@ -1024,6 +1040,22 @@ struct AboutVisitStatistics: Equatable, Sendable {
     private var intervalBins = [Int](
         repeating: 0, count: AboutVisitStatistics.intervalBinCount
     )
+    /// The stalls counted against the median the visit finally delivers, as a
+    /// difference array over the median's step.
+    ///
+    /// The median is not known until the visit ends, and a stall is an interval
+    /// longer than `1.5 * median`, so an interval is compared at record time
+    /// with the threshold of every median the histogram can report: it stalls
+    /// every step up to the last one it exceeds. `stallDelta[0]` adds the
+    /// interval for every median and `stallDelta[step + 1]` takes it away
+    /// again above the last median it stalls, so a running sum up to the
+    /// delivered median's step is the exact number of intervals over that
+    /// median's threshold. The count costs a fixed `maxMedianStep + 2` counters
+    /// and never drops an interval, whatever the refresh rate and however slow
+    /// the clock.
+    private var stallDelta = [Int](
+        repeating: 0, count: AboutVisitStatistics.maxMedianStep + 2
+    )
     private var lastTick: Double?
 
     init(displayHz: Double = 60) {
@@ -1038,6 +1070,11 @@ struct AboutVisitStatistics: Equatable, Sendable {
         frames += 1
         longestGapMS = max(longestGapMS, gap)
         intervalBins[Self.intervalBin(for: gap)] += 1
+        // The last median this interval stalls; a gap of no length stalls
+        // none, and its two writes cancel.
+        let stalled = Self.lastMedianStep(stalledBy: gap)
+        stallDelta[0] += 1
+        stallDelta[stalled + 1] -= 1
     }
 
     /// The bin an interval falls in; the last bin also holds every longer one.
@@ -1045,20 +1082,53 @@ struct AboutVisitStatistics: Equatable, Sendable {
         min(intervalBinCount - 1, max(0, Int(interval / intervalBinWidthMS)))
     }
 
+    /// The threshold, in milliseconds, of a clock whose median interval is
+    /// `step` steps of `medianStepMS` long.
+    private static func stallThreshold(forMedianStep step: Int) -> Double {
+        1.5 * Double(step) * medianStepMS
+    }
+
+    /// The last median step whose stall threshold `gap` exceeds, or `-1` when
+    /// the gap exceeds none of them.
+    ///
+    /// The thresholds rise with the step, so one binary search finds the
+    /// largest step the interval is over.
+    private static func lastMedianStep(stalledBy gap: Double) -> Int {
+        var below = -1
+        var above = maxMedianStep + 1
+        while above - below > 1 {
+            let middle = (below + above) / 2
+            if gap > stallThreshold(forMedianStep: middle) {
+                below = middle
+            } else {
+                above = middle
+            }
+        }
+        return below
+    }
+
     /// The clock stopped; the next frame starts a new stretch.
     mutating func breakStretch() {
         lastTick = nil
     }
 
-    /// The centre of the bin holding the interval of rank `rank`, in
-    /// milliseconds.
-    private func intervalBinCentre(atRank rank: Int) -> Double {
+    /// The bin holding the interval of rank `rank`. A rank past every count
+    /// lands in the last bin.
+    private func intervalBinIndex(atRank rank: Int) -> Int {
         var seen = 0
         for (index, count) in intervalBins.enumerated() {
             seen += count
-            if rank < seen { return (Double(index) + 0.5) * Self.intervalBinWidthMS }
+            if rank < seen { return index }
         }
-        return Double(Self.intervalBinCount) * Self.intervalBinWidthMS
+        return Self.intervalBinCount - 1
+    }
+
+    /// The median's step: the bin holding the middle interval for an odd
+    /// count, and the mean of the two middle bins for an even one.
+    private var medianStep: Int {
+        let lower = intervalBinIndex(atRank: (frames - 1) / 2)
+        let upper = intervalBinIndex(atRank: frames / 2)
+        return lower + upper + 1
     }
 
     /// The median interval the clock delivered, in milliseconds: the middle
@@ -1066,20 +1136,21 @@ struct AboutVisitStatistics: Equatable, Sendable {
     /// observed it falls back to the reported refresh rate's frame.
     var frameIntervalMS: Double {
         guard frames > 0 else { return 1000 / max(displayHz, 1) }
-        let lower = intervalBinCentre(atRank: (frames - 1) / 2)
-        let upper = intervalBinCentre(atRank: frames / 2)
-        return (lower + upper) / 2
+        return Double(medianStep) * Self.medianStepMS
     }
 
     /// How many intervals ran longer than `1.5 * interval` milliseconds.
     ///
-    /// A bin is counted only when its whole range lies above the threshold,
-    /// so a gap is never counted that was not over it; an interval in the bin
-    /// the threshold lands in is left out.
+    /// `interval` is a median the histogram reported, so it is a whole number
+    /// of `medianStepMS` steps and the count is exact: every interval was
+    /// compared with that threshold itself when it arrived, not with a bin
+    /// that holds intervals on both sides of it.
     private func gaps(overFramesOf interval: Double) -> Int {
-        let firstBin = Int(1.5 * interval / Self.intervalBinWidthMS) + 1
-        guard firstBin < Self.intervalBinCount else { return 0 }
-        return intervalBins[firstBin...].reduce(0, +)
+        let step = min(
+            Self.maxMedianStep,
+            max(0, Int((interval / Self.medianStepMS).rounded()))
+        )
+        return stallDelta[0...step].reduce(0, +)
     }
 
     /// How many delivered intervals ran longer than one and a half frames of
@@ -1222,11 +1293,26 @@ final class AboutPlateTicker: NSObject {
             stop()
             return
         }
+        // One ticker owns the store's frame demand: the one that claimed it
+        // last. A page rebuilt in the make-before-dismantle order leaves its
+        // old ticker running until SwiftUI dismantles it, and that ticker's
+        // view is already on its way out. The same check the view makes when
+        // it is dismantled keeps the ticker that no longer owns the demand
+        // from withdrawing the new page's presentation and stopping its
+        // ticker.
+        let owner = store.tickDemandOwner
+        let ownsDemand = owner == nil || owner == demandOwner
         if let presence, let reason = presence() {
-            store.setPresented(false, reason: reason)
+            if ownsDemand { store.setPresented(false, reason: reason) }
             // The per-frame backstop: a hide the notifications missed stops
             // the ticker here, even when the store already reads as not
             // presented, so a window nobody can see never keeps it firing.
+            stop()
+            return
+        }
+        guard ownsDemand else {
+            // A newer ticker drives the shared clock now, so neither this
+            // ticker's frame nor its next one belongs to the visit.
             stop()
             return
         }
