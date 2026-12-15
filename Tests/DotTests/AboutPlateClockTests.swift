@@ -329,7 +329,13 @@ final class AboutPlateClockTests: XCTestCase {
         XCTAssertEqual(steady.gapsOverOneAndAHalfFrames, 0, "a steady clock reported a stall")
         XCTAssertEqual(stalled.gapsOverOneAndAHalfFrames, 1, "the stalled frame was not counted")
         XCTAssertEqual(stalled.longestGapMS, 1000.0 / 120 + 32, accuracy: 1e-6)
-        XCTAssertEqual(stalled.expectedFrames, Int(((stalled.durationMS / 1000) * 120).rounded()))
+        XCTAssertEqual(steady.frameIntervalMS, 1000.0 / 120, accuracy: 1e-6, "the median interval is not the delivered one")
+        XCTAssertEqual(stalled.frameIntervalMS, 1000.0 / 120, accuracy: 1e-6, "one late frame moved the median interval")
+        XCTAssertEqual(
+            stalled.expectedFrames,
+            Int((stalled.durationMS / stalled.frameIntervalMS).rounded()),
+            "the expected frame count is not the interval the clock delivered"
+        )
         XCTAssertLessThan(stalled.durationMS, 2_000, "the stopped time was counted as a gap")
     }
 
@@ -350,17 +356,166 @@ final class AboutPlateClockTests: XCTestCase {
             clock.time += frame == 30 ? 40 : 1000.0 / 120
             store.frameTick()
         }
-        store.setPresented(false)
+        store.setPresented(false, reason: .detached)
         store.detach()
         XCTAssertEqual(lines.count, 1, "a visit did not log exactly one line")
         let line = lines.first ?? [:]
-        for key in ["duration_ms", "display_hz", "frames", "expected_frames", "longest_gap_ms",
-                    "gaps_over_1_5_frames", "clicks", "wake_rings"] {
+        for key in ["duration_ms", "display_hz", "frame_interval_ms", "frames", "expected_frames", "longest_gap_ms",
+                    "gaps_over_1_5_frames", "clicks", "wake_rings", "end_reason"] {
             XCTAssertNotNil(line[key], "the line has no \(key)")
         }
         if case .int(let gaps) = line["gaps_over_1_5_frames"] { XCTAssertEqual(gaps, 1) } else { XCTFail("gaps") }
         if case .int(let clicks) = line["clicks"] { XCTAssertEqual(clicks, 1) } else { XCTFail("clicks") }
         if case .double(let longest) = line["longest_gap_ms"] { XCTAssertEqual(longest, 40, accuracy: 0.1) } else { XCTFail("longest") }
+        if case .double(let interval) = line["frame_interval_ms"] {
+            XCTAssertEqual(interval, 1000.0 / 120, accuracy: 0.01, "the line has no median delivered interval")
+        } else {
+            XCTFail("frame_interval_ms")
+        }
+        if case .string(let reason) = line["end_reason"] {
+            XCTAssertEqual(reason, "detached", "the line named the wrong end")
+        } else {
+            XCTFail("end_reason")
+        }
+    }
+
+    /// Every end reason reaches the visit line, and a visit still open when
+    /// the app terminates writes its line from the plate's own view.
+    func testAVisitNamesItsEndReasonAndATerminationWritesTheOpenOne() throws {
+        func fields(for reason: AboutVisitEnd) -> [String: LogValue] {
+            let clock = TestClockBox()
+            let store = AboutMotionStore(now: { MainActor.assumeIsolated { clock.time } }, scheduler: AboutTimerWakeScheduler())
+            var lines: [[String: LogValue]] = []
+            store.onVisitEnded = { lines.append($0) }
+            store.attach()
+            store.setPresented(true)
+            store.emitRipple(at: CGPoint(x: 100, y: 60), at: clock.time)
+            // The pause loop wakes on the run loop and unpauses the clock.
+            RunLoop.current.run(until: Date().addingTimeInterval(0.05))
+            for _ in 0..<3 {
+                clock.time += 1000.0 / 120
+                store.frameTick()
+            }
+            store.setPresented(false, reason: reason)
+            store.detach()
+            XCTAssertEqual(lines.count, 1, "\(reason.rawValue) did not log exactly one line")
+            return lines.first ?? [:]
+        }
+        for reason in [AboutVisitEnd.hidden, .orderedOut, .occluded, .miniaturized, .closed, .detached] {
+            let line = fields(for: reason)
+            if case .string(let value)? = line["end_reason"] {
+                XCTAssertEqual(value, reason.rawValue, "the line named the wrong end")
+            } else {
+                XCTFail("no end_reason for \(reason.rawValue)")
+            }
+        }
+
+        // The termination observer lives on the plate's own view, so it is
+        // exercised with the view in a window that is on no display.
+        let view = AboutPlateClickView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
+        let window = OcclusionWindow(size: CGSize(width: 64, height: 64))
+        window.contentView = view
+        window.orderFrontRegardless()
+        defer { window.close() }
+        let clock = TestClockBox()
+        let store = AboutMotionStore(now: { MainActor.assumeIsolated { clock.time } }, scheduler: AboutTimerWakeScheduler())
+        var lines: [[String: LogValue]] = []
+        store.onVisitEnded = { lines.append($0) }
+        view.bind(store)
+        store.attach()
+        store.emitRipple(at: CGPoint(x: 20, y: 20), at: clock.time)
+        let advanced = Date().addingTimeInterval(2)
+        while Date() < advanced, store.visit.frames < 2 {
+            clock.time += 1000.0 / 120
+            RunLoop.current.run(until: Date().addingTimeInterval(0.004))
+        }
+        XCTAssertGreaterThanOrEqual(store.visit.frames, 2, "the plate's ticker never delivered two frames")
+        NotificationCenter.default.post(name: NSApplication.willTerminateNotification, object: nil)
+        store.detach()
+        XCTAssertEqual(lines.count, 1, "the termination wrote no line")
+        if case .string(let value)? = lines.first?["end_reason"] {
+            XCTAssertEqual(value, "closed", "the termination line has the wrong end_reason")
+        } else {
+            XCTFail("the termination line has no end_reason")
+        }
+    }
+
+    /// A new ticker takes the frame demand before the old one is dismantled.
+    /// The old ticker's release must not clear the new one's callback, or the
+    /// plate stays frozen until it is bound again.
+    func testANewTickerKeepsTheDemandWhenTheOldOneReleasesIt() throws {
+        let oldView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let newView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        let oldTicker = AboutPlateTicker(view: oldView)
+        let newTicker = AboutPlateTicker(view: newView)
+        defer {
+            oldTicker.stop()
+            newTicker.stop()
+            store.detach()
+        }
+        store.attach()
+        oldTicker.bind(store)
+        newTicker.bind(store)
+        // Make before dismantle: the page the new ticker belongs to binds it
+        // before SwiftUI dismantles the old one.
+        oldTicker.bind(nil)
+        store.emitRipple(at: CGPoint(x: 100, y: 60), at: AboutTimebase.now())
+        pump(0.1)
+        XCTAssertFalse(store.paused, "the ring did not wake the clock")
+        store.setPresented(true)
+        let ticked = wait(until: { store.tick > 0 }, seconds: 2)
+        XCTAssertTrue(ticked, "the new ticker did not deliver ticks after the old one released the demand")
+        XCTAssertTrue(newTicker.isRunning, "the new ticker is not the one running")
+        XCTAssertFalse(oldTicker.isRunning, "the dismantled ticker is still running")
+    }
+
+    /// A ticker with nothing to drive stops on its first frame, and so does a
+    /// ticker whose page cannot be seen even when the store already reads as
+    /// not presented; neither keeps firing afterwards.
+    func testATickerWithNothingToDriveStopsOnItsFirstFrame() {
+        let orphanView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let orphan = AboutPlateTicker(view: orphanView)
+        orphan.start()
+        XCTAssertTrue(orphan.isRunning, "the orphan ticker did not start")
+        XCTAssertTrue(wait(until: { orphan.deliveredFrames > 0 }, seconds: 2), "the orphan ticker never fired")
+        XCTAssertFalse(orphan.isRunning, "a ticker with no store kept its timer")
+        let orphanFrames = orphan.deliveredFrames
+        pump(0.5)
+        XCTAssertEqual(orphan.deliveredFrames, orphanFrames, "a ticker with no store kept firing")
+
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        let ticker = AboutPlateTicker(view: view)
+        defer {
+            ticker.stop()
+            store.detach()
+        }
+        ticker.presence = { .hidden }
+        ticker.bind(store)
+        store.setPresented(false)
+        ticker.start()
+        XCTAssertTrue(wait(until: { ticker.deliveredFrames > 0 }, seconds: 2), "the unseen ticker never fired")
+        XCTAssertFalse(ticker.isRunning, "a ticker whose page cannot be seen kept firing")
+        let seenFrames = ticker.deliveredFrames
+        pump(0.5)
+        XCTAssertEqual(ticker.deliveredFrames, seenFrames, "a ticker whose page cannot be seen kept firing")
+    }
+
+    /// Off every display the ticker can only run its timer fallback, which is
+    /// the right source for a window on no screen; the screen-change restart
+    /// cannot be staged here because no off-screen window reports a screen.
+    func testTheTickerKeepsItsTimerWhileItsWindowHasNoScreen() {
+        let view = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let ticker = AboutPlateTicker(view: view)
+        defer { ticker.stop() }
+        ticker.start()
+        XCTAssertTrue(ticker.isRunning, "the timer fallback did not start")
+        XCTAssertTrue(ticker.usesCurrentScreen, "the timer is not the right source for a window on no screen")
+        let before = ticker.deliveredFrames
+        ticker.restartForScreenIfNeeded()
+        XCTAssertTrue(ticker.isRunning, "a screen check that changed nothing stopped the timer")
+        XCTAssertTrue(wait(until: { ticker.deliveredFrames > before }, seconds: 2), "the timer stopped delivering frames")
     }
 
     @MainActor

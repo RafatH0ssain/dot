@@ -263,12 +263,18 @@ final class AboutMotionStore {
     /// visible and not occluded, and neither the view nor an ancestor is
     /// hidden. Reported by the plate's own view.
     @ObservationIgnored private(set) var presented = false
-    /// Called when the clock starts or stops needing frames.
-    @ObservationIgnored var onTickDemand: (@MainActor (Bool) -> Void)?
+    /// The ticker that owns the frame demand callback, so the release of an
+    /// older ticker cannot clear a newer ticker's callback.
+    @ObservationIgnored private(set) var tickDemandOwner: ObjectIdentifier?
+    /// Called when the clock starts or stops needing frames, by the ticker
+    /// that claimed the demand.
+    @ObservationIgnored private(set) var onTickDemand: (@MainActor (Bool) -> Void)?
     @ObservationIgnored private var demanding = false
     /// The current visit's frame statistics.
     @ObservationIgnored private(set) var visit = AboutVisitStatistics()
-    /// The display's refresh rate, reported by the plate's view.
+    /// The display's refresh rate, reported by the plate's view or its
+    /// ticker: the screen's rate on a display link and 120 Hz for the timer
+    /// fallback.
     @ObservationIgnored var displayHz: Double = 60 {
         didSet { visit.displayHz = displayHz }
     }
@@ -281,11 +287,28 @@ final class AboutMotionStore {
     /// Whether the plate needs display frames now.
     var wantsTicks: Bool { attached && presented && !paused }
 
-    /// The plate's view reports whether it is on screen.
-    func setPresented(_ value: Bool) {
+    /// `owner` takes the frame demand callback, replacing any earlier
+    /// owner's. The ticker starts itself when the store already wants ticks.
+    func claimTickDemand(_ owner: ObjectIdentifier, _ callback: @escaping @MainActor (Bool) -> Void) {
+        tickDemandOwner = owner
+        onTickDemand = callback
+    }
+
+    /// `owner` gives the frame demand callback back. A release from a ticker
+    /// that no longer owns the demand changes nothing, so a page rebuilt in
+    /// the make-before-dismantle order keeps its new ticker working.
+    func releaseTickDemand(_ owner: ObjectIdentifier) {
+        guard tickDemandOwner == owner else { return }
+        tickDemandOwner = nil
+        onTickDemand = nil
+    }
+
+    /// The plate's view reports whether it is on screen. `reason` names why a
+    /// presented stretch ended and is what the visit's log line carries.
+    func setPresented(_ value: Bool, reason: AboutVisitEnd = .detached) {
         guard presented != value else { return }
         presented = value
-        if !value { endVisit() }
+        if !value { endVisit(reason: reason) }
         syncTickDemand()
     }
 
@@ -319,9 +342,9 @@ final class AboutMotionStore {
         onTickDemand?(wants)
     }
 
-    private func endVisit() {
+    private func endVisit(reason: AboutVisitEnd = .detached) {
         visit.breakStretch()
-        if visit.frames > 0 { onVisitEnded?(visit.fields) }
+        if visit.frames > 0 { onVisitEnded?(visit.fields(endReason: reason)) }
         visit = AboutVisitStatistics(displayHz: displayHz)
     }
     /// Whether the disc is out of its corner or on its way back. It changes
@@ -915,20 +938,42 @@ final class AboutMotionStore {
     }
 }
 
+/// Why a presented stretch of the About plate ended.
+enum AboutVisitEnd: String, Sendable {
+    /// The page's view or one of its ancestors was hidden.
+    case hidden
+    /// The window was ordered out.
+    case orderedOut = "ordered_out"
+    /// The window was occluded by another window.
+    case occluded
+    /// The window was miniaturized.
+    case miniaturized
+    /// The window closed, or the app terminated while the page was presented.
+    case closed
+    /// The page or its store was detached.
+    case detached
+}
+
 /// Frame statistics for one visit to the About page, from the shared clock's
 /// own frame times. Each running stretch is measured on its own: the time the
 /// clock spends stopped, hidden or parked is not a gap.
+///
+/// The expected frame count and the one-and-a-half-frame stall threshold come
+/// from the median interval the clock actually delivered, not from the
+/// reported refresh rate, so the 120 Hz timer fallback, a display link that
+/// refreshes slowly and a link that dropped frames all read plainly. The
+/// reported rate is still logged beside it as `display_hz`.
 struct AboutVisitStatistics: Equatable, Sendable {
+    /// The refresh rate the plate's view reported to the store, in hertz.
     var displayHz: Double = 60
     /// Time covered by consecutive frames, in milliseconds.
     var durationMS: Double = 0
     /// Frame-to-frame intervals counted.
     var frames = 0
-    var longestGapMS: Double = 0
-    /// Intervals longer than one and a half display frames.
-    var gapsOverOneAndAHalfFrames = 0
     var clicks = 0
     var wakeRings = 0
+    /// Every frame-to-frame interval the visit delivered, in milliseconds.
+    private(set) var intervals: [Double] = []
     private var lastTick: Double?
 
     init(displayHz: Double = 60) {
@@ -941,8 +986,7 @@ struct AboutVisitStatistics: Equatable, Sendable {
         let gap = time - lastTick
         durationMS += gap
         frames += 1
-        longestGapMS = max(longestGapMS, gap)
-        if gap > 1.5 * 1000 / max(displayHz, 1) { gapsOverOneAndAHalfFrames += 1 }
+        intervals.append(gap)
     }
 
     /// The clock stopped; the next frame starts a new stretch.
@@ -950,20 +994,44 @@ struct AboutVisitStatistics: Equatable, Sendable {
         lastTick = nil
     }
 
-    var expectedFrames: Int {
-        Int((durationMS / 1000 * displayHz).rounded())
+    /// The median interval the clock delivered, in milliseconds: the middle
+    /// of an even count is the mean of the two middle values. With no
+    /// interval observed it falls back to the reported refresh rate's frame.
+    var frameIntervalMS: Double {
+        guard !intervals.isEmpty else { return 1000 / max(displayHz, 1) }
+        let sorted = intervals.sorted()
+        let middle = sorted.count / 2
+        guard sorted.count.isMultiple(of: 2) else { return sorted[middle] }
+        return (sorted[middle - 1] + sorted[middle]) / 2
     }
 
-    var fields: [String: LogValue] {
+    /// How many delivered intervals ran longer than one and a half frames of
+    /// the median interval.
+    var gapsOverOneAndAHalfFrames: Int {
+        let threshold = 1.5 * frameIntervalMS
+        return intervals.reduce(0) { $0 + ($1 > threshold ? 1 : 0) }
+    }
+
+    var longestGapMS: Double { intervals.max() ?? 0 }
+
+    var expectedFrames: Int {
+        let interval = frameIntervalMS
+        guard interval > 0 else { return 0 }
+        return Int((durationMS / interval).rounded())
+    }
+
+    func fields(endReason: AboutVisitEnd) -> [String: LogValue] {
         [
             "duration_ms": .double((durationMS * 10).rounded() / 10),
             "display_hz": .double(displayHz),
+            "frame_interval_ms": .double((frameIntervalMS * 100).rounded() / 100),
             "frames": .int(frames),
             "expected_frames": .int(expectedFrames),
             "longest_gap_ms": .double((longestGapMS * 10).rounded() / 10),
             "gaps_over_1_5_frames": .int(gapsOverOneAndAHalfFrames),
             "clicks": .int(clicks),
             "wake_rings": .int(wakeRings),
+            "end_reason": .string(endReason.rawValue),
         ]
     }
 }
@@ -973,12 +1041,23 @@ struct AboutVisitStatistics: Equatable, Sendable {
 /// screen. It runs only while the store asks for frames, and checks on every
 /// frame that the plate is still on screen, so a hide the notifications miss
 /// stops it within one frame.
+///
+/// The ticker claims the store's frame demand with its own identity. A page
+/// rebuilt in the make-before-dismantle order binds the new ticker before the
+/// old one is dismantled, so the old one's release must not clear the new
+/// one's callback.
 @MainActor
 final class AboutPlateTicker: NSObject {
+    /// The rate of the timer fallback, in hertz: what a window on no screen
+    /// reports as its display rate.
+    static let timerHz: Double = 120
     private weak var view: NSView?
     private weak var store: AboutMotionStore?
     private var link: CADisplayLink?
     private var timer: Timer?
+    /// The screen the running link belongs to, or `nil` while the timer
+    /// fallback runs.
+    private weak var linkedScreen: NSScreen?
     /// Frames delivered, for the hidden-clock test.
     private(set) var deliveredFrames = 0
 
@@ -986,31 +1065,56 @@ final class AboutPlateTicker: NSObject {
         self.view = view
     }
 
+    private var owner: ObjectIdentifier { ObjectIdentifier(self) }
+
     func bind(_ store: AboutMotionStore?) {
         guard self.store !== store else { return }
-        self.store?.onTickDemand = nil
         stop()
+        self.store?.releaseTickDemand(owner)
         self.store = store
-        store?.onTickDemand = { [weak self] wants in
+        guard let store else { return }
+        store.claimTickDemand(owner) { [weak self] wants in
             wants ? self?.start() : self?.stop()
         }
-        if store?.wantsTicks == true { start() }
+        if store.wantsTicks { start() }
     }
 
     var isRunning: Bool { link != nil || timer != nil }
 
+    /// Whether the running ticker already follows the view's current screen:
+    /// a link belongs to one screen, and a timer fallback belongs to a window
+    /// that is on no screen at all.
+    var usesCurrentScreen: Bool {
+        guard isRunning else { return true }
+        guard let screen = view?.window?.screen else { return timer != nil }
+        return link != nil && linkedScreen === screen
+    }
+
+    /// Restarts a running ticker when its window has moved to another screen
+    /// or has only now gained one, so a link replaces the timer and a link
+    /// for the old screen is never kept.
+    func restartForScreenIfNeeded() {
+        guard isRunning, !usesCurrentScreen else { return }
+        stop()
+        start()
+    }
+
     func start() {
         guard !isRunning, let view else { return }
-        if view.window?.screen != nil {
+        if let screen = view.window?.screen {
             let link = view.displayLink(target: self, selector: #selector(frame))
             link.add(to: .main, forMode: .common)
             self.link = link
+            linkedScreen = screen
+            store?.displayHz = Double(screen.maximumFramesPerSecond)
         } else {
-            let timer = Timer(timeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
+            let timer = Timer(timeInterval: 1.0 / Self.timerHz, repeats: true) { [weak self] _ in
                 MainActor.assumeIsolated { self?.frame() }
             }
             RunLoop.main.add(timer, forMode: .common)
             self.timer = timer
+            linkedScreen = nil
+            store?.displayHz = Self.timerHz
         }
     }
 
@@ -1019,18 +1123,30 @@ final class AboutPlateTicker: NSObject {
         link = nil
         timer?.invalidate()
         timer = nil
+        linkedScreen = nil
     }
 
     /// Answers whether the plate is still on screen; the ticker asks on
-    /// every frame.
-    var presence: (() -> Bool)?
+    /// every frame. `nil` means it can be seen; otherwise the reason names
+    /// why not.
+    var presence: (() -> AboutVisitEnd?)?
 
     @objc private func frame() {
         deliveredFrames += 1
-        if let presence, !presence() {
-            store?.setPresented(false)
+        guard let store else {
+            // The page that owned this ticker is gone: nothing left to drive,
+            // so the link or timer must not keep firing.
+            stop()
             return
         }
-        store?.frameTick()
+        if let presence, let reason = presence() {
+            store.setPresented(false, reason: reason)
+            // The per-frame backstop: a hide the notifications missed stops
+            // the ticker here, even when the store already reads as not
+            // presented, so a window nobody can see never keeps it firing.
+            stop()
+            return
+        }
+        store.frameTick()
     }
 }
