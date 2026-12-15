@@ -71,6 +71,14 @@ final class AboutAwayFrameCostTests: XCTestCase {
         var draws = 0
         var away = 0
         var stretched = 0
+        let hosting = NSHostingView(rootView: rootView(clock: clock, time: 0))
+        hosting.frame = NSRect(origin: .zero, size: size)
+        hosting.appearance = NSAppearance(named: .darkAqua)
+        hosting.layoutSubtreeIfNeeded()
+        for _ in 0..<3 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.004))
+            hosting.layoutSubtreeIfNeeded()
+        }
         let total = warmupFrames + countedFrames
         for frame in 0..<total {
             let time = Double(frame) / 60.0 * 1000.0
@@ -101,7 +109,8 @@ final class AboutAwayFrameCostTests: XCTestCase {
             awayAllocations = 0
             awayCanvasDraws = 0
             let before = retiredInstructions()
-            let hosting = motionHost(clock: clock, time: time)
+            hosting.rootView = rootView(clock: clock, time: time)
+            hosting.layoutSubtreeIfNeeded()
             hosting.cacheDisplay(in: NSRect(origin: .zero, size: size), to: bitmap)
             let spent = Double(retiredInstructions() &- before)
             let made = Double(awayAllocations)
@@ -126,7 +135,8 @@ final class AboutAwayFrameCostTests: XCTestCase {
         XCTAssertGreaterThan(stretched, countedFrames / 2, "the dot was not stretched in most counted frames")
     }
 
-    private func motionHost(clock: AboutMotionClock, time: Double) -> NSHostingView<AnyView> {
+    /// The page one frame asks for, at the clock's reading of `time`.
+    private func rootView(clock: AboutMotionClock, time: Double) -> AnyView {
         let page = AboutPage(
             version: "1.0",
             build: "1",
@@ -135,7 +145,7 @@ final class AboutAwayFrameCostTests: XCTestCase {
             previewTime: time,
             onCanvasDraw: { _ in awayCanvasDraws += 1 }
         )
-        let root = AnyView(
+        return AnyView(
             ScrollView(.vertical) {
                 page.frame(width: size.width)
             }
@@ -144,15 +154,6 @@ final class AboutAwayFrameCostTests: XCTestCase {
             .environment(\.colorScheme, .dark)
             .environment(\.displayScale, 2)
         )
-        let hosting = NSHostingView(rootView: root)
-        hosting.frame = NSRect(origin: .zero, size: size)
-        hosting.appearance = NSAppearance(named: .darkAqua)
-        hosting.layoutSubtreeIfNeeded()
-        for _ in 0..<3 {
-            RunLoop.current.run(until: Date().addingTimeInterval(0.004))
-            hosting.layoutSubtreeIfNeeded()
-        }
-        return hosting
     }
 
     private func retiredInstructions() -> UInt64 {
