@@ -227,9 +227,14 @@ final class AboutRowIconTests: XCTestCase {
             // The first moving frames: parts that have moved by millionths of
             // a point, in every channel at once, must draw as they do at
             // rest, so a part that changes how it is drawn once it leaves
-            // rest (a layer, an erase, a clip) shows here.
+            // rest (a layer, an erase, a clip) shows here. The globe samples
+            // past a hundred-thousandth of a degree too, the turn its drawing
+            // once switched at: the meridians meeting at its poles must draw
+            // the rest frame there, not a frame composited another way.
+            var epsilons = [1e-9, 1e-6]
+            if icon == .globe { epsilons.append(1.1e-4) }
             var leaving = 0.0
-            for epsilon in [1e-9, 1e-6] {
+            for epsilon in epsilons {
                 let moved = try alpha(AboutRowIconLeaf.posed(icon, pose: AboutIconPose(SIMD8(repeating: epsilon))))
                 leaving = max(leaving, largestDelta(moved.values, rest.values))
             }
@@ -247,6 +252,59 @@ final class AboutRowIconTests: XCTestCase {
             XCTAssertLessThanOrEqual(firstDelta, 2.0 / 255, "\(icon.symbol) jumps as its play starts")
             XCTAssertLessThanOrEqual(lastDelta, 2.0 / 255, "\(icon.symbol) jumps as its play ends")
         }
+    }
+
+    /// The globe's frame at rest is its frame just off rest.
+    ///
+    /// The globe once drew main's own strokes on every turn a stroke could not
+    /// see and its moving frame just above that, and the two composited the
+    /// meridians meeting at the poles differently: a frame that landed just
+    /// above the switch drew the poles lighter than the rest frame did, and
+    /// the story's last frames sit right there. The poses here are the turn
+    /// either side of the switch and the story's own last frames at the
+    /// plate's 120 Hz.
+    func testTheGlobeLeavesRestWithoutAStep() throws {
+        let icon = AboutRowIcon.globe
+        let rest = try warmRestFrame(icon)
+        // Each pose is drawn warm: the renderer's first draws of a content
+        // can differ from its later ones by a few 255ths.
+        func drawn(_ pose: AboutIconPose) throws -> [Double] {
+            var values: [Double] = []
+            for _ in 0..<8 { values = try alpha(AboutRowIconLeaf.posed(icon, pose: pose)).values }
+            return values
+        }
+        func drawn(_ turn: Double) throws -> [Double] {
+            try drawn(AboutIconPose(SIMD8(turn, 0, 0, 0, 0, 0, 0, 0)))
+        }
+        let invisible: Double = 1e-4
+        let below = try drawn(0.9 * invisible)
+        let above = try drawn(1.1 * invisible)
+        let belowDelta = largestDelta(below, rest.values)
+        let aboveDelta = largestDelta(above, rest.values)
+        let switchDelta = largestDelta(below, above)
+
+        let step = 1000.0 / 120
+        var frames: [[Double]] = []
+        var time = icon.storyDuration - 4 * step
+        while time <= icon.storyDuration {
+            frames.append(try drawn(icon.story(at: time).pose))
+            time += step
+        }
+        var ordinary = 0.0
+        for index in 1..<(frames.count - 1) {
+            ordinary = max(ordinary, largestDelta(frames[index - 1], frames[index]))
+        }
+        let lockIn = largestDelta(frames[frames.count - 2], frames[frames.count - 1])
+        print(String(
+            format: "GLOBE-HANDOVER below %.4f above %.4f switch %.4f ordinary %.4f lock-in %.4f",
+            belowDelta, aboveDelta, switchDelta, ordinary, lockIn
+        ))
+        XCTAssertLessThanOrEqual(belowDelta, 2.0 / 255, "the globe draws a frame just below the switch other than its rest frame")
+        XCTAssertLessThanOrEqual(aboveDelta, 2.0 / 255, "the globe draws a frame just above the switch other than its rest frame")
+        XCTAssertLessThanOrEqual(switchDelta, 2.0 / 255, "the globe steps across the turn a stroke cannot see")
+        // The last frame before the lock-in costs no more than its neighbours
+        // do, and never more than the bar the rest tests call a step.
+        XCTAssertLessThanOrEqual(lockIn, max(ordinary, 2.0 / 255), "the globe steps as its story locks in")
     }
 
     /// Somewhere in its story every icon looks clearly unlike its glyph.

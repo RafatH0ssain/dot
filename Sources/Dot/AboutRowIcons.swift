@@ -105,14 +105,15 @@ enum AboutRowIcon: String, CaseIterable, Sendable {
     /// about the axis leaves them in place, and they are built once.
     ///
     /// At rest the globe is the glyph the row drew before the stories, in
-    /// main's own paths and strokes: the rim, the axis, one ellipse for the
-    /// two outer meridians, and the parallels. The turning globe draws those
-    /// same strokes as separate meridians whose width follows the turn, which
-    /// composites their overlap at the poles differently; the rest frame keeps
-    /// main's drawing byte for byte.
+    /// main's own strokes: the rim, the axis line, one ellipse for the two
+    /// outer meridians, and the parallels. The turning globe draws those four
+    /// strokes at every turn, its meridians narrowing and widening from the
+    /// rest ones; a stroke a hundred-thousandth of a point from rest draws
+    /// the rest frame at 2x, so a story that starts or ends on rest starts
+    /// and ends on the glyph.
     private static func globe<Sink: AboutIconInkSink>(turn: Double, into sink: inout Sink) {
         let g = globeGeometry
-        guard turn.magnitude > globeRestTurn else {
+        guard turn != 0 else {
             sink.stroke(globeRing, width: g.rim, opacity: 1, clip: nil)
             sink.stroke(globeRestAxis, width: g.grid, opacity: 1, clip: nil)
             sink.stroke(globeRestMeridian, width: g.grid, opacity: 1, clip: nil)
@@ -122,11 +123,6 @@ enum AboutRowIcon: String, CaseIterable, Sendable {
         globeFrame(turn: turn, into: &sink)
         sink.stroke(globeParallels, width: g.grid, opacity: 1, clip: nil)
     }
-
-    /// A turn this small moves the widest meridian by a hundred-thousandth of
-    /// a point, below what a stroke can draw: the frame is the rest frame, so
-    /// a story that starts or ends on it starts and ends on the glyph.
-    static let globeRestTurn: Double = 1e-4
 
     /// The globe's axis at rest, as main drew it: a line from pole to pole.
     private static let globeRestAxis: Path = {
@@ -234,25 +230,67 @@ enum AboutRowIcon: String, CaseIterable, Sendable {
     }
 
     /// The rim and the meridians at `turn` degrees: the near-vertical strokes
-    /// of the globe, without the parallels. The whole meridians are one path,
-    /// so where they meet at the poles they are drawn once, as the symbol is.
+    /// of the globe, without the parallels.
+    ///
+    /// The meridian nearest the axis is stroked on its own and the whole ones
+    /// either side of it in one path, as main stroked the axis line and the
+    /// outer ellipse, and a meridian fading at the limb on its own with its
+    /// opacity. A stroke drawn on its own is composited on its own where the
+    /// meridians meet at the poles, so grouping them as main did keeps those
+    /// pole pixels the same at every turn, and the globe has no step where it
+    /// leaves rest.
     static func globeFrame<Sink: AboutIconInkSink>(turn: Double, into sink: inout Sink) {
         let g = globeGeometry
         sink.stroke(globeRing, width: g.rim, opacity: 1, clip: nil)
         let theta = turn * .pi / 180
-        var whole = Path()
+        var drawn: [(width: CGFloat, opacity: Double)] = []
         for rest in globeMeridians {
             let longitude = remainder(rest + theta, 2 * .pi)
             let opacity = meridianOpacity(longitude)
             guard opacity > 0 else { continue }
-            let across = CGAffineTransform(a: g.radius * CGFloat(sin(longitude)), b: 0, c: 0, d: 1, tx: g.centre.x, ty: 0)
-            if opacity >= 1 {
-                whole.addPath(unitMeridian, transform: across)
+            drawn.append((g.radius * CGFloat(sin(longitude)), opacity))
+        }
+        let nearestAxis = drawn.indices.min { abs(drawn[$0].width) < abs(drawn[$1].width) }
+        var whole = Path()
+        for (index, meridian) in drawn.enumerated() {
+            let across = CGAffineTransform(a: meridian.width, b: 0, c: 0, d: 1, tx: g.centre.x, ty: 0)
+            if index == nearestAxis {
+                sink.stroke(Self.axisMeridian(width: meridian.width), width: g.grid, opacity: meridian.opacity, clip: nil)
+            } else if meridian.opacity < 1 {
+                sink.stroke(unitMeridian.applying(across), width: g.grid, opacity: meridian.opacity, clip: nil)
             } else {
-                sink.stroke(unitMeridian.applying(across), width: g.grid, opacity: opacity, clip: nil)
+                whole.addPath(unitMeridian, transform: across)
             }
         }
         sink.stroke(whole, width: g.grid, opacity: 1, clip: nil)
+    }
+
+    /// The meridian nearest the axis at `width`, in chords no further than a
+    /// thousandth of a point from the curve: one chord while it is narrow, so
+    /// the axis at rest is main's own two-point line, and a fan as it widens.
+    ///
+    /// A line sampled as a fan of chords is not that line's stroke: the joins
+    /// at its inner vertices darken the pixels along the edge, a few dozen
+    /// 255ths at 2x. The axis is the one meridian that narrows onto a line,
+    /// so it is sampled by its own width rather than once at full width.
+    private static func axisMeridian(width: CGFloat) -> Path {
+        let g = globeGeometry
+        let tolerance: CGFloat = 0.001
+        let count = max(1, Int((quarter * (abs(width) / tolerance).squareRoot()).rounded(.up)))
+        var meridian = Path()
+        for index in 0...count {
+            let angle = -quarter + 2 * quarter * CGFloat(index) / CGFloat(count)
+            let point = CGPoint(
+                x: g.centre.x + width * cos(angle),
+                y: g.centre.y + g.radius * sin(angle)
+            )
+            if index == 0 {
+                meridian.move(to: point)
+            } else {
+                meridian.addLine(to: point)
+            }
+        }
+        return meridian
     }
 
     /// The brackets step apart, the slash spins about its middle, and the
