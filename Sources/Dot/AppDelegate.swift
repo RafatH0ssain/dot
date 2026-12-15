@@ -273,8 +273,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let historyController = HistoryWindowController()
     /// The dictation palette: the recent transcripts, one keystroke away.
     private let palette = PaletteController()
+#if DEBUG
     private var triggerTimer: Timer?
     private var triggerURL: URL?
+#endif
     private var providerRefreshTimer: Timer?
     /// The application the user was in when the recording started.
     ///
@@ -539,7 +541,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         keyWatcher.watch(keyCode: config.hotkey.keyCode)
         registerHotkeys()
         applyMouseTrigger()
+        #if DEBUG
         installTestTrigger()
+        #endif
         appHideObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didHideNotification,
             object: NSApp,
@@ -606,7 +610,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         hud.hide()
         hud.shutDownVisualizerPresenter()
+        #if DEBUG
         triggerTimer?.invalidate()
+        #endif
         providerRefreshTimer?.invalidate()
         statusItem.tearDown()
         heartbeat.stop()
@@ -4147,6 +4153,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+#if DEBUG
     /// Watches a file that toggles the recording.
     ///
     /// `DOT_TEST_TRIGGER` (or the spelling under the old prefix) points at a
@@ -4155,12 +4162,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// the end-to-end test drives the app when the machine's keyboard cannot
     /// be used — a locked screen swallows synthetic key events. The trigger is
     /// off unless the variable is set.
+    ///
+    /// The trigger is a developer tool and is compiled into debug builds only:
+    /// it can start a recording without the user asking, so a release build
+    /// carries neither the installer nor the timer.
     private func installTestTrigger() {
         guard let path = DotMigration.environment("TEST_TRIGGER") else { return }
-        // The trigger is a developer tool, and it is the one thing that can
-        // start a recording without the user asking. It is only honoured when
-        // the binary was started with the explicit flag, so a stale variable
-        // in an installed app can never open the microphone.
+        // It is only honoured when the binary was started with the explicit
+        // flag, so a stale variable in a debug launch can never open the
+        // microphone.
         guard CommandLine.arguments.contains("--allow-test-trigger") else {
             Log.shared.warn("test.trigger.refused", ["path": .string(path)])
             return
@@ -4179,6 +4189,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         Log.shared.info("test.trigger.enabled", ["path": .string(path)])
     }
+#endif
 
     /// Records a write and schedules the save that follows it.
     ///

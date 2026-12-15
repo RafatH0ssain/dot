@@ -349,7 +349,9 @@ enum SingleInstance {
         hasXCTestClass: Bool = NSClassFromString("XCTest") != nil
     ) -> Bool {
         if runsUnderXCTest(environment: environment, hasXCTestClass: hasXCTestClass) { return true }
+        #if DEBUG
         if isExplicitTestTriggerLaunch(environment: environment, arguments: arguments) { return true }
+        #endif
         if arguments.contains(MenuDump.argument) { return true }
         return HUDPreview.requestedDirectory(environment: environment, arguments: arguments) != nil
             || DemoRender.requestedDirectory(environment: environment, arguments: arguments) != nil
@@ -369,9 +371,14 @@ enum SingleInstance {
             || hasXCTestClass
     }
 
+#if DEBUG
     /// An explicit, trigger-enabled launch is a developer tool, not a second
     /// user-facing Dot: it has to be able to drive the app without being handed
     /// off to an instance that has no trigger.
+    ///
+    /// The trigger is compiled into debug builds only, so a release build has
+    /// no trigger-enabled launch to recognise and every launch joins the
+    /// single-instance lease as usual.
     static func isExplicitTestTriggerLaunch(
         environment: [String: String] = ProcessInfo.processInfo.environment,
         arguments: [String] = CommandLine.arguments
@@ -379,4 +386,5 @@ enum SingleInstance {
         guard DotMigration.environment("TEST_TRIGGER", in: environment) != nil else { return false }
         return arguments.contains("--allow-test-trigger")
     }
+#endif
 }
