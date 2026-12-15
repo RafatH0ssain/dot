@@ -598,6 +598,58 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         )
     }
 
+    /// The take is the thread's only once the frame that took it over is
+    /// published: the card is never told the thread is showing without a
+    /// publication to take back. A thread asked to stop between handing its
+    /// frame to the display and publishing it never showed the take, so the
+    /// card goes on from its own meter instead of waiting for a hand-back
+    /// that will never come.
+    func testTheCardIsNotToldTheThreadIsShowingBeforeItsFrameIsPublished() throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: true)
+        let hold = HoldGate()
+        hold.close()
+        var settings = environment(
+            collector: collector,
+            presents: presents,
+            fallbackDelay: Self.heldWatchdogDelay,
+            presentationDelay: Self.heldWatchdogDelay
+        )
+        settings.frameDelivered = { hold.pass() }
+        let presenter = makePresenter(settings)
+        let hud = makeRecordingHUD(presenter)
+        defer {
+            hold.release()
+            hud.hide()
+        }
+        hud.debugStopRenderLoop()
+        // The thread has handed its frame to the display and is stopped
+        // before publishing it.
+        XCTAssertTrue(hold.waitUntilHeld(seconds: 2), "the thread never handed a frame to the display")
+        hud.debugTick(now: CACurrentMediaTime())
+        let reading = presenter.reading()
+        XCTAssertNil(reading.publication, "a publication was written before the thread was held")
+        XCTAssertFalse(reading.isShowing, "the thread reported itself showing before its frame was published")
+        XCTAssertFalse(
+            hud.debugPresenterShowing,
+            "the card was told the thread was showing before its frame was published"
+        )
+        // The thread ends in that moment.
+        presenter.channel.requestExit()
+        hold.release()
+        XCTAssertTrue(
+            spinMainRunLoop(upTo: 2) { VisualizerPresenter.liveWorkerCount == workersAtStart },
+            "the thread did not end"
+        )
+        // The card was never told the thread showed the take, so it does not
+        // wait for a take there is nothing to hand back from.
+        hud.showTranscribing()
+        XCTAssertFalse(
+            hud.debugPresenterHandoffPending,
+            "the card waited for a take the thread never showed"
+        )
+    }
+
     /// A thread that never started drew nothing and will not answer: the card
     /// takes the take back at once, on its own path, and logs one line.
     func testAThreadThatNeverStartedIsNotWaitedFor() throws {
