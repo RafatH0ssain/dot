@@ -56,9 +56,10 @@ struct VisualizerPresenterReading: Sendable {
     /// Whether the display has reported a frame of the current clock on
     /// screen.
     let hasPresented: Bool
-    /// Whether the thread has committed a drawable of this take, which is
-    /// when its layer is shown: the main thread draws the take beside it
-    /// until the display reports one of its frames.
+    /// Whether the thread has committed a drawable of its current clock, which
+    /// is when its layer is shown: the main thread draws the take beside it
+    /// until the display reports one of its frames. A clock the thread
+    /// restarts mid-take has committed nothing until its own first drawable.
     let hasCommitted: Bool
     /// Why the thread cannot draw at all, when it cannot.
     let failure: String?

@@ -71,7 +71,9 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         presents: PresentationGate = PresentationGate(open: true),
         clock: VisualizerPresenterClock = .timer(interval: 1.0 / 120),
         scale: @escaping @MainActor (NSView) -> CGFloat? = { _ in 2 },
-        device: @escaping @Sendable () -> (any MTLDevice)? = { presenterTestDevice() }
+        device: @escaping @Sendable () -> (any MTLDevice)? = { presenterTestDevice() },
+        fallbackDelay: TimeInterval = 0.35,
+        presentationDelay: TimeInterval = 1.0
     ) -> VisualizerPresenter.Environment {
         var environment = VisualizerPresenter.Environment()
         environment.clock = clock
@@ -81,8 +83,20 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         environment.delivery = collector.delivery
         environment.reportsPresentation = { presents.isOpen }
         environment.makeDevice = device
+        environment.fallbackDelay = fallbackDelay
+        environment.presentationDelay = presentationDelay
         return environment
     }
+
+    /// How long a test that watches what the island draws through a window
+    /// longer than the watchdogs' deadlines gives them: long enough that no
+    /// fallback can fire while the test observes the window.
+    ///
+    /// A loaded host can miss a 0.35 s commit or a 1 s presentation deadline
+    /// while the code is right, which would hand the take back in the middle
+    /// of a window the test is measuring. The deadlines themselves are
+    /// covered by the fallback tests.
+    private static let heldWatchdogDelay: TimeInterval = 3600
 
     /// A presenter started the way the app starts one, ahead of any take.
     private func makePresenter(_ environment: VisualizerPresenter.Environment) -> VisualizerPresenter {
@@ -1214,7 +1228,13 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
                 hold.pass()
                 return ScriptedVoice.reading(at: CACurrentMediaTime())
             },
-            environment: environment(collector: collector, presents: presents, scale: { _ in scale.value })
+            environment: environment(
+                collector: collector,
+                presents: presents,
+                scale: { _ in scale.value },
+                fallbackDelay: Self.heldWatchdogDelay,
+                presentationDelay: Self.heldWatchdogDelay
+            )
         )
         presenters.append(presenter)
         presenter.warmUp()
@@ -1227,7 +1247,7 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         let sink = hud.debugFrameModel.visualizerSink
         // The thread takes the card over.
         var takenOver = false
-        for _ in 0..<200 {
+        for _ in 0..<240 {
             hud.debugTick(now: CACurrentMediaTime())
             if hud.debugPresenterShowing {
                 takenOver = true
@@ -1246,7 +1266,7 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         restart(hud, scale, findLiveView(in: hud.debugRootView))
         let epoch = presenter.channel.state.withLock { $0.epoch }
         XCTAssertGreaterThan(epoch, before, "the restart did not start a new clock", line: line)
-        XCTAssertTrue(hold.waitUntilHeld(seconds: 1), "the thread never reached its next frame", line: line)
+        XCTAssertTrue(hold.waitUntilHeld(seconds: 5), "the thread never reached its next frame", line: line)
         // Ticks while the new clock has committed nothing: the island draws
         // every one of them from its own meter.
         var ticks = 0
@@ -1285,7 +1305,7 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         hold.release()
         var beforeCommit = 0
         var beforeCommitStalled = 0
-        while presenter.channel.state.withLock({ $0.committedEpoch }) < epoch, beforeCommit < 60 {
+        while presenter.channel.state.withLock({ $0.committedEpoch }) < epoch, beforeCommit < 240 {
             let pushes = sink.debugPushCount
             hud.debugTick(now: CACurrentMediaTime())
             beforeCommit += 1
@@ -1323,7 +1343,7 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         // card over again and the island stops drawing.
         presents.isOpen = true
         var takenAgain = false
-        for _ in 0..<120 {
+        for _ in 0..<240 {
             hud.debugTick(now: CACurrentMediaTime())
             if hud.debugPresenterShowing {
                 takenAgain = true
@@ -1356,6 +1376,174 @@ final class VisualizerPresenterLifecycleTests: XCTestCase {
         try theIslandDrawsUntilTheRestartedClockIsPresented { _, scale, view in
             scale.value = 1
             view?.viewDidChangeBackingProperties()
+        }
+    }
+
+    // MARK: - A take that ends after its clock restarted
+
+    /// A take that ends after the thread's clock restarted, before the new
+    /// clock has committed anything: the island has been drawing the take from
+    /// its own meter since the restart, so the frame the thread hands back is
+    /// the one from before the restart. The card must not take it back: if it
+    /// does, the shape snaps to the level and phase from before the restart
+    /// and the rest of the take settles from there.
+    ///
+    /// The displays sleep and wake, and the thread is held inside its next
+    /// reading of the microphone, so the new clock commits nothing while the
+    /// take ends.
+    ///
+    /// - Parameter end: how the take ends.
+    private func theIslandGoesOnFromItsOwnMeterWhenTheTakeEndsAfterARestart(
+        line: UInt = #line,
+        end: (_ hud: HUD) -> Void
+    ) throws {
+        let collector = DeliveredFrameCollector()
+        let presents = PresentationGate(open: true)
+        let hold = HoldGate()
+        let presenter = VisualizerPresenter(
+            reader: VisualizerAudioReader {
+                hold.pass()
+                return ScriptedVoice.reading(at: CACurrentMediaTime())
+            },
+            environment: environment(
+                collector: collector,
+                presents: presents,
+                fallbackDelay: Self.heldWatchdogDelay,
+                presentationDelay: Self.heldWatchdogDelay
+            )
+        )
+        presenters.append(presenter)
+        presenter.warmUp()
+        let hud = makeRecordingHUD(presenter)
+        defer {
+            hold.release()
+            hud.hide()
+        }
+        hud.debugStopRenderLoop()
+        let sink = hud.debugFrameModel.visualizerSink
+        // The thread takes the card over.
+        var takenOver = false
+        for _ in 0..<240 {
+            hud.debugTick(now: CACurrentMediaTime())
+            if hud.debugPresenterShowing {
+                takenOver = true
+                break
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertTrue(takenOver, "the thread's frames never took over", line: line)
+        let stale = try XCTUnwrap(presenter.channel.state.withLock { $0.publication })
+        // The displays sleep and wake: the thread restarts its clock.
+        presents.isOpen = false
+        hold.close()
+        hud.debugDisplaysDidSleep()
+        hud.debugDisplaysDidWake()
+        let restarted = presenter.channel.state.withLock { $0.epoch }
+        XCTAssertGreaterThan(restarted, stale.epoch, "the restart did not start a new clock", line: line)
+        XCTAssertTrue(hold.waitUntilHeld(seconds: 5), "the thread never reached its next frame", line: line)
+        // The island draws the take from its own meter while the new clock has
+        // committed nothing.
+        var ownFrames: [VisualizerFrame] = []
+        for _ in 0..<8 {
+            let pushes = sink.debugPushCount
+            hud.debugTick(now: CACurrentMediaTime())
+            if sink.debugPushCount != pushes, let frame = sink.latestFrame {
+                ownFrames.append(frame)
+            }
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+        XCTAssertEqual(ownFrames.count, 8, "the island did not draw on every tick", line: line)
+        let lastOwn = try XCTUnwrap(ownFrames.last)
+        XCTAssertFalse(
+            visualizerFrameDifferences(lastOwn, stale.frame).isEmpty,
+            "the island's own frames did not move on from the frame before the restart",
+            line: line
+        )
+        // The take ends before the new clock has committed.
+        end(hud)
+        let afterEnd = try XCTUnwrap(sink.latestFrame)
+        print(
+            "PRESENTER-TAKEEND stale epoch \(stale.epoch), restarted \(restarted),"
+                + " written own \(lastOwn.writtenSamples ?? -1) stale \(stale.frame.writtenSamples ?? -1)"
+                + " after end \(afterEnd.writtenSamples ?? -1), handoff pending \(hud.debugPresenterHandoffPending),"
+                + " level own \(lastOwn.level) stale \(stale.frame.level) after end \(afterEnd.level),"
+                + " phase own \(lastOwn.phase) stale \(stale.frame.phase) after end \(afterEnd.phase)"
+        )
+        // The island did not take the frame from before the restart back.
+        XCTAssertFalse(
+            hud.debugPresenterHandoffPending,
+            "the island waited for the take from before the restart",
+            line: line
+        )
+        XCTAssertFalse(
+            visualizerFrameDifferences(afterEnd, stale.frame).isEmpty,
+            "the island took back the frame from before the restart",
+            line: line
+        )
+        XCTAssertEqual(
+            afterEnd.writtenSamples,
+            lastOwn.writtenSamples,
+            "the island's take did not go on from its own samples",
+            line: line
+        )
+        // The card's values are the ones the island's last own frame drew from.
+        XCTAssertEqual(
+            hud.debugFrameModel.level,
+            lastOwn.level,
+            "the card's level jumped to the frame from before the restart",
+            line: line
+        )
+        XCTAssertEqual(
+            hud.debugFrameModel.phase,
+            lastOwn.phase,
+            "the card's phase jumped to the frame from before the restart",
+            line: line
+        )
+        // The frames that settle the take go on from the island's own.
+        for _ in 0..<4 {
+            hud.debugTick(now: CACurrentMediaTime())
+            let frame = try XCTUnwrap(sink.latestFrame)
+            XCTAssertEqual(
+                frame.writtenSamples,
+                lastOwn.writtenSamples,
+                "the island's samples went back to the frame before the restart",
+                line: line
+            )
+            XCTAssertEqual(
+                frame.phase,
+                lastOwn.phase,
+                "the card's phase jumped after the take ended",
+                line: line
+            )
+            XCTAssertLessThanOrEqual(
+                frame.level,
+                lastOwn.level + 1e-9,
+                "the card's level jumped after the take ended",
+                line: line
+            )
+            XCTAssertFalse(
+                hud.debugPresenterHandoffPending,
+                "the island waited for the take from before the restart",
+                line: line
+            )
+            RunLoop.main.run(until: Date().addingTimeInterval(1.0 / 60))
+        }
+    }
+
+    /// The card is hidden in the middle of a restarted take: the island keeps
+    /// the take it drew itself and settles from its own meter.
+    func testTheIslandGoesOnFromItsOwnMeterWhenHiddenAfterARestart() throws {
+        try theIslandGoesOnFromItsOwnMeterWhenTheTakeEndsAfterARestart { hud in
+            hud.hide()
+        }
+    }
+
+    /// The card moves on to the transcribing state in the middle of a restarted
+    /// take: the island keeps the take it drew itself and settles from its own
+    /// meter.
+    func testTheIslandGoesOnFromItsOwnMeterWhenTheCardChangesStateAfterARestart() throws {
+        try theIslandGoesOnFromItsOwnMeterWhenTheTakeEndsAfterARestart { hud in
+            hud.showTranscribing()
         }
     }
 
@@ -1513,10 +1701,14 @@ final class HoldGate: Sendable {
     }
 
     /// Called by the visualizer's thread.
+    ///
+    /// The wait gives up after a long while so a test that fails before it
+    /// releases the gate cannot leave the thread parked for the rest of the
+    /// run; every test that closes the gate releases it in a `defer`.
     func pass() {
         guard closed.withLock({ $0 }) else { return }
         held.signal()
-        _ = released.wait(timeout: .now() + 5)
+        _ = released.wait(timeout: .now() + 30)
     }
 
     func waitUntilHeld(seconds: TimeInterval) -> Bool {
