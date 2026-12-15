@@ -2214,9 +2214,11 @@ enum AboutMotion {
             let field = Field(input: input, plateSize: plateSize, frames: frames, weights: weights)
             let pose = AboutMotion.companionPose(input: input, plateSize: plateSize)
             let hole = Hole(pose)
-            // Under the porcelain face the dots are knocked out; as the face
-            // clears into the difference dot they come back, so once it has
-            // cleared the dot inverts the lattice instead of cutting a hole.
+            // Under the porcelain face the dots are knocked out and come back
+            // as the face clears. Once it has cleared they are in the model
+            // again: the matrix leaf clips them out of the dot's ellipse, so
+            // they are never drawn under the dot, and the model stays the whole
+            // lattice the pose covers.
             let clearance = pose.inversion
             let points = lattice(plateSize: plateSize)
             for index in points.indices {

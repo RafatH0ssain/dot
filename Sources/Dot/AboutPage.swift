@@ -888,11 +888,14 @@ struct AboutPage: View {
     /// the same presented pose. Away from its corner the disc becomes a white
     /// dot in an overlay above the plate, composited with a difference blend
     /// and clipped to the plate's shape, so it inverts exactly the plate's
-    /// own pixels and nothing outside it. The overlay exists only while the
-    /// disc is out: parked, the plate carries no blend layer. The plate stays
-    /// one compositing group either way; without it the lattice rasterises
-    /// differently and an offscreen frame costs more, not less. Each content
-    /// group reads the same store clock through its own entrance wrapper.
+    /// own pixels and nothing outside it. The matrix leaf clips the lattice,
+    /// the sheen and the packet out of that same ellipse, so the dot covers
+    /// them rather than inverting them, while the plate's text still inverts.
+    /// The overlay exists only while the disc is out: parked, the plate
+    /// carries no blend layer. The plate stays one compositing group either
+    /// way; without it the lattice rasterises differently and an offscreen
+    /// frame costs more, not less. Each content group reads the same store
+    /// clock through its own entrance wrapper.
     private func plate(context: AboutMotionContext) -> some View {
         ZStack(alignment: .topLeading) {
             RoundedRectangle(cornerRadius: DotTheme.cardCorner, style: .continuous)
@@ -2078,9 +2081,24 @@ private struct AboutMatrixLeaf: View {
         let buckets = buckets
         return Canvas { context, size in
             let start = CFAbsoluteTimeGetCurrent()
-            drawGrazingSheen(&context, size: size, input: input)
-            drawDots(&context, input: input, size: size, buckets: buckets)
-            drawPacket(&context, size: size, opacity: AboutMotion.Matrix.packetOpacity(input))
+            // Away from its corner the disc is white in a difference blend
+            // above the plate, so it inverts the plate's own pixels. Nothing
+            // this leaf draws may sit under it: the lattice, the sheen and the
+            // packet are clipped out of the disc's ellipse, taken from the
+            // same pose the companion leaf draws, so the dot and the hole are
+            // one shape in one frame. The plate and its text are below the
+            // blend and still invert inside the dot.
+            var plate = context
+            if input.companion != nil, !input.reduceMotion {
+                let pose = AboutMotion.companionPose(input: input, plateSize: size)
+                plate.clip(
+                    to: AboutMatrixLeaf.outside(pose, size: size),
+                    style: FillStyle(eoFill: true, antialiased: true)
+                )
+            }
+            drawGrazingSheen(&plate, size: size, input: input)
+            drawDots(&plate, input: input, size: size, buckets: buckets)
+            drawPacket(&plate, size: size, opacity: AboutMotion.Matrix.packetOpacity(input))
             // Parked, the porcelain disc is part of the plate. Once it has
             // left, the companion leaf draws it over the white dot instead.
             if input.reduceMotion || input.companion == nil {
@@ -2088,6 +2106,15 @@ private struct AboutMatrixLeaf: View {
             }
             onCanvasDraw?((CFAbsoluteTimeGetCurrent() - start) * 1000)
         }
+    }
+
+    /// The plate's rectangle with the disc's ellipse cut out of it, as an
+    /// even-odd path: the matrix leaf draws only outside the disc while the
+    /// dot is away, with the clip's own antialiased edge.
+    private static func outside(_ pose: AboutCompanionPose, size: CGSize) -> Path {
+        var path = Path(CGRect(origin: .zero, size: size))
+        path.addPath(Path(pose.cgPath))
+        return path
     }
 
     private func drawGrazingSheen(
@@ -2308,10 +2335,12 @@ private struct AboutCompanionOverlay: View {
 ///
 /// It is drawn above everything on the plate with a difference blend,
 /// clipped to the plate, so the title, the tagline, the cells, the controls
-/// and the lattice under it are inverted and nothing outside it is touched. It reads the same store, the same frame reading and the same
-/// pause state as the matrix leaf, which cuts its hole from the same pose, so
-/// the dot and the hole are always drawn at one instant. Parked, the leaf
-/// draws nothing and the porcelain disc in the matrix leaf is the whole mark.
+/// and the rules under it are inverted and nothing outside it is touched. It
+/// reads the same store, the same frame reading and the same pause state as
+/// the matrix leaf, which takes the disc's shape from the same pose and clips
+/// its lattice, sheen and packet out of it, so the dot and the hole are one
+/// shape drawn at one instant. Parked, the leaf draws nothing and the
+/// porcelain disc in the matrix leaf is the whole mark.
 private struct AboutCompanionLeaf: View {
     let store: AboutMotionStore?
     let entranceTime: Double?
