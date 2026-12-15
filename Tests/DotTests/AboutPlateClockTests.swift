@@ -666,6 +666,43 @@ final class AboutPlateClockTests: XCTestCase {
             "the plate stopped ticking after the orphan's frame")
     }
 
+    /// A page rebuilt in the make-before-dismantle order runs its old ticker
+    /// and its new one side by side until SwiftUI dismantles the old one.
+    /// Only the ticker that owns the frame demand drives the shared clock, so
+    /// the rebuilt page counts each frame once in its visit.
+    func testARebuiltPageCountsEachFrameOnce() throws {
+        let store = AboutMotionStore(now: AboutTimebase.now, scheduler: AboutTimerWakeScheduler())
+        store.attach()
+        defer { store.detach() }
+        let oldView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let newView = NSView(frame: NSRect(x: 0, y: 0, width: 10, height: 10))
+        let oldTicker = AboutPlateTicker(view: oldView)
+        let newTicker = AboutPlateTicker(view: newView)
+        defer {
+            oldTicker.stop()
+            newTicker.stop()
+        }
+        store.setPresented(true)
+        oldTicker.bind(store)
+        oldTicker.start()
+        // Make before dismantle: the new page's ticker takes the frame demand
+        // while the old one is still running.
+        newTicker.bind(store)
+        store.emitRipple(at: CGPoint(x: 100, y: 60), at: AboutTimebase.now())
+        XCTAssertTrue(
+            waitTicking(in: store, until: { newTicker.isRunning && store.tick > 0 }),
+            "the rebuilt page never ticked")
+        let visitBefore = store.visit.frames
+        let newBefore = newTicker.deliveredFrames
+        pump(0.25)
+        let counted = store.visit.frames - visitBefore
+        let delivered = newTicker.deliveredFrames - newBefore
+        XCTAssertGreaterThan(delivered, 10, "the new ticker delivered no frames")
+        XCTAssertEqual(
+            counted, delivered,
+            "the rebuilt page counted \(counted) visit frames for \(delivered) delivered")
+    }
+
     /// A ticker with nothing to drive stops on its first frame, and so does a
     /// ticker whose page cannot be seen even when the store already reads as
     /// not presented; neither keeps firing afterwards.

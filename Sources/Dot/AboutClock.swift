@@ -1203,6 +1203,12 @@ final class AboutPlateTicker: NSObject {
             stop()
             return
         }
+        guard ownsDemand else {
+            // A newer ticker drives the shared clock now, so neither this
+            // ticker's frame nor its next one belongs to the visit.
+            stop()
+            return
+        }
         store.frameTick()
     }
 }
