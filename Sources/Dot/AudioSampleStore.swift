@@ -19,13 +19,15 @@ import Foundation
 ///
 /// The audio thread appends while the live loop reads ranges on the main
 /// actor, so one lock guards the store's state. It is never held for the copy
-/// of a range, and an append never allocates a chunk or copies the list of
-/// published chunks: the samples live in one-second chunks that are published
-/// under the lock and never written again, the list of them grows in reserved
-/// steps, and a reader takes the lock only to collect the chunk references its
-/// range needs, leaving the list itself uniquely held by the writer, and to
-/// copy the tail that is still being appended to. A reader therefore cannot
-/// turn the writer's next append into a copy of the list.
+/// of a range. The samples live in one-second chunks that are published under
+/// the lock and never written again. An append between chunk boundaries
+/// allocates nothing and touches no list; at a chunk boundary the append
+/// allocates the one-second published copy (32000 bytes, once per second)
+/// under the lock, and the list reallocates only at its doubling steps. A
+/// reader takes the lock only to collect the chunk references its range needs,
+/// leaving the list itself uniquely held by the writer, and to copy the tail
+/// that is still being appended to. A reader therefore cannot turn the
+/// writer's next append into a copy of the list.
 final class AudioSampleStore: @unchecked Sendable {
     /// How many samples one published chunk holds: one second at 16 kHz.
     static let chunkCapacity = WAVSpec.sampleRate
