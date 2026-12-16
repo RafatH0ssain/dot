@@ -415,7 +415,6 @@ class DotPageScrollHostView: NSView {
 
     let scrollView = DotPageScrollView()
     let hostingView: NSHostingView<AnyView>
-    var rootRevision = -1
     let bottomFadeView = DotBottomFadeOverlayView()
     let documentView = DotPageDocumentView()
 

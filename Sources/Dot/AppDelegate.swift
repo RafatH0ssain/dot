@@ -260,6 +260,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var applePreviewAssetsForTesting: AppleSpeechAssets?
     /// A hosted test has no status item to draw into.
     private var suppressMenuRefreshForTesting = false
+    /// Whether a test opens Settings off screen so it never orders a window.
+    static var settingsOffscreenForTesting = false
+    /// Whether a test keeps the debounced configuration save off disk.
+    static var configurationSavesSuppressedForTesting = false
     #endif
     /// What has already been transcribed for the recording that is running.
     ///
@@ -269,7 +273,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var ledger: TranscriptLedger?
     private var shortcutRecorder: ShortcutRecorder?
     private var secretPrompt: SecretPrompt?
-    private let settingsController = SettingsWindowController()
+    private lazy var settingsController: SettingsWindowController = {
+        #if DEBUG
+        SettingsWindowController(offscreen: Self.settingsOffscreenForTesting)
+        #else
+        SettingsWindowController()
+        #endif
+    }()
     private var pendingPreviewWorkItem: DispatchWorkItem?
     private var previewEscapeMonitor: Any?
     private var appHideObserver: NSObjectProtocol?
@@ -4443,6 +4453,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// waited on the file it was editing. Everything that changes behaviour
     /// rather than text still saves off the main thread.
     private func scheduleConfigurationSave() {
+        #if DEBUG
+        if Self.configurationSavesSuppressedForTesting { return }
+        #endif
         pendingSave?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }

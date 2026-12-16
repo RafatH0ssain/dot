@@ -189,25 +189,87 @@ final class SettingsWindowRetentionTests: XCTestCase {
         pump(0.3)
     }
 
-    func testRetainedRevisitDoesNotReplaceCachedPageRoots() throws {
+    func testRetainedRevisitKeepsEachPageHostAndItsState() throws {
         XCTAssertTrue(FontFixture.register())
+        let rootUpdatesAtStart = DotPageScrollHostView.debugRootViewUpdateCount
         let controller = SettingsWindowController(offscreen: true)
         let store = ConfigStore(config: .default)
+        store.config.assistant.serviceChosen = true
         let selection = SettingsReplaySelection()
         show(controller, store: store, tab: 0, selection: selection)
         pump(0.3)
-        selection.page = .provider
-        pump(0.2)
-        selection.page = .general
-        pump(0.2)
-        DotPageScrollHostView.debugResetRootViewUpdateCount()
+
+        let general = try XCTUnwrap(
+            visiblePageHost(in: try settingsWindow().contentView),
+            "the General page did not build a scroll host"
+        )
+        let clip = general.scrollView.contentView
+        clip.scroll(to: NSPoint(x: 0, y: 120))
+        general.scrollView.reflectScrolledClipView(clip)
+        pump(0.1)
+        let scrolled = clip.bounds.origin.y
+        XCTAssertEqual(scrolled, 120, accuracy: 1, "the General page did not scroll")
+        XCTAssertGreaterThan(
+            general.hostingView.frame.height,
+            clip.bounds.height,
+            "the General page did not overflow its scroll view"
+        )
+
+        selection.page = .assistant
+        pump(0.3)
+        let assistantWindow = try settingsWindow()
+        let keyField = try XCTUnwrap(
+            visibleSecureFields(in: assistantWindow.contentView).first,
+            "the Assistant API key field was not drawn"
+        )
+        try type(into: keyField, "typed-but-unsaved")
+        XCTAssertEqual(keyField.stringValue, "typed-but-unsaved",
+                       "typing did not reach the Assistant key field")
 
         selection.page = .provider
         pump(0.2)
+        let window = try settingsWindow()
+        let hostsBefore = pageHosts(in: window.contentView)
+        let initsBefore = DotPageScrollHostView.debugInitCount
+        XCTAssertEqual(hostsBefore.count, 3, "three visited pages did not keep three containers")
+
         selection.page = .general
-        pump(0.2)
-        XCTAssertEqual(DotPageScrollHostView.debugRootViewUpdateCount, 0,
-                       "a cached page root was rebuilt on revisit")
+        pump(0.3)
+        let generalAgain = try XCTUnwrap(
+            visiblePageHost(in: try settingsWindow().contentView),
+            "the revisit to General drew no visible host"
+        )
+        XCTAssertTrue(generalAgain === general, "the revisit to General replaced its page host")
+        XCTAssertEqual(
+            generalAgain.scrollView.contentView.bounds.origin.y,
+            scrolled,
+            accuracy: 1,
+            "the revisit to General lost its scroll offset"
+        )
+
+        selection.page = .assistant
+        pump(0.3)
+        let assistantAgain = try XCTUnwrap(
+            visibleSecureFields(in: try settingsWindow().contentView).first,
+            "the revisit to the Assistant page drew no API key field"
+        )
+        XCTAssertEqual(
+            assistantAgain.stringValue,
+            "typed-but-unsaved",
+            "the revisit to the Assistant page lost the key field's @State text"
+        )
+
+        let hostsAfter = pageHosts(in: try settingsWindow().contentView)
+        XCTAssertEqual(
+            DotPageScrollHostView.debugInitCount,
+            initsBefore,
+            "a revisit allocated a new page host"
+        )
+        XCTAssertEqual(hostsAfter.count, hostsBefore.count, "a revisit created a new page container")
+        let beforeIDs = Set(hostsBefore.map { ObjectIdentifier($0) })
+        let afterIDs = Set(hostsAfter.map { ObjectIdentifier($0) })
+        XCTAssertEqual(afterIDs, beforeIDs, "a revisit replaced a cached page container")
+        print("RETAINED-REVISIT hosts=\(hostsAfter.count) initDelta=\(DotPageScrollHostView.debugInitCount - initsBefore) rootUpdates=\(DotPageScrollHostView.debugRootViewUpdateCount - rootUpdatesAtStart) scroll=\(generalAgain.scrollView.contentView.bounds.origin.y) keyState=\(assistantAgain.stringValue)")
     }
 
     func testRevealDoesNotResizeAnAlreadySizedWindow() throws {
@@ -570,6 +632,22 @@ final class SettingsWindowRetentionTests: XCTestCase {
 
     private func aboutTicks(_ probe: AboutLiveProbe) -> Int {
         probe.rootSamples + probe.matrixSamples + probe.companionSamples + probe.iconSamples
+    }
+
+    private func pageHosts(in view: NSView?) -> [DotPageScrollHostView] {
+        guard let view else { return [] }
+        var found = (view as? DotPageScrollHostView).map { [$0] } ?? []
+        for sub in view.subviews { found += pageHosts(in: sub) }
+        return found
+    }
+
+    private func visiblePageHost(in view: NSView?) -> DotPageScrollHostView? {
+        guard let view, !view.isHidden else { return nil }
+        if let host = view as? DotPageScrollHostView { return host }
+        for sub in view.subviews {
+            if let found = visiblePageHost(in: sub) { return found }
+        }
+        return nil
     }
 
     private func aboutHost(in view: NSView?) -> DotPageScrollHostView? {

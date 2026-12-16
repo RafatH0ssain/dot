@@ -89,6 +89,11 @@ DotTests.MatrixStabilityTests/testTheFlickerFacts
 DotTests.MatrixStabilityTests/testTileAndIslandDrawTheSameFrames
 DotTests.MenuRefreshCostTests/testTheGlyphWriteAgainstTheFullRebuild
 DotTests.SettingsPageReplayProbeTests/testOpenVisitRevisitCloseReopenReplay
+# Timing-only Settings measurements skip unless DOT_SETTINGS_COST=1; they
+# print revisit and click cost and assert nothing about the value.
+DotTests.SettingsRedrawCostTests/testPageRevisitCost
+DotTests.SettingsRedrawCostTests/testReopenAndTabSwitchInstructions
+DotTests.SettingsRedrawCostTests/testSwitchClickCostOnGeneral
 # Timing test; skips itself on a host whose one-minute load is eight or more.
 DotTests.StopResponseTailTests/testTheMainActorAnswersWhileTheTailTrimRuns
 DotTests.StretchScrollTests/testEvidenceRenders

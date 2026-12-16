@@ -82,7 +82,6 @@ final class SettingsWindowController {
                 .environment(\.credentialAccess, credentialAccess)
                 .environment(\.credentialEndpoint, credentialEndpoint)
                 .environment(\.settingsPageRequest, request)
-                .environment(\.settingsRetainedContent, true)
                 #if DEBUG
                 .environment(\.settingsReplaySelection, selectionBinding)
                 #endif
