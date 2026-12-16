@@ -212,19 +212,35 @@ final class CredentialCacheTests: XCTestCase {
         XCTAssertTrue(CredentialCache().reportsReads)
     }
 
-    func testBuildingAProviderFromTheCacheReadsTheKeyOnce() throws {
+    func testBuildingAProviderFromTheCacheReadsTheKeyOnce() async throws {
         let counter = Counter()
         counter.keys[ProviderIdentifier.xiaomi] = "xiaomi-key"
         let cache = CredentialCache(reader: counter.read)
+        let keychain = MemoryCredentialKeychain()
+        let bundle = keychain.store(account: "com.anandlo.dot.cache-memory")
         var config = DotConfig.default
         config.provider = ProviderIdentifier.xiaomi
 
+        // The decrypting read belongs to the caller, off the main actor;
+        // building a provider only reads the key the cache already holds.
+        let found = await cache.resolveFound(ProviderIdentifier.xiaomi)
+        XCTAssertTrue(found)
+
         for _ in 0..<10 {
-            let provider = try ProviderRegistry.selectedProvider(config: config, credentials: cache)
+            let provider = try ProviderRegistry.selectedProvider(
+                config: config,
+                credentials: cache,
+                bundle: bundle
+            )
             XCTAssertEqual((provider as? XiaomiASRProvider)?.apiKey, "xiaomi-key")
         }
 
         XCTAssertEqual(counter.count, 1)
+        XCTAssertEqual(
+            try bundle.endpointOrigin(for: ProviderIdentifier.xiaomi),
+            "https://api.xiaomimimo.com:443",
+            "the unbound key did not bind to the service's own address"
+        )
     }
 
     func testARefusedKeyIsNotReportedAsAMissingOne() {

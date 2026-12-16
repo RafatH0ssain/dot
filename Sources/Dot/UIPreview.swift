@@ -1162,7 +1162,7 @@ enum UIPreview {
                 providers: providers,
                 tab: tab,
                 onChange: {},
-                onSetAPIKey: { _, _ in nil },
+                onSetAPIKey: { _, _, _ in nil },
                 onChangeShortcut: {},
                 onChangePasteShortcut: {},
                 onOpenWelcome: {},

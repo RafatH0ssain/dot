@@ -213,7 +213,7 @@ final class StylePillEndcapTests: XCTestCase {
         let page = AssistantPage(
             config: .constant(config),
             onChange: {},
-            onSetKey: { _, _ in nil },
+            onSetKey: { _, _, _ in nil },
             onDeleteKey: { _ in nil }
         )
         .environment(\.settingsHeadless, true)

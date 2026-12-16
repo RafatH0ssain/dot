@@ -1143,7 +1143,7 @@ final class SettingsPresentationTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in false },
             tab: tab,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: SpeechCredentialChecks(),
             allowsOffscreenChecks: false
@@ -1197,7 +1197,7 @@ final class SettingsPresentationTests: XCTestCase {
         let page = AssistantPage(
             config: .constant(config),
             onChange: {},
-            onSetKey: { _, _ in nil },
+            onSetKey: { _, _, _ in nil },
             onDeleteKey: { _ in nil }
         )
         .environment(\.settingsHeadless, true)
@@ -1220,7 +1220,7 @@ final class SettingsPresentationTests: XCTestCase {
         let page = AssistantPage(
             config: box.binding,
             onChange: {},
-            onSetKey: { _, _ in nil },
+            onSetKey: { _, _, _ in nil },
             onDeleteKey: { _ in nil }
         )
         .environment(\.settingsHeadless, true)

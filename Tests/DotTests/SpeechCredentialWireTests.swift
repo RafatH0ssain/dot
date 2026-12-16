@@ -114,7 +114,8 @@ final class SpeechCredentialWireTests: XCTestCase {
         let server = try LoopbackStub(status: 200)
         let checks = SpeechCredentialChecks(
             cache: seededCache(providerID: ProviderIdentifier.groq, key: providerKey),
-            checkCache: CredentialCheckCache()
+            checkCache: CredentialCheckCache(),
+            bundle: bound([ProviderIdentifier.groq: server.port])
         )
         let config = groqConfig(port: server.port)
 
@@ -160,7 +161,8 @@ final class SpeechCredentialWireTests: XCTestCase {
         let server = try LoopbackStub(status: 200)
         let checks = SpeechCredentialChecks(
             cache: seededCache(providerID: ProviderIdentifier.openAI, key: providerKey),
-            checkCache: CredentialCheckCache()
+            checkCache: CredentialCheckCache(),
+            bundle: bound([ProviderIdentifier.openAI: server.port])
         )
         var config = customConfig(port: server.port)
         var settings = config.settings(for: ProviderIdentifier.openAI)
@@ -202,7 +204,11 @@ final class SpeechCredentialWireTests: XCTestCase {
         let key = providerKey
         let checks = SpeechCredentialChecks(
             cache: CredentialCache(reader: { _ in .key(key) }, logsReads: false),
-            checkCache: CredentialCheckCache()
+            checkCache: CredentialCheckCache(),
+            bundle: bound([
+                ProviderIdentifier.groq: slow.port,
+                ProviderIdentifier.deepgram: fast.port,
+            ])
         )
 
         checks.check(
@@ -248,7 +254,11 @@ final class SpeechCredentialWireTests: XCTestCase {
         let key = providerKey
         let checks = SpeechCredentialChecks(
             cache: CredentialCache(reader: { _ in .key(key) }, logsReads: false),
-            checkCache: held
+            checkCache: held,
+            bundle: bound([
+                ProviderIdentifier.groq: first.port,
+                ProviderIdentifier.deepgram: second.port,
+            ])
         )
 
         checks.check(
@@ -421,7 +431,11 @@ final class SpeechCredentialWireTests: XCTestCase {
         let key = providerKey
         let checks = SpeechCredentialChecks(
             cache: CredentialCache(reader: { _ in .key(key) }, logsReads: false),
-            checkCache: held
+            checkCache: held,
+            bundle: bound([
+                ProviderIdentifier.groq: first.port,
+                ProviderIdentifier.deepgram: second.port,
+            ])
         )
         checks.check(
             providerID: ProviderIdentifier.groq,
@@ -463,6 +477,19 @@ final class SpeechCredentialWireTests: XCTestCase {
             reader: { id in id == providerID ? .key(key) : .missing },
             logsReads: false
         )
+    }
+
+    /// A bundle whose stored key is bound to the loopback address a test
+    /// configures, the state a key saved for that endpoint leaves behind.
+    private func bound(_ ports: [String: Int]) -> CredentialBundleStore {
+        let keychain = MemoryCredentialKeychain()
+        var entries: [String: String] = [:]
+        for (providerID, port) in ports {
+            entries[providerID] = providerKey
+            entries["endpoint-origin:\(providerID)"] = "http://127.0.0.1:\(port)"
+        }
+        keychain.seed(entries)
+        return keychain.store(account: "com.anandlo.dot.wire-memory")
     }
 
     private func customConfig(port: Int) -> DotConfig {

@@ -8,6 +8,8 @@ public enum ProviderRegistryError: Error, Equatable, LocalizedError {
     case missingBaseURL(String)
     /// The base URL is not an address Dot will send audio or a key to.
     case refusedEndpoint(String, EndpointPolicy.Rejection)
+    /// The Azure region is not one Dot will build a host from.
+    case invalidRegion(String)
 
     public var errorDescription: String? {
         switch self {
@@ -17,6 +19,8 @@ public enum ProviderRegistryError: Error, Equatable, LocalizedError {
             "The provider '\(id)' has no base URL."
         case .refusedEndpoint(let id, let rejection):
             "\(id.capitalized): \(rejection.localizedDescription)"
+        case .invalidRegion(let id):
+            "The provider '\(id)' needs an Azure region name of lowercase letters and digits."
         }
     }
 }
@@ -26,8 +30,9 @@ public enum ProviderRegistryError: Error, Equatable, LocalizedError {
 /// The registry is the only place that knows which providers exist; the rest
 /// of Dot works with the ``Provider`` interface alone. It is also the only
 /// place that turns a provider id into a key, and it does that through
-/// ``CredentialCache``: a provider is built from a key that has already been
-/// resolved once, so building one is never a Keychain round trip.
+/// ``CredentialCache`` and ``CredentialEndpointBinding``: a provider is built
+/// from a key that has already been resolved once, and only when that key may
+/// go to the address the request names.
 public enum ProviderRegistry {
     /// The ids of the providers Dot ships with.
     ///
@@ -55,17 +60,63 @@ public enum ProviderRegistry {
 
     /// Builds one provider.
     ///
+    /// The key the provider carries comes from
+    /// ``CredentialEndpointBinding/authorize(providerID:endpoint:purpose:credentials:bundle:)``
+    /// for the address the branch's request goes to: a key bound elsewhere, or
+    /// an unbound key at a custom address, is left out and the provider is
+    /// built without it. A caller that wants to ask a person first, such as the
+    /// press flow and a Check, awaits the confirmation before this runs, so the
+    /// binding is already written when the provider is built.
+    ///
     /// - Parameters:
     ///   - id: the provider id.
     ///   - config: the configuration the provider's settings come from.
     ///   - credentials: where the key comes from. Pass ``CredentialCache/empty``
-    ///     to build the provider without a key.
+    ///     or a cache view that answers from memory only to build the provider
+    ///     without reading the Keychain.
+    ///   - purpose: whether a person asked for this request. The availability
+    ///     probe is passive: it never binds a key and never sends one that is
+    ///     unbound or bound elsewhere.
+    ///   - bundle: the Keychain item that holds the key bindings. Tests pass an
+    ///     in-memory store so they never read the login Keychain.
     /// - Throws: ``ProviderRegistryError/unknownProvider(_:)`` when the id is
     ///   not one Dot knows.
     public static func makeProvider(
         id: String,
         config: DotConfig,
-        credentials: CredentialCache = .shared
+        credentials: CredentialCache = .shared,
+        purpose: CredentialEndpointBinding.Purpose = .active,
+        bundle: CredentialBundleStore = .shared
+    ) throws -> any Provider {
+        try buildProvider(id: id, config: config) { endpoints in
+            apiKey(
+                for: id,
+                endpoints: endpoints,
+                credentials: credentials,
+                purpose: purpose,
+                bundle: bundle
+            )
+        }
+    }
+
+    /// Builds one provider from the key function its requests use.
+    ///
+    /// Every branch asks for its key once, with the full set of addresses its
+    /// requests can contact, so the decision is always about those origins: an
+    /// Azure region's speech host and token host, and a repointed Xiaomi
+    /// endpoint, are their own origins.
+    ///
+    /// - Parameters:
+    ///   - id: the provider id.
+    ///   - config: the configuration the provider's settings come from.
+    ///   - key: the key that may be sent to the given addresses, or `nil`.
+    /// - Returns: the provider.
+    /// - Throws: ``ProviderRegistryError`` when the id or the endpoint cannot
+    ///   be used.
+    private static func buildProvider(
+        id: String,
+        config: DotConfig,
+        key: ([URL]) -> String?
     ) throws -> any Provider {
         switch id {
         case ProviderIdentifier.openAI:
@@ -73,7 +124,7 @@ public enum ProviderRegistry {
             let url = try endpoint(settings.baseURL, id: id, fallback: nil)
             return OpenAICompatibleProvider(
                 baseURL: url,
-                apiKey: apiKey(for: id, credentials: credentials),
+                apiKey: key([url]),
                 authStyle: settings.authStyle ?? .bearer,
                 temperature: settings.temperature,
                 prompt: settings.prompt,
@@ -85,7 +136,7 @@ public enum ProviderRegistry {
             let url = try endpoint(settings.baseURL, id: id, fallback: GroqProvider.defaultBaseURL)
             return GroqProvider(
                 baseURL: url,
-                apiKey: apiKey(for: id, credentials: credentials),
+                apiKey: key([url]),
                 temperature: settings.temperature,
                 prompt: settings.prompt,
                 responseFormat: settings.responseFormat ?? "json",
@@ -94,14 +145,20 @@ public enum ProviderRegistry {
         case ProviderIdentifier.azure:
             let settings = config.settings(for: id)
             let url = try optionalEndpoint(settings.baseURL, id: id)
-            let region = settings.azureRegion?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedRegion = (region?.isEmpty == false) ? region! : AzureSpeechProvider.defaultRegion
-            let mode = settings.azureRecognitionMode?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let resolvedMode = (mode?.isEmpty == false) ? mode! : AzureSpeechProvider.defaultRecognitionMode
+            let resolvedRegion = azureRegion(settings)
+            guard AzureSpeechProvider.isValidRegion(resolvedRegion) else {
+                throw ProviderRegistryError.invalidRegion(id)
+            }
+            let resolvedMode = azureMode(settings)
             let profanity = settings.azureProfanityFilter?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedProfanity = (profanity?.isEmpty == false) ? profanity! : AzureSpeechProvider.defaultProfanityFilter
             let format = settings.azureOutputFormat?.trimmingCharacters(in: .whitespacesAndNewlines)
             let resolvedFormat = (format?.isEmpty == false) ? format! : AzureSpeechProvider.defaultOutputFormat
+            let requestURLs = AzureSpeechProvider.requestURLs(
+                baseURL: url,
+                region: resolvedRegion,
+                mode: resolvedMode
+            )
             return AzureSpeechProvider(
                 baseURL: url,
                 region: resolvedRegion,
@@ -110,14 +167,14 @@ public enum ProviderRegistry {
                 outputFormat: resolvedFormat,
                 storeAudio: settings.azureStoreAudio,
                 zeroDataRetention: settings.zeroDataRetention ?? true,
-                apiKey: apiKey(for: id, credentials: credentials)
+                apiKey: key(requestURLs)
             )
         case ProviderIdentifier.deepgram:
             let settings = config.settings(for: id)
             let url = try endpoint(settings.baseURL, id: id, fallback: DeepgramProvider.defaultBaseURL)
             return DeepgramProvider(
                 baseURL: url,
-                apiKey: apiKey(for: id, credentials: credentials),
+                apiKey: key([url]),
                 smartFormat: settings.smartFormat ?? true,
                 punctuate: settings.punctuate ?? true,
                 paragraphs: settings.paragraphs ?? false,
@@ -133,7 +190,7 @@ public enum ProviderRegistry {
             let url = try endpoint(settings.baseURL, id: id, fallback: ElevenLabsProvider.defaultBaseURL)
             return ElevenLabsProvider(
                 baseURL: url,
-                apiKey: apiKey(for: id, credentials: credentials),
+                apiKey: key([url]),
                 tagAudioEvents: settings.tagAudioEvents ?? false,
                 noVerbatim: settings.noVerbatim ?? false,
                 diarize: settings.diarize ?? false,
@@ -157,7 +214,7 @@ public enum ProviderRegistry {
                 return OpenAICompatibleProvider(
                     id: id,
                     baseURL: endpoint.url,
-                    apiKey: apiKey(for: id, credentials: credentials),
+                    apiKey: key([endpoint.url]),
                     authStyle: settings.authStyle ?? .bearer,
                     temperature: settings.temperature,
                     prompt: settings.prompt,
@@ -167,7 +224,7 @@ public enum ProviderRegistry {
             }
             return XiaomiASRProvider(
                 baseURL: endpoint.url,
-                apiKey: apiKey(for: id, credentials: credentials)
+                apiKey: key([endpoint.url])
             )
         case ProviderIdentifier.apple:
             let settings = config.settings(for: id)
@@ -176,6 +233,87 @@ public enum ProviderRegistry {
         default:
             throw ProviderRegistryError.unknownProvider(id)
         }
+    }
+
+    /// The Azure region a configuration names, or the shipped default.
+    private static func azureRegion(_ settings: ProviderConfig) -> String {
+        let region = settings.azureRegion?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (region?.isEmpty == false) ? region! : AzureSpeechProvider.defaultRegion
+    }
+
+    /// The Azure recognition mode a configuration names, or the shipped default.
+    private static func azureMode(_ settings: ProviderConfig) -> String {
+        let mode = settings.azureRecognitionMode?.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (mode?.isEmpty == false) ? mode! : AzureSpeechProvider.defaultRecognitionMode
+    }
+
+    /// Every address a provider's requests can contact for a configuration.
+    ///
+    /// The origins of these addresses are what the stored key of the provider
+    /// is bound to. Azure answers on two: the speech host a transcription
+    /// posts to and the token host a check posts to. Xiaomi is the address it
+    /// is repointed at, and a provider with no address (the on-device one, or
+    /// an OpenAI-compatible row with no base URL) has none. A configuration
+    /// whose address Dot refuses, whose Azure region is not a region name, or
+    /// whose provider id is not one Dot stores keys for answers no address at
+    /// all, so nothing can be sent.
+    ///
+    /// - Parameters:
+    ///   - providerID: the provider id.
+    ///   - config: the configuration the provider's settings come from.
+    /// - Returns: the addresses, or an empty list when the configuration names
+    ///   none Dot can use.
+    public static func requestEndpoints(for providerID: String, config: DotConfig) -> [URL] {
+        guard CredentialEndpointBinding.isValidProviderID(providerID) else { return [] }
+        let settings = config.settings(for: providerID)
+        switch providerID {
+        case ProviderIdentifier.openAI:
+            guard let url = try? endpoint(settings.baseURL, id: providerID, fallback: nil) else { return [] }
+            return [url]
+        case ProviderIdentifier.groq:
+            guard let url = try? endpoint(settings.baseURL, id: providerID, fallback: GroqProvider.defaultBaseURL) else { return [] }
+            return [url]
+        case ProviderIdentifier.azure:
+            let region = azureRegion(settings)
+            guard AzureSpeechProvider.isValidRegion(region) else { return [] }
+            let stored: URL?
+            do {
+                stored = try optionalEndpoint(settings.baseURL, id: providerID)
+            } catch {
+                return []
+            }
+            return AzureSpeechProvider.requestURLs(
+                baseURL: stored,
+                region: region,
+                mode: azureMode(settings)
+            )
+        case ProviderIdentifier.deepgram:
+            guard let url = try? endpoint(settings.baseURL, id: providerID, fallback: DeepgramProvider.defaultBaseURL) else { return [] }
+            return [url]
+        case ProviderIdentifier.elevenLabs:
+            guard let url = try? endpoint(settings.baseURL, id: providerID, fallback: ElevenLabsProvider.defaultBaseURL) else { return [] }
+            return [url]
+        case ProviderIdentifier.xiaomi:
+            let endpoint = storedEndpoint(config: config)
+            return EndpointPolicy.validate(endpoint.url) == nil ? [endpoint.url] : []
+        default:
+            return []
+        }
+    }
+
+    /// The first address a provider's requests go to for a configuration.
+    ///
+    /// The one-address form of ``requestEndpoints(for:config:)`` for callers
+    /// that only need to name an address; a binding decision must use the
+    /// full list.
+    ///
+    /// - Parameters:
+    ///   - providerID: the provider id.
+    ///   - config: the configuration the provider's settings come from.
+    /// - Returns: the address, or `nil` when the configuration names none Dot
+    ///   can use.
+    public static func requestEndpoint(for providerID: String, config: DotConfig) -> URL? {
+        requestEndpoints(for: providerID, config: config).first
     }
 
     /// Reads the base URL a provider's settings name, and refuses one Dot will
@@ -277,26 +415,47 @@ public enum ProviderRegistry {
 
     /// Builds the provider the configuration selects.
     ///
+    /// - Parameters:
+    ///   - config: the configuration.
+    ///   - credentials: where the key comes from.
+    ///   - purpose: whether a person asked for this request.
+    ///   - bundle: the Keychain item that holds the key bindings.
     /// - Throws: ``ProviderRegistryError/unknownProvider(_:)`` when the
     ///   configuration names a provider Dot does not know.
     public static func selectedProvider(
         config: DotConfig,
-        credentials: CredentialCache = .shared
+        credentials: CredentialCache = .shared,
+        purpose: CredentialEndpointBinding.Purpose = .active,
+        bundle: CredentialBundleStore = .shared
     ) throws -> any Provider {
-        try makeProvider(id: config.provider, config: config, credentials: credentials)
+        try makeProvider(
+            id: config.provider,
+            config: config,
+            credentials: credentials,
+            purpose: purpose,
+            bundle: bundle
+        )
     }
 
     /// The providers that can be used right now.
     ///
     /// The Settings menu lists exactly these, so a provider that is not
-    /// running is never offered.
+    /// running is never offered. The question is passive: a probe never binds a
+    /// key and never sends one that is unbound or bound to another address.
     public static func availableProviders(
         config: DotConfig,
-        credentials: CredentialCache = .shared
+        credentials: CredentialCache = .shared,
+        bundle: CredentialBundleStore = .shared
     ) async -> [any Provider] {
         var available: [any Provider] = []
         for id in builtInIDs {
-            guard let provider = try? makeProvider(id: id, config: config, credentials: credentials)
+            guard let provider = try? makeProvider(
+                id: id,
+                config: config,
+                credentials: credentials,
+                purpose: .passive,
+                bundle: bundle
+            )
             else { continue }
             if await provider.isAvailable() {
                 available.append(provider)
@@ -307,10 +466,12 @@ public enum ProviderRegistry {
 
     /// Asks a provider's service whether it accepts a key.
     ///
-    /// The provider is built from the key the caller already resolved, so this
-    /// never touches the Keychain: the caller is the one that knows how to read
-    /// a key off the main thread. A provider that cannot be built from the
-    /// stored settings answers with the reason instead of a request.
+    /// The caller has already decided that this key may be sent, because it
+    /// came from
+    /// ``CredentialEndpointBinding/authorize(providerID:endpoint:purpose:credentials:bundle:)``
+    /// or from text the person typed, so the provider is built from it as
+    /// given. This never touches the Keychain. A provider that cannot be built
+    /// from the stored settings answers with the reason instead of a request.
     ///
     /// - Parameters:
     ///   - id: the provider id.
@@ -322,16 +483,11 @@ public enum ProviderRegistry {
         config: DotConfig,
         apiKey: String?
     ) async -> CredentialCheck {
-        let seeded = CredentialCache(
-            reader: { providerID in
-                guard providerID == id, let apiKey, !apiKey.isEmpty else { return .missing }
-                return .key(apiKey)
-            },
-            logsReads: false
-        )
         let provider: any Provider
         do {
-            provider = try makeProvider(id: id, config: config, credentials: seeded)
+            provider = try buildProvider(id: id, config: config) { _ in
+                CredentialVerifier.credential(apiKey)
+            }
         } catch {
             if case ProviderRegistryError.unknownProvider = error {
                 return .unavailable(error.localizedDescription)
@@ -344,15 +500,64 @@ public enum ProviderRegistry {
         return await verifying.verifyCredentials()
     }
 
-    /// The API key of a provider, from the session cache.
+    /// The API key of a provider, when the key may go to every address.
+    ///
+    /// The one function a provider's key comes from.
+    /// ``CredentialEndpointBinding/authorize(providerID:endpoints:purpose:credentials:bundle:)``
+    /// decides: a key bound to other origins, an unbound key at a custom
+    /// address, and any key a passive request would send are left out; the
+    /// caller that wants to ask a person awaits ``CredentialEndpointFlow``
+    /// first, and the binding is written when this asks again.
     ///
     /// - Parameters:
     ///   - providerID: the provider id.
-    ///   - credentials: the cache that owns the one decryption per session.
-    public static func apiKey(for providerID: String, credentials: CredentialCache) -> String? {
-        guard let key = credentials.key(for: providerID), !key.isEmpty else {
-            return nil
-        }
+    ///   - endpoints: every address the provider's requests can contact.
+    ///   - credentials: the cache that holds the resolved keys.
+    ///   - purpose: whether a person asked for this request.
+    ///   - bundle: the Keychain item that holds the bindings.
+    /// - Returns: the key, or `nil` when one may not be sent.
+    public static func apiKey(
+        for providerID: String,
+        endpoints: [URL],
+        credentials: CredentialCache,
+        purpose: CredentialEndpointBinding.Purpose = .active,
+        bundle: CredentialBundleStore = .shared
+    ) -> String? {
+        guard case .allowed(let key) = CredentialEndpointBinding.authorize(
+            providerID: providerID,
+            endpoints: endpoints,
+            purpose: purpose,
+            credentials: credentials,
+            bundle: bundle
+        ), !key.isEmpty else { return nil }
         return key
+    }
+
+    /// The API key of a provider, when the key may go to that address.
+    ///
+    /// The one-address form of ``apiKey(for:endpoints:credentials:purpose:bundle:)``
+    /// for callers that name a single address.
+    ///
+    /// - Parameters:
+    ///   - providerID: the provider id.
+    ///   - endpoint: the address the provider's request goes to.
+    ///   - credentials: the cache that holds the resolved keys.
+    ///   - purpose: whether a person asked for this request.
+    ///   - bundle: the Keychain item that holds the bindings.
+    /// - Returns: the key, or `nil` when one may not be sent.
+    public static func apiKey(
+        for providerID: String,
+        endpoint: URL,
+        credentials: CredentialCache,
+        purpose: CredentialEndpointBinding.Purpose = .active,
+        bundle: CredentialBundleStore = .shared
+    ) -> String? {
+        apiKey(
+            for: providerID,
+            endpoints: [endpoint],
+            credentials: credentials,
+            purpose: purpose,
+            bundle: bundle
+        )
     }
 }

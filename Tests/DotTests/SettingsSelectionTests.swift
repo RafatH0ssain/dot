@@ -28,7 +28,7 @@ final class SettingsSelectionTests: XCTestCase {
 
         init(
             config: DotConfig,
-            setKey: @escaping (String, String) async -> String? = { _, _ in nil },
+            setKey: @escaping (String, String, [URL]?) async -> String? = { _, _, _ in nil },
             cache: CredentialCache = .shared,
             checkCache: any CredentialCheckCaching = CredentialCheckCache(),
             runsChecks: Bool = false,
@@ -36,7 +36,8 @@ final class SettingsSelectionTests: XCTestCase {
             modelPreview: [AvailableModel]? = nil
         ) {
             let store = ConfigStore(config: config)
-            let credentials = SpeechCredentialChecks(cache: cache, checkCache: checkCache)
+            let bundle = Self.bindings(for: config)
+            let credentials = SpeechCredentialChecks(cache: cache, checkCache: checkCache, bundle: bundle)
             let tally = Tally()
             self.credentials = credentials
             self.store = store
@@ -54,7 +55,8 @@ final class SettingsSelectionTests: XCTestCase {
                 modelPreview: modelPreview,
                 credentials: credentials,
                 allowsOffscreenChecks: runsChecks,
-                keyField: keyField
+                keyField: keyField,
+                credentialBundle: bundle
             )
             self.view = view
             let host = NSHostingView(rootView: AnyView(view.environment(\.settingsHeadless, true)))
@@ -64,6 +66,22 @@ final class SettingsSelectionTests: XCTestCase {
                 host.layoutSubtreeIfNeeded()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.02))
             }
+        }
+
+        /// A bundle whose stored keys are bound to the addresses the starting
+        /// configuration names, the state a saved key leaves behind.
+        static func bindings(for config: DotConfig) -> CredentialBundleStore {
+            let keychain = MemoryCredentialKeychain()
+            var entries: [String: String] = [:]
+            for (providerID, settings) in config.providers {
+                guard let base = settings.baseURL,
+                      let url = URL(string: base),
+                      let origin = EndpointOrigin(url: url)
+                else { continue }
+                entries["endpoint-origin:\(providerID)"] = origin.description
+            }
+            keychain.seed(entries)
+            return keychain.store(account: "com.anandlo.dot.selection-memory")
         }
 
         /// Picks a row the way the dropdown does: through the page's binding.
@@ -224,7 +242,7 @@ final class SettingsSelectionTests: XCTestCase {
                 mirror.material = store.config.hudMaterial
                 mirror.mode = store.config.recordingMode
             },
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {}
         )
         let host = NSHostingView(rootView: AnyView(view.environment(\.settingsHeadless, true)))
@@ -280,7 +298,7 @@ final class SettingsSelectionTests: XCTestCase {
     /// The page says the Keychain refused the key, with the writer's words.
     func testARefusedKeySaveIsShownOnThePage() async throws {
         let refusal = "The Keychain did not give the key back."
-        let harness = Harness(config: keyedConfig(), setKey: { _, _ in refusal })
+        let harness = Harness(config: keyedConfig(), setKey: { _, _, _ in refusal })
         await harness.save("sk-test-key-0123456789abcdef")
 
         let status = harness.credentials.status
@@ -298,11 +316,11 @@ final class SettingsSelectionTests: XCTestCase {
     /// The next successful save replaces the refusal.
     func testASavedKeyReplacesTheRefusalOnThePage() async throws {
         let refusal = "The Keychain did not give the key back."
-        let harness = Harness(config: keyedConfig(), setKey: { _, _ in refusal })
+        let harness = Harness(config: keyedConfig(), setKey: { _, _, _ in refusal })
         await harness.save("sk-test-key-0123456789abcdef")
         XCTAssertEqual(harness.credentials.status, .notSaved(refusal), "the refusal was never shown")
 
-        let saved = Harness(config: keyedConfig(), setKey: { _, _ in nil })
+        let saved = Harness(config: keyedConfig(), setKey: { _, _, _ in nil })
         await saved.save("sk-test-key-0123456789abcdef")
         XCTAssertNotEqual(
             saved.credentials.status,
@@ -400,40 +418,28 @@ final class SettingsSelectionTests: XCTestCase {
 
         let before = await recording.recorded().count
         harness.pick("openai")
-        let askedAfterPick = await waitFor {
-            let names = await recording.recorded()
-            return names.count > before
-        }
-        XCTAssertTrue(askedAfterPick, "the pick asked nothing")
-
-        let shipped = "https://api.openai.com/v1"
-        let shippedWithStoredKey = CredentialCheckCache.entry(
-            providerID: ProviderIdentifier.openAI,
-            baseURL: shipped,
-            authStyle: style,
-            credential: storedKey
-        )
-        let shippedWithTypedKey = CredentialCheckCache.entry(
-            providerID: ProviderIdentifier.openAI,
-            baseURL: shipped,
-            authStyle: style,
-            credential: typedKey
-        )
-        let asked = Array(await recording.recorded().dropFirst(before))
-        XCTAssertEqual(
-            asked.first,
-            shippedWithStoredKey,
-            "the pick asked the shipped row with the key typed for the custom row"
-        )
-        XCTAssertFalse(asked.contains(typedForCustom), "the typed key survived the pick")
-        XCTAssertFalse(
-            asked.contains(shippedWithTypedKey),
-            "the typed key was sent to the row that replaced its own"
-        )
         XCTAssertEqual(
             harness.store.config.provider,
             ProviderIdentifier.openAI,
             "the pick did not move the configuration"
+        )
+        XCTAssertEqual(
+            harness.store.config.settings(for: ProviderIdentifier.openAI).baseURL,
+            "https://api.openai.com/v1",
+            "the pick did not move the endpoint to the shipped row"
+        )
+        // The stored key is bound to the custom address, so the automatic check
+        // the pick starts is passive and sends it nowhere; the typed key was
+        // dropped with the row it was typed for.
+        try? await Task.sleep(for: .milliseconds(800))
+        let asked = Array(await recording.recorded().dropFirst(before))
+        XCTAssertFalse(
+            asked.contains { $0.contains(typedKey) },
+            "the pick asked the shipped row with the key typed for the custom row"
+        )
+        XCTAssertFalse(
+            asked.contains { $0.contains(storedKey) },
+            "an automatic check sent a key bound to another address"
         )
     }
 
@@ -902,7 +908,7 @@ final class SpeechConnectionSourceGuardTests: XCTestCase {
                     providers: providers,
                     tab: tab,
                     onChange: {},
-                    onSetAPIKey: { _, _ in nil },
+                    onSetAPIKey: { _, _, _ in nil },
                     onChangeShortcut: {}
                 )
                 .environment(\.settingsHeadless, true)

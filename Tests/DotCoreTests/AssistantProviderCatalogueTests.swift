@@ -519,6 +519,128 @@ final class AssistantProviderCatalogueTests: XCTestCase {
         )
     }
 
+    /// The address a caller asks about before a chat request is the address
+    /// the provider is built from: the trusted discovered route, the typed
+    /// address, or the row's own, and a row with no address and nothing typed
+    /// is refused.
+    func testTheRequestTargetIsTheAddressTheProviderIsBuiltFrom() throws {
+        var openCode = AssistantSettings(providerID: "opencode-go", model: "claude-haiku-5-5")
+        openCode.discoveredModel = discovered()
+        XCTAssertEqual(
+            try AssistantProviderCatalogue.requestTarget(settings: openCode).baseURL.absoluteString,
+            "https://opencode.ai/inference/go/anthropic/v1"
+        )
+
+        XCTAssertEqual(
+            try AssistantProviderCatalogue.requestTarget(
+                settings: AssistantSettings(providerID: "openai")
+            ).baseURL.absoluteString,
+            "https://api.openai.com/v1"
+        )
+
+        var typed = AssistantSettings(providerID: "openai")
+        typed.baseURL = "https://proxy.example.com/v1"
+        XCTAssertEqual(
+            try AssistantProviderCatalogue.requestTarget(settings: typed).baseURL.absoluteString,
+            "https://proxy.example.com/v1"
+        )
+
+        XCTAssertThrowsError(
+            try AssistantProviderCatalogue.requestTarget(
+                settings: AssistantSettings(providerID: "custom")
+            ),
+            "a row with no address and nothing typed has no request address"
+        ) { error in
+            guard case ProviderError.unavailable = error else {
+                return XCTFail("expected unavailable, got \(error)")
+            }
+        }
+    }
+
+    /// The models request the check and the model list send keeps the row's
+    /// address when the model's trusted route moves the chat request: the two
+    /// requests can name different hosts, or one host on a different port.
+    func testTheModelsRequestKeepsTheRowsAddressWhenTheModelRoutesElsewhere() throws {
+        var xiaomi = AssistantSettings(providerID: "xiaomi", model: "mimo-v2.6-flash")
+        xiaomi.discoveredModel = discovered(
+            id: "mimo-v2.6-flash",
+            style: .openAICompatible,
+            baseURL: "https://token-plan-cn.xiaomimimo.com/v1"
+        )
+        XCTAssertEqual(
+            try AssistantProviderCatalogue.requestTarget(settings: xiaomi).baseURL.absoluteString,
+            "https://token-plan-cn.xiaomimimo.com/v1",
+            "the chat request follows the subscription route the service published"
+        )
+        XCTAssertEqual(
+            try AssistantModelCatalog.requestURL(settings: xiaomi).absoluteString,
+            "https://api.xiaomimimo.com/v1/models",
+            "the models request keeps the row's own address"
+        )
+        XCTAssertEqual(
+            try AssistantModelCatalog.makeRequest(settings: xiaomi, apiKey: "key").url?.absoluteString,
+            "https://api.xiaomimimo.com/v1/models"
+        )
+
+        var ported = AssistantSettings(providerID: "openai", model: "gpt-6-luna")
+        ported.discoveredModel = discovered(
+            id: "gpt-6-luna",
+            style: .openAICompatible,
+            baseURL: "https://api.openai.com:8443/v1"
+        )
+        XCTAssertEqual(
+            try AssistantProviderCatalogue.requestTarget(settings: ported).baseURL.absoluteString,
+            "https://api.openai.com:8443/v1"
+        )
+        XCTAssertEqual(
+            try AssistantModelCatalog.requestURL(settings: ported).absoluteString,
+            "https://api.openai.com/v1/models",
+            "a port the route names is not the port the models request reaches"
+        )
+    }
+
+    /// The binding decision reads every origin the key can go to: the chat
+    /// request's and the models request's, on one host or on two.
+    func testTheRequestEndpointsCoverTheChatRouteAndTheModelsRequest() throws {
+        var xiaomi = AssistantSettings(providerID: "xiaomi", model: "mimo-v2.6-flash")
+        xiaomi.discoveredModel = discovered(
+            id: "mimo-v2.6-flash",
+            style: .openAICompatible,
+            baseURL: "https://token-plan-cn.xiaomimimo.com/v1"
+        )
+        let xiaomiOrigins = EndpointOriginSet(
+            urls: try AssistantProviderCatalogue.requestEndpoints(settings: xiaomi)
+        )
+        XCTAssertEqual(
+            xiaomiOrigins?.description,
+            "https://api.xiaomimimo.com:443,https://token-plan-cn.xiaomimimo.com:443"
+        )
+
+        var ported = AssistantSettings(providerID: "openai", model: "gpt-6-luna")
+        ported.discoveredModel = discovered(
+            id: "gpt-6-luna",
+            style: .openAICompatible,
+            baseURL: "https://api.openai.com:8443/v1"
+        )
+        let portedOrigins = EndpointOriginSet(
+            urls: try AssistantProviderCatalogue.requestEndpoints(settings: ported)
+        )
+        XCTAssertEqual(
+            portedOrigins?.description,
+            "https://api.openai.com:443,https://api.openai.com:8443"
+        )
+
+        XCTAssertEqual(
+            EndpointOriginSet(
+                urls: try AssistantProviderCatalogue.requestEndpoints(
+                    settings: AssistantSettings(providerID: "openai", model: "gpt-6-luna")
+                )
+            )?.description,
+            "https://api.openai.com:443",
+            "one origin when the chat request and the models request share an address"
+        )
+    }
+
     func testAModelThatRejectsATemperatureIsSentNone() throws {
         var settings = AssistantSettings(providerID: "openai", model: "gpt-6-luna", temperature: 0.7)
         settings.discoveredModel = DiscoveredModel(

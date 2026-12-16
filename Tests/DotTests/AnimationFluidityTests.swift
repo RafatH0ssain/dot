@@ -543,7 +543,7 @@ final class AnimationFluidityTests: XCTestCase {
                     providers: providers,
                     tab: tab,
                     onChange: {},
-                    onSetAPIKey: { _, _ in nil },
+                    onSetAPIKey: { _, _, _ in nil },
                     onChangeShortcut: {}
                 )
                 .environment(\.settingsHeadless, true)
@@ -774,7 +774,7 @@ final class AnimationFluidityTests: XCTestCase {
                     providers: providers,
                     tab: tab,
                     onChange: {},
-                    onSetAPIKey: { _, _ in nil },
+                    onSetAPIKey: { _, _, _ in nil },
                     onChangeShortcut: {}
                 )
                 .environment(\.settingsHeadless, true)

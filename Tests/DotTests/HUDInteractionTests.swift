@@ -434,7 +434,7 @@ final class HUDInteractionTests: XCTestCase {
             store: store,
             providers: [],
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             onClose: { closed.fulfill() }
         )

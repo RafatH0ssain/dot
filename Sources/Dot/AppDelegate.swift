@@ -31,6 +31,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         recorder: Recorder = Recorder(),
         historyURL: URL = HistoryStore.defaultURL(),
         access: CredentialAccessEnvironment = .live,
+        endpoints: CredentialEndpointEnvironment = .live,
         readsStoredConfiguration: Bool = true,
         configuration: DotConfig? = nil,
         configurationLoader: ((CredentialProbe) -> Void)? = nil
@@ -39,6 +40,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.recorder = recorder
         self.historyURL = historyURL
         self.access = access
+        self.endpoints = endpoints
         self.configStore = configuration.map(ConfigStore.init(config:)) ?? ConfigStore()
         self.injectedConfigurationLoader = configurationLoader
         self.credentials = access.credentials
@@ -158,6 +160,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let credentials: CredentialCache
     /// The explanation and its injected touchpoints.
     private let access: CredentialAccessEnvironment
+    /// The endpoint confirmation and the Keychain item that holds the bindings.
+    private let endpoints: CredentialEndpointEnvironment
     /// Whether this delegate reads the person's configuration at launch.
     private let readsStoredConfiguration: Bool
     /// Keeps the press callback and the Stop that follows it from both rebuilding.
@@ -309,7 +313,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     return true
                 }
                 return self.credentialAccessControl.request(providerID, completion)
-            }
+            },
+            endpointControl: endpoints.control,
+            bundle: endpoints.bundle
         ),
         textFields: AccessibilityTextFieldAccess.shared,
         copy: { text in Paste.copy(text) }
@@ -362,6 +368,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The explanation and the read it started. A second keyed press is a no-op
     /// until this action has finished.
     private var credentialAccessBusy = false
+    /// A press's endpoint confirmation, from the moment the press hands it to
+    /// its task until the answer arrives. A press made while one waits is
+    /// ignored, so no second alert stacks on the first.
+    private var endpointPressBusy = false
+    /// Whether an endpoint confirmation is on screen, or a press is about to
+    /// put one there. The stop and cancel paths never read this.
+    private var endpointConfirmationPending: Bool {
+        endpointPressBusy || endpoints.control.hasPendingQuestion
+    }
     private var credentialReadObserver: NotificationObserverBox?
     /// What the launch correction did, so a key that arrives later in the same
     /// launch can still move the app onto the service that key belongs to.
@@ -1298,13 +1313,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func debugNoteTakeStarted() {
         endFirstUseWarmUpForTake()
     }
+
+    /// The key the built provider carries, for the endpoint-binding tests.
+    var debugBuiltProviderKey: String? {
+        (provider as? OpenAICompatibleProvider)?.apiKey
+    }
+
+    /// How many endpoint confirmations have been answered, for the tests.
+    private(set) var debugEndpointAnswers = 0
 #endif
 
     /// Tells the ready card which service dictation goes to, and a masked hint
     /// of the key in use. The key is served from the credential cache, so this
     /// never pays a Keychain round trip.
     private func refreshReadyCard() {
-        let key = credentials.resolvedKey(for: config.provider)
+        // The hint names the key the next request would carry: a key bound to
+        // another address, or one a passive check may not send, is not shown.
+        let requestEndpoints = ProviderRegistry.requestEndpoints(for: config.provider, config: config)
+        let key: String?
+        if !requestEndpoints.isEmpty,
+           case .allowed(let allowed) = CredentialEndpointBinding.authorize(
+            providerID: config.provider,
+            endpoints: requestEndpoints,
+            purpose: .passive,
+            credentials: resolvedCredentialCache,
+            bundle: endpoints.bundle
+           ) {
+            key = allowed
+        } else {
+            key = nil
+        }
         hud.setActiveService(
             activeServiceLabel,
             keyHint: MaskedKey.describe(key) ?? ""
@@ -1508,6 +1546,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 Log.shared.info("credential.access.busy")
                 return
             }
+            guard !endpointConfirmationPending else {
+                Log.shared.info("credential.endpoint.busy", ["provider": .string(config.provider)])
+                return
+            }
             startRecording()
         case .working:
             startRecording()
@@ -1541,6 +1583,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         case .start:
             guard !credentialAccessBusy else {
                 Log.shared.info("credential.access.busy")
+                return
+            }
+            guard !endpointConfirmationPending else {
+                Log.shared.info("credential.endpoint.busy", ["provider": .string(config.provider)])
                 return
             }
             if trigger == .keyboard {
@@ -1620,6 +1666,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // a moment later, after asking the system for a microphone.
         guard !quitPending else { return }
         guard state == .idle else { return }
+        // A press made while an endpoint confirmation waits is ignored: the
+        // alert is the answer to the press that asked for it, and a second
+        // press must not stack another alert on top.
+        guard !endpointConfirmationPending else {
+            Log.shared.info("credential.endpoint.busy", ["provider": .string(config.provider)])
+            return
+        }
         let selectedID = config.provider
         let signature = providerSignature
         if ProviderPreset.requiresKey(for: selectedID),
@@ -1628,12 +1681,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                signature: signature,
                onContinue: { [weak self] resolved in
                    guard let self, resolved else { return }
-                   self.applyFirstUseRebuild(providerID: selectedID, signature: signature)
+                   self.applyFirstUseRebuild(
+                       providerID: selectedID,
+                       signature: signature,
+                       askingEndpointConfirmation: true
+                   )
                    self.refreshProviders()
                    self.refreshReadyCard()
                },
                onDefer: {}
            ) {
+            return
+        }
+        // A stored key bound to another address, or never bound at a custom
+        // one, is asked about before the press sends it. The alert is the
+        // answer to this press, as the first-read explanation is.
+        if confirmEndpointForPress(providerID: selectedID, signature: signature) {
             return
         }
         startedFromHotkey = fromHotkey
@@ -1711,9 +1774,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ) async {
         let readsBefore = credentials.readCount
         credentials.retryDenied(for: providerID)
-        let key = await credentials.resolved(for: providerID)
+        let found = await credentials.resolveFound(providerID)
         let performedRead = credentials.readCount > readsBefore
-        if performedRead, let key, !key.isEmpty {
+        if performedRead, found {
             let signatureReader = access.runningSignature
             let signature = await Task.detached(
                 priority: .utility,
@@ -1724,14 +1787,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 recordedAccessSignature = signature
             }
             Log.shared.info("credential.access.resolved", ["provider": .string(providerID)])
-        } else if key == nil {
+        } else if !found {
             let reason = access.observation(providerID)?.failure ?? .failed
             Log.shared.info("credential.access.\(reason.rawValue)", [
                 "provider": .string(providerID),
             ])
         }
         access.focus.restore()
-        onContinue(key != nil)
+        onContinue(found)
     }
 
     /// Asks for the microphone when the system has not answered yet.
@@ -2541,7 +2604,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // queued behind this stop. A key that appeared in Settings is a new
             // answer even when the provider itself is still non-nil.
             if provider != nil { credentialRebuildGate.forget(selectedID) }
-            if !ProviderPreset.canBuildWithoutKey(config), credentials.resolvedKey(for: selectedID) == nil {
+            if !ProviderPreset.canBuildWithoutKey(config), !credentials.hasResolvedKey(for: selectedID) {
                 await CredentialFirstUse.resolve(selectedID, cache: credentials)
             }
             try Task.checkCancellation()
@@ -3338,10 +3401,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func rebuildProvider() {
         providerSignature = ProviderSignature(provider: config.provider, providers: config.providers)
         providerBuildGeneration = credentials.generation(for: config.provider)
-        providerBuiltWithoutKey = credentials.resolvedKey(for: config.provider) == nil
+        providerBuiltWithoutKey = !credentials.hasResolvedKey(for: config.provider)
         refreshReadyCard()
         do {
-            provider = try ProviderRegistry.selectedProvider(config: config, credentials: resolvedCredentialCache)
+            provider = try ProviderRegistry.selectedProvider(
+                config: config,
+                credentials: resolvedCredentialCache,
+                purpose: .active,
+                bundle: endpoints.bundle
+            )
             Log.shared.info("provider.selected", ["provider": .string(provider?.id ?? "")])
         } catch {
             provider = nil
@@ -3380,11 +3448,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// It must never be the call that reads the Keychain: the first read is made
     /// by an explicit action, off the main actor and awaited to its answer.
     private var resolvedCredentialCache: CredentialCache {
-        let credentials = self.credentials
-        return CredentialCache(reader: { id in
-            guard let key = credentials.resolvedKey(for: id), !key.isEmpty else { return .missing }
-            return .key(key)
-        }, logsReads: false)
+        CredentialCache.memoryOnly(of: credentials)
     }
 
     /// Reads the bundle on the first recording that needs this provider.
@@ -3406,8 +3470,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The key can arrive in Settings while a provider built without it is
         // still running. An old gate decision must not suppress that rebuild.
         if provider != nil { credentialRebuildGate.forget(id) }
-        if ProviderPreset.canBuildWithoutKey(config) || credentials.resolvedKey(for: id) != nil {
-            applyFirstUseRebuild(providerID: id, signature: signature)
+        if ProviderPreset.canBuildWithoutKey(config) || credentials.hasResolvedKey(for: id) {
+            applyFirstUseRebuild(providerID: id, signature: signature, askingEndpointConfirmation: true)
             return
         }
         let credentials = self.credentials
@@ -3416,17 +3480,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             await CredentialFirstUse.resolve(id, cache: credentials) {
                 await MainActor.run {
                     guard let self else { return }
-                    self.applyFirstUseRebuild(providerID: id, signature: signature)
+                    self.applyFirstUseRebuild(
+                        providerID: id,
+                        signature: signature,
+                        askingEndpointConfirmation: true
+                    )
                 }
             }
         }
     }
 
+    /// Asks before a press sends a stored key to a new address.
+    ///
+    /// The origin a key is bound to lives beside the key in the Keychain item.
+    /// When the configuration now names another origin, or names a custom one
+    /// and the key has never been bound, the press is the active use that
+    /// asks. Continue binds the new origin and rebuilds the provider with the
+    /// key; Not Now leaves the binding alone and rebuilds without the key, the
+    /// same state as a provider that has none. Either way the press is
+    /// consumed: the alert is the answer to it, as the first-read explanation
+    /// is.
+    ///
+    /// - Parameters:
+    ///   - providerID: the provider the press selected.
+    ///   - signature: the configuration the press was made under.
+    /// - Returns: whether the confirmation took the press.
+    private func confirmEndpointForPress(providerID: String, signature: ProviderSignature?) -> Bool {
+        guard !endpointConfirmationPending else {
+            Log.shared.info("credential.endpoint.busy", ["provider": .string(providerID)])
+            return true
+        }
+        guard ProviderPreset.requiresKey(for: providerID),
+              config.provider == providerID
+        else { return false }
+        let requestEndpoints = ProviderRegistry.requestEndpoints(for: providerID, config: config)
+        guard !requestEndpoints.isEmpty else { return false }
+        let decision = CredentialEndpointBinding.authorize(
+            providerID: providerID,
+            endpoints: requestEndpoints,
+            purpose: .active,
+            credentials: resolvedCredentialCache,
+            bundle: endpoints.bundle
+        )
+        guard case .needsConfirmation = decision else { return false }
+        credentialPressID = providerID
+        credentialPressSignature = signature
+        if provider != nil { credentialRebuildGate.forget(providerID) }
+        Log.shared.info("credential.endpoint.explain", ["provider": .string(providerID)])
+        endpointPressBusy = true
+        let control = endpoints.control
+        let bundle = endpoints.bundle
+        let cache = resolvedCredentialCache
+        Task { @MainActor [weak self] in
+            let answer = await CredentialEndpointFlow.continuing(
+                decision,
+                providerID: providerID,
+                endpoints: requestEndpoints,
+                purpose: .active,
+                control: control,
+                credentials: cache,
+                bundle: bundle
+            )
+            guard let self else { return }
+            self.endpointPressBusy = false
+            switch answer {
+            case .allowed:
+                Log.shared.info("credential.endpoint.bound", ["provider": .string(providerID)])
+            default:
+                Log.shared.info("credential.endpoint.deferred", ["provider": .string(providerID)])
+            }
+            #if DEBUG
+            self.debugEndpointAnswers += 1
+            #endif
+            self.rebuildProvider()
+            self.refreshProviders()
+            self.refreshReadyCard()
+        }
+        return true
+    }
+
     /// The one main-actor decision shared by the press callback and a Stop.
-    private func applyFirstUseRebuild(providerID: String, signature: ProviderSignature?) {
+    ///
+    /// - Parameters:
+    ///   - providerID: the provider whose key was resolved.
+    ///   - signature: the configuration the press was made under.
+    ///   - askingEndpointConfirmation: whether this rebuild answers a press, so
+    ///     a stored key bound to another address is asked about before the
+    ///     provider carries it. A Stop never puts that alert on screen: it
+    ///     rebuilds without the key instead.
+    private func applyFirstUseRebuild(
+        providerID: String,
+        signature: ProviderSignature?,
+        askingEndpointConfirmation: Bool = false
+    ) {
         guard credentialPressID == providerID, credentialPressSignature == signature else { return }
         let ready = ProviderPreset.canBuildWithoutKey(config)
-            || (credentials.isResolved(providerID) && credentials.resolvedKey(for: providerID) != nil)
+            || credentials.hasResolvedKey(for: providerID)
         credentialRebuildGate.perform(
             providerID: providerID,
             selectedProviderID: config.provider,
@@ -3434,6 +3583,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ready: ready,
             generation: credentials.generation(for: providerID)
         ) {
+            if askingEndpointConfirmation,
+               self.confirmEndpointForPress(providerID: providerID, signature: signature) {
+                return
+            }
             self.rebuildProvider()
             self.refreshProviders()
             self.refreshReadyCard()
@@ -3456,13 +3609,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let current = config
         let resolved = resolvedCredentialCache
         let storedProviderIDs = access.storedProviderIDs
+        let bundle = endpoints.bundle
         Task.detached(priority: .userInitiated) { [weak self] in
             let storedIDs = storedProviderIDs(ProviderRegistry.builtInIDs)
             let entries = MenuBuilder.providerRows(config: current) { storedIDs.contains($0) }
 
             let available = await ProviderRegistry.availableProviders(
                 config: current,
-                credentials: resolved
+                credentials: resolved,
+                bundle: bundle
             )
 
             var map: [String: Bool] = [:]
@@ -3512,7 +3667,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard let self else { return }
                 do {
                     let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-                    try await CredentialStore.write(trimmed, providerID: providerID)
+                    // A key typed from the menu is for the service the
+                    // configuration selects now: it is bound to that address in
+                    // the same Keychain write.
+                    if let endpoint = ProviderRegistry.requestEndpoint(for: providerID, config: self.config) {
+                        try await CredentialStore.write(trimmed, providerID: providerID, endpoint: endpoint)
+                    } else {
+                        try await CredentialStore.write(trimmed, providerID: providerID)
+                    }
                     self.credentials.invalidate(providerID)
                     self.credentials.store(trimmed, for: providerID)
                     AssistantStoredKeysCache.invalidate()
@@ -3564,7 +3726,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return .failure("Paste a key first.", providerName: preset.name)
         }
         do {
-            try await CredentialStore.write(key, providerID: preset.providerID)
+            // The row the person picked names the address: the key is bound to
+            // its origin in the same Keychain write, and the configuration is
+            // still untouched if the Keychain refuses.
+            var trial = config
+            preset.apply(to: &trial)
+            if let endpoint = ProviderRegistry.requestEndpoint(for: preset.providerID, config: trial) {
+                try await CredentialStore.write(key, providerID: preset.providerID, endpoint: endpoint)
+            } else {
+                try await CredentialStore.write(key, providerID: preset.providerID)
+            }
             credentials.invalidate(preset.providerID)
             credentials.store(key, for: preset.providerID)
             AssistantStoredKeysCache.invalidate()
@@ -3671,7 +3842,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     ///
     /// A selection is named after the row that presents it, not after the
     /// implementation type: the menu says what the person picked. A provider id
-    /// with no offered row — one an earlier build wrote — is named the custom
+    /// with no offered row, one an earlier build wrote, is named the custom
     /// endpoint the picker shows it as.
     private var selectedProviderName: String {
         ProviderPreset.presenting(config).name
@@ -3837,11 +4008,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     ])
                 }
             },
-            onSetAPIKey: { [weak self] secret, providerID in
+            onSetAPIKey: { [weak self] secret, providerID, endpoints in
                 guard let self else { return "Dot is not running." }
                 do {
                     let trimmed = secret.trimmingCharacters(in: .whitespacesAndNewlines)
-                    try await CredentialStore.write(trimmed, providerID: providerID)
+                    // The page that holds the key knows every address it will be
+                    // used at: the key is bound to those origins in the same
+                    // Keychain write.
+                    if let endpoints, !endpoints.isEmpty {
+                        try await CredentialStore.write(
+                            trimmed,
+                            providerID: providerID,
+                            endpoints: endpoints
+                        )
+                    } else {
+                        try await CredentialStore.write(trimmed, providerID: providerID)
+                    }
                     credentials.invalidate(providerID)
                     credentials.store(trimmed, for: providerID)
                     AssistantStoredKeysCache.invalidate()
@@ -3899,7 +4081,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onClose: { [weak self] in
                 self?.dismissSettingsPreview()
             },
-            credentialAccess: credentialAccessControl
+            credentialAccess: credentialAccessControl,
+            credentialEndpoint: endpoints.control,
+            credentialBundle: endpoints.bundle
         )
     }
 
