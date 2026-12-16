@@ -1108,9 +1108,15 @@ final class AnimationFluidityTests: XCTestCase {
     /// window the scroll test uses.
     private static let historyRowReferenceRows = 9
 
-    /// How many screens of distinct rows the reference prepares: the warm-ups
-    /// and the measured iterations together, so that no iteration lays out a
-    /// string the process has already laid out.
+    /// How many screens the reference prepares for one call: the warm-ups and
+    /// the measured iterations together, each iteration taking its own screen
+    /// from the test's distinct entries.
+    ///
+    /// Two calls do repeat strings: the discarded `iterations: 0` warm-up lays
+    /// out screens 0 to 2, and the post-scroll call repeats every screen the
+    /// pre-scroll one laid out. A string the text system has laid out before
+    /// can only lay out faster, which shrinks the reference and so raises the
+    /// ratio: the repetition errs on the strict side of the gate.
     private static let historyRowReferenceScreens = 18
 
     /// The History scroll reference: one screen of row-shaped views, laid out

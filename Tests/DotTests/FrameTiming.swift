@@ -50,17 +50,24 @@ enum FrameTiming {
     /// (``AnimationFluidityTests/historyRowReferenceMS``), the same thread CPU
     /// clock on the same thread.
     ///
-    /// The scroll is judged in milliseconds on this Mac, where its p95 is 5 to
-    /// 19 ms. On a hosted runner a millisecond ceiling measures the runner: the
-    /// last ten CI runs on main measured a p95 of 12.1 ms to 95.8 ms, and on
-    /// this Mac alone the p95 ranged 5.4 to 40.5 ms across the host's load
-    /// while its ratio to the reference stayed at 5.2 to 11.1.
+    /// The scroll is judged in milliseconds on this Mac, where its p95 was 5.4
+    /// to 19.2 ms over 33 runs at natural load and 5.4 to 40.5 ms with three
+    /// more runs under a load of 24 to 32. On a hosted runner a millisecond
+    /// ceiling measures the runner: the last ten CI runs on main measured a p95
+    /// of 12.1 ms to 95.8 ms. The ratio to the reference stayed at 5.2 to 11.1
+    /// over all 36 runs on this Mac.
     ///
-    /// The ceiling is 14.6, 2.14 times the median ratio over the 33 runs at
-    /// natural load, 6.84, and 1.31 times the highest ratio, 11.1. A
-    /// regression in the row has to raise the scroll's cost by about 2.1 times
-    /// to fail: 30 ms injected into every scroll step measured a ratio of 24.9
-    /// to 26.5 at natural load and 15.2 to 17.8 under a load of 24, where a
-    /// healthy run stayed at 8.0 to 10.0.
+    /// The ceiling is 14.6, 2.13 times the median ratio over the 33 runs at
+    /// natural load (14.6 / 6.842 = 2.13) and 1.31 times the highest ratio,
+    /// 11.146. A regression in the row has to raise the scroll's cost by about
+    /// 2.1 times to fail: 30 ms injected into every scroll step measured a
+    /// ratio of 24.9 to 26.5 at natural load and 15.2 to 17.8 under a load of
+    /// 24, where a healthy run stayed at 8.0 to 10.0.
+    ///
+    /// The ratio only sees work the History rows do that the reference does
+    /// not. A regression in what the two share, a `DotTheme` or `DotType`
+    /// change, SwiftUI text or shape layout, or the Core Animation commit,
+    /// slows both sides and is absorbed here; the enforced 15 ms gate on this
+    /// Mac (scripts/fluidity-gate.sh) still catches it.
     static let historyScrollReferenceRatioCeiling = 14.6
 }
