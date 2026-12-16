@@ -9,9 +9,10 @@ import Foundation
 ///
 /// The split is the one the rest of the app keeps. "Is there a key?" is
 /// answered from the item's attributes and never decrypts
-/// (``hasKey(for:)``); the key itself is read through ``CredentialCache``, once
-/// per session, off the caller's actor, and registered as a secret the moment
-/// it is read.
+/// (``hasKey(for:)``); the key itself never comes from here. It is resolved
+/// through ``CredentialCache`` and handed out only by
+/// ``CredentialEndpointBinding``, which decides whether it may go to every
+/// address the request names.
 public enum AssistantCredentials {
     /// Whether a chat provider has a key, without decrypting the item.
     public static func hasKey(for providerID: String) -> Bool {
@@ -21,60 +22,6 @@ public enum AssistantCredentials {
     /// Which chat providers have a key, answered in one batch without decrypting.
     public static func hasKeys(for providerIDs: [String]) -> Set<String> {
         CredentialStore.hasKeys(for: providerIDs)
-    }
-
-    /// The key of a chat provider, resolved once per session.
-    ///
-    /// This decrypts on the first call. The main actor must not be the caller;
-    /// use ``resolvedKey(for:cache:within:)`` from anything that draws.
-    public static func key(for providerID: String, cache: CredentialCache = .shared) -> String? {
-        cache.key(for: providerID)
-    }
-
-    /// The key only if this session already resolved it, without decrypting.
-    public static func cachedKey(
-        for providerID: String,
-        cache: CredentialCache = .shared
-    ) -> String? {
-        cache.resolvedKey(for: providerID)
-    }
-
-    /// Reads the key off the caller's actor, with a deadline.
-    ///
-    /// A decrypting Keychain read blocks its thread and, on a re-signed build,
-    /// can wait for an answer on screen. The read therefore happens on a global
-    /// utility queue and the caller gets the key or `nil` at the deadline
-    /// instead of waiting for it.
-    ///
-    /// - Parameters:
-    ///   - providerID: the provider id.
-    ///   - cache: the session cache every read goes through.
-    ///   - timeout: how long the caller is willing to wait.
-    /// - Returns: the key, or `nil` when there is none or the read did not
-    ///   finish in time.
-    public static func resolvedKey(
-        for providerID: String,
-        cache: CredentialCache = .shared
-    ) async -> String? {
-        await cache.resolved(for: providerID)
-    }
-
-    /// Stores a key, registers it as a secret, and updates the cache.
-    ///
-    /// - Parameters:
-    ///   - key: the secret. It is written to the Keychain and nowhere else.
-    ///   - providerID: the provider id.
-    ///   - cache: the session cache, so the next request does not decrypt.
-    /// - Throws: ``CredentialError`` when the Keychain refuses the write.
-    public static func store(
-        _ key: String,
-        for providerID: String,
-        cache: CredentialCache = .shared
-    ) async throws {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        try await CredentialStore.write(trimmed, providerID: providerID)
-        Log.shared.registerSecret(trimmed)
-        cache.store(trimmed, for: providerID)
     }
 
     /// Removes a key from the Keychain and forgets the cached one.

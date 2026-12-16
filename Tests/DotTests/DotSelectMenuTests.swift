@@ -575,7 +575,7 @@ final class MenuPage {
             providers: providers,
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             modelPreview: MenuPage.deepgramModels
         )

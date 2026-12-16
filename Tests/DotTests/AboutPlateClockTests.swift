@@ -206,7 +206,7 @@ final class AboutPlateClockTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: store.config) { _ in false },
             tab: 4,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             selectionBinding: selection
         )

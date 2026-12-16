@@ -13,6 +13,17 @@ import XCTest
 final class CredentialAccessNoticeTests: XCTestCase {
     private let runningSignature = "abcdef0123456789"
 
+    /// A bundle whose stored key is bound to the loopback address these tests
+    /// configure, the state a key saved for that address leaves behind.
+    private func loopbackBundle() -> CredentialBundleStore {
+        let keychain = MemoryCredentialKeychain()
+        keychain.seed([
+            ProviderIdentifier.openAI: "a-stored-key",
+            "endpoint-origin:\(ProviderIdentifier.openAI)": "http://127.0.0.1:9",
+        ])
+        return keychain.store(account: "com.anandlo.dot.notice-memory")
+    }
+
     func testTheAlertCarriesTheExactCopyAndTwoButtons() throws {
         let alert = CredentialAccessAlertFactory.make()
         XCTAssertEqual(alert.alertStyle, .informational)
@@ -99,7 +110,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             reads.increment()
             return .key("a-stored-key")
         }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -288,7 +299,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             noRead.fulfill()
             return .key("a-stored-key")
         }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -300,7 +311,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in true },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: checks,
             allowsOffscreenChecks: true,
@@ -311,6 +322,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                     return true
                 }
             ),
+            credentialBundle: loopbackBundle(),
             credentialCache: cache
         )
 
@@ -327,7 +339,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             reads.increment()
             return .key("a-stored-key")
         }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         checks.markNotChecked()
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
@@ -340,7 +352,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in true },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: checks,
             allowsOffscreenChecks: true,
@@ -351,6 +363,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                     return true
                 }
             ),
+            credentialBundle: loopbackBundle(),
             credentialCache: cache
         )
         let host = NSHostingView(rootView: AnyView(page))
@@ -393,7 +406,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             }
             return .key("a-stored-key")
         }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache)
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache, bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -405,7 +418,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in true },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: checks,
             allowsOffscreenChecks: true,
@@ -416,6 +429,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                     return true
                 }
             ),
+            credentialBundle: loopbackBundle(),
             credentialCache: cache,
             modelFetch: { _, _, _, _ in
                 modelFetches.increment()
@@ -461,7 +475,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
         let page = AssistantPage(
             config: store.configBinding,
             onChange: {},
-            onSetKey: { _, _ in nil },
+            onSetKey: { _, _, _ in nil },
             onDeleteKey: { _ in nil },
             isActive: true,
             credentialAccessOverride: CredentialAccessControl(
@@ -472,6 +486,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                 }
             ),
             credentialCache: cache,
+            credentialBundle: loopbackBundle(),
             keyedProvidersOverride: ["groq"],
             checkObserver: { checks.increment() },
             modelFetch: { _, _ in
@@ -503,7 +518,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             }
             return .key("a-stored-key")
         }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache)
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache, bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -515,7 +530,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in true },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: checks,
             allowsOffscreenChecks: true,
@@ -526,6 +541,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                     return true
                 }
             ),
+            credentialBundle: loopbackBundle(),
             credentialCache: cache,
             modelFetch: { _, _, _, _ in
                 modelFetches.increment()
@@ -573,7 +589,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
         let page = AssistantPage(
             config: store.configBinding,
             onChange: {},
-            onSetKey: { _, _ in nil },
+            onSetKey: { _, _, _ in nil },
             onDeleteKey: { _ in nil },
             isActive: true,
             credentialAccessOverride: CredentialAccessControl(
@@ -584,6 +600,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                 }
             ),
             credentialCache: cache,
+            credentialBundle: loopbackBundle(),
             keyedProvidersOverride: ["groq"],
             checkObserver: { checks.increment() },
             modelFetch: { _, _ in
@@ -615,7 +632,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             return .key("an-external-key")
         }, logsReads: false)
         cache.store("a-cached-key", for: ProviderIdentifier.openAI)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         checks.markNotChecked()
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
@@ -628,7 +645,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in true },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: checks,
             allowsOffscreenChecks: true,
@@ -639,6 +656,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                     return true
                 }
             ),
+            credentialBundle: loopbackBundle(),
             credentialCache: cache,
             modelFetch: { _, _, _, _ in [] }
         )
@@ -687,7 +705,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
         let page = AssistantPage(
             config: store.configBinding,
             onChange: {},
-            onSetKey: { _, _ in nil },
+            onSetKey: { _, _, _ in nil },
             onDeleteKey: { _ in nil },
             isActive: true,
             credentialAccessOverride: CredentialAccessControl(
@@ -698,6 +716,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                 }
             ),
             credentialCache: cache,
+            credentialBundle: loopbackBundle(),
             keyedProvidersOverride: ["groq"],
             checkObserver: { checks.increment() },
             connectionBinding: connectionBinding,
@@ -791,7 +810,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
         let page = AssistantPage(
             config: store.configBinding,
             onChange: {},
-            onSetKey: { _, _ in nil },
+            onSetKey: { _, _, _ in nil },
             onDeleteKey: { _ in nil },
             isActive: true,
             credentialAccessOverride: CredentialAccessControl(
@@ -802,6 +821,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
                 }
             ),
             credentialCache: cache,
+            credentialBundle: loopbackBundle(),
             keyedProvidersOverride: ["groq"]
         )
 
@@ -845,7 +865,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
     func testTypingAfterAnAnswerKeepsTheAnswerDuringTheEditPause() async throws {
         let cache = CredentialCache(reader: { _ in .key("a-stored-key") }, logsReads: false)
         let checkCache = CredentialCheckCache()
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache)
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache, bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -893,7 +913,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
     func testAnImmediateCheckWithAFreshAnswerNeverShowsChecking() async throws {
         let cache = CredentialCache(reader: { _ in .key("a-stored-key") }, logsReads: false)
         let checkCache = CredentialCheckCache()
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache)
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: checkCache, bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -931,7 +951,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
 
     func testACheckFromNotCheckedShowsCheckingAtOnce() {
         let cache = CredentialCache(reader: { _ in .key("a-stored-key") }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -952,7 +972,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
 
     func testAnotherAddressReplacesTheOldAnswerAtOnce() async throws {
         let cache = CredentialCache(reader: { _ in .key("a-stored-key") }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: CredentialCheckCache())
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: CredentialCheckCache(), bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -990,7 +1010,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
             reads.increment()
             return reads.value == 1 ? .failed("the Keychain refused the read") : .key("a-stored-key")
         }, logsReads: false)
-        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -1034,7 +1054,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
         let harness = try makeHarness { _ in .key("a-stored-key") }
         defer { harness.cleanUp() }
         harness.cache.store("a-stored-key", for: ProviderIdentifier.openAI)
-        let checks = SpeechCredentialChecks(cache: harness.cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: harness.cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -1048,11 +1068,12 @@ final class CredentialAccessNoticeTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in true },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: checks,
             allowsOffscreenChecks: true,
             credentialAccess: control,
+            credentialBundle: loopbackBundle(),
             credentialCache: harness.cache
         )
         checks.markNotChecked()
@@ -1070,7 +1091,7 @@ final class CredentialAccessNoticeTests: XCTestCase {
     func testAKeyThatStillCannotBeReadAfterContinueAsksForTheKeyAgain() async throws {
         let harness = try makeHarness { _ in .failed("the item could not be decrypted") }
         defer { harness.cleanUp() }
-        let checks = SpeechCredentialChecks(cache: harness.cache, checkCache: NoCheckCache())
+        let checks = SpeechCredentialChecks(cache: harness.cache, checkCache: NoCheckCache(), bundle: loopbackBundle())
         var config = DotConfig.default
         config.provider = ProviderIdentifier.openAI
         config.providers[ProviderIdentifier.openAI] = ProviderConfig(
@@ -1082,11 +1103,12 @@ final class CredentialAccessNoticeTests: XCTestCase {
             providers: MenuBuilder.providerRows(config: config) { _ in true },
             tab: 1,
             onChange: {},
-            onSetAPIKey: { _, _ in nil },
+            onSetAPIKey: { _, _, _ in nil },
             onChangeShortcut: {},
             credentials: checks,
             allowsOffscreenChecks: true,
             credentialAccess: harness.delegate.credentialAccessControl,
+            credentialBundle: loopbackBundle(),
             credentialCache: harness.cache
         )
         checks.markNotChecked()

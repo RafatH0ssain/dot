@@ -15,18 +15,77 @@ public struct AzureSpeechProvider: Provider {
 
     /// Default region for Azure Speech service.
     public static let defaultRegion = "eastus"
+
+    /// Whether a string is an Azure region name Dot will put in a host.
+    ///
+    /// A region becomes the first label of the speech and token hosts, so it is
+    /// held to lowercase letters and digits, two to thirty-two of them. Anything
+    /// else (a dot, a slash, a port, whitespace, a non-ASCII letter) fails
+    /// closed: the configuration names no address Dot can use and nothing is
+    /// sent to a host built from it.
+    ///
+    /// - Parameter region: the region as the configuration holds it.
+    /// - Returns: whether the region may build a host.
+    public static func isValidRegion(_ region: String) -> Bool {
+        let scalars = Array(region.unicodeScalars)
+        guard (2 ... 32).contains(scalars.count) else { return false }
+        return scalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x61 ... 0x7A, 0x30 ... 0x39:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
+    /// Whether a string is a recognition mode Dot will put in a path.
+    private static func isValidMode(_ mode: String) -> Bool {
+        let scalars = Array(mode.unicodeScalars)
+        guard (1 ... 32).contains(scalars.count) else { return false }
+        return scalars.allSatisfy { scalar in
+            switch scalar.value {
+            case 0x61 ... 0x7A, 0x30 ... 0x39, 0x2D:
+                return true
+            default:
+                return false
+            }
+        }
+    }
+
     /// The endpoint of one region and recognition mode.
     ///
     /// Every request URL and the endpoint a preset advertises are built here, so
-    /// the host and the path cannot disagree between the two.
+    /// the host and the path cannot disagree between the two. A region that is
+    /// not an Azure region name, or a mode with characters a path cannot carry,
+    /// falls back to the shipped value: callers that read configuration text
+    /// validate the region first and send nothing when it fails, so this
+    /// fallback only keeps a direct caller from crashing.
     ///
     /// - Parameters:
     ///   - region: the datacenter region, e.g. `eastus`.
     ///   - mode: the recognition mode, e.g. `conversation`.
     /// - Returns: the REST endpoint, without query parameters.
     public static func endpointURL(region: String, mode: String) -> URL {
-        URL(string: "https://\(region).stt.speech.microsoft.com/speech/recognition/\(mode)/cognitiveservices/v1")!
+        let safeRegion = isValidRegion(region) ? region : defaultRegion
+        let safeMode = isValidMode(mode) ? mode : defaultRecognitionMode
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "\(safeRegion).stt.speech.microsoft.com"
+        components.path = "/speech/recognition/\(safeMode)/cognitiveservices/v1"
+        return components.url ?? defaultEndpointComponent()
     }
+
+    /// The shipped speech endpoint, built from constants only.
+    private static func defaultEndpointComponent() -> URL {
+        var components = URLComponents()
+        components.scheme = "https"
+        components.host = "\(defaultRegion).stt.speech.microsoft.com"
+        components.path = "/speech/recognition/\(defaultRecognitionMode)/cognitiveservices/v1"
+        // Both values are compile-time constants and both parse as a URL.
+        return URL(string: "https://\(defaultRegion).stt.speech.microsoft.com/speech/recognition/\(defaultRecognitionMode)/cognitiveservices/v1")!
+    }
+
     /// The endpoint that exchanges a subscription key for a token.
     ///
     /// The documented regional form is
@@ -43,8 +102,14 @@ public struct AzureSpeechProvider: Provider {
     /// - Returns: the URL a check posts the key to.
     public static func tokenURL(baseURL: URL?, region: String) -> URL {
         let path = "/sts/v1.0/issueToken"
+        let fallbackRegion = isValidRegion(region) ? region : defaultRegion
         func regional(_ name: String) -> URL {
-            URL(string: "https://\(name).api.cognitive.microsoft.com\(path)")!
+            let safeName = isValidRegion(name) ? name : fallbackRegion
+            var components = URLComponents()
+            components.scheme = "https"
+            components.host = "\(safeName).api.cognitive.microsoft.com"
+            components.path = path
+            return components.url ?? URL(string: "https://\(defaultRegion).api.cognitive.microsoft.com\(path)")!
         }
         guard let baseURL, let host = baseURL.host?.lowercased(), !host.isEmpty else {
             return regional(region)
@@ -60,6 +125,23 @@ public struct AzureSpeechProvider: Provider {
             || host.hasSuffix(".api.cognitive.microsoft.com") ? nil : baseURL.port
         components.path = path
         return components.url ?? regional(region)
+    }
+
+    /// Every address one request of this provider can contact.
+    ///
+    /// A check posts the key to ``tokenURL(baseURL:region:)`` and a
+    /// transcription posts it to the speech endpoint, so both belong to the
+    /// key's authorized set.
+    ///
+    /// - Parameters:
+    ///   - baseURL: the stored endpoint, when the configuration names one.
+    ///   - region: the configured region.
+    ///   - mode: the configured recognition mode.
+    /// - Returns: the request address and the token address, in that order.
+    public static func requestURLs(baseURL: URL?, region: String, mode: String) -> [URL] {
+        let request = baseURL ?? endpointURL(region: region, mode: mode)
+        let token = tokenURL(baseURL: baseURL, region: region)
+        return [request, token]
     }
 
     /// Default recognition mode for conversational dialogue.

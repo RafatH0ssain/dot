@@ -114,7 +114,10 @@ struct SettingsView: View {
     /// Called after any real change to the configuration.
     private let onChange: () -> Void
     /// Stores an API key. Returns an error message, or `nil` on success.
-    private let onSetAPIKey: (String, String) async -> String?
+    ///
+    /// The third argument is every address the provider's requests go to now,
+    /// so the key is bound to all of them in the same Keychain write.
+    private let onSetAPIKey: (String, String, [URL]?) async -> String?
     /// Deletes an API key for a provider. Returns an error message, or `nil` on success.
     private let onDeleteAPIKey: (String) async -> String?
     /// Deletes all API keys for all providers from Keychain.
@@ -151,10 +154,18 @@ struct SettingsView: View {
     /// The credential state a render draws, in place of a live check.
     @Environment(\.settingsCredentialPreview) private var credentialPreview
     @Environment(\.credentialAccess) private var credentialAccessEnvironment
+    @Environment(\.credentialEndpoint) private var credentialEndpointEnvironment
     private let credentialAccessOverride: CredentialAccessControl?
+    private let credentialEndpointOverride: CredentialEndpointControl?
+    /// Where the key bindings live. Tests pass an in-memory store so they
+    /// never read the login Keychain.
+    private let credentialBundle: CredentialBundleStore
 
     private var credentialAccess: CredentialAccessControl? {
         credentialAccessOverride ?? credentialAccessEnvironment
+    }
+    private var credentialEndpoint: CredentialEndpointControl? {
+        credentialEndpointOverride ?? credentialEndpointEnvironment
     }
     @Environment(\.assistantKeyedProviders) private var assistantKeyedProviders
     @Environment(\.assistantConnectionPreview) private var assistantConnectionPreview
@@ -219,12 +230,16 @@ struct SettingsView: View {
     ///     caller that holds one can see what a pick discards.
     ///   - modelFetch: The model-list read. A caller that supplies one can watch
     ///     how often the page asks; the live page asks the provider itself.
+    ///   - credentialBundle: The Keychain item that holds the key bindings.
+    ///     Tests pass an in-memory store so they never read the login Keychain.
+    ///   - credentialEndpoint: The confirmation a Check the person pressed may
+    ///     owe before a stored key goes to a new address.
     init(
         store: ConfigStore,
         providers: [MenuProvider],
         tab: Int = 0,
         onChange: @escaping () -> Void,
-        onSetAPIKey: @escaping (String, String) async -> String?,
+        onSetAPIKey: @escaping (String, String, [URL]?) async -> String?,
         onDeleteAPIKey: @escaping (String) async -> String? = { _ in nil },
         onDeleteAllAPIKeys: @escaping () async -> String? = { nil },
         onChangeShortcut: @escaping () -> Void,
@@ -233,10 +248,12 @@ struct SettingsView: View {
         onOpenWelcome: @escaping () -> Void = {},
         aboutUpdatePreview: AboutUpdateState? = nil,
         modelPreview: [AvailableModel]? = nil,
-        credentials: SpeechCredentialChecks = SpeechCredentialChecks(),
+        credentials: SpeechCredentialChecks? = nil,
         allowsOffscreenChecks: Bool = false,
         keyField: KeyField = KeyField(),
         credentialAccess: CredentialAccessControl? = nil,
+        credentialEndpoint: CredentialEndpointControl? = nil,
+        credentialBundle: CredentialBundleStore = .shared,
         credentialCache: CredentialCache = .shared,
         modelFetch: (@Sendable (String, URL?, String?, AuthStyle?) async -> [AvailableModel])? = nil
     ) {
@@ -260,9 +277,14 @@ struct SettingsView: View {
         self.modelPreview = modelPreview
         self.allowsOffscreenChecks = allowsOffscreenChecks
         self.credentialAccessOverride = credentialAccess
+        self.credentialEndpointOverride = credentialEndpoint
+        self.credentialBundle = credentialBundle
         self.credentialCache = credentialCache
         self.modelFetch = modelFetch
-        _credentials = StateObject(wrappedValue: credentials)
+        _credentials = StateObject(wrappedValue: credentials ?? SpeechCredentialChecks(
+            cache: credentialCache,
+            bundle: credentialBundle
+        ))
         _availableModels = State(initialValue: modelPreview ?? [])
         _keyField = StateObject(wrappedValue: keyField)
     }
@@ -478,7 +500,9 @@ struct SettingsView: View {
             onChange: {},
             onSetKey: onSetAPIKey,
             onDeleteKey: onDeleteAPIKey,
-            pageSelection: pageSelection
+            pageSelection: pageSelection,
+            credentialEndpoint: credentialEndpoint,
+            credentialBundle: credentialBundle
         )
     }
 
@@ -505,6 +529,7 @@ struct SettingsView: View {
     /// calls this again on each show because AppKit does not reappear a hosted
     /// SwiftUI tree when its window is simply ordered back in.
     private func performShowWork() {
+        credentials.endpointControl = credentialEndpoint
         if headless {
             accessibilityGranted = Paste.accessibilityGranted
         } else {
@@ -1116,7 +1141,17 @@ struct SettingsView: View {
         defer { connectingPrimary = false }
 
         if preset.key != .none, !trimmed.isEmpty {
-            if let message = await onSetAPIKey(trimmed, preset.providerID) {
+            // The key is bound to every address the row connects to, in the
+            // same Keychain write. The row is applied to a copy first, so a
+            // refused key still leaves the configuration untouched.
+            var trial = config
+            preset.apply(to: &trial)
+            let endpoints = ProviderRegistry.requestEndpoints(for: preset.providerID, config: trial)
+            if let message = await onSetAPIKey(
+                trimmed,
+                preset.providerID,
+                endpoints.isEmpty ? nil : endpoints
+            ) {
                 credentials.markNotSaved(message)
                 focusedField = .apiKey
                 return
@@ -1382,6 +1417,7 @@ struct SettingsView: View {
         let baseURLStr = config.settings(for: providerID).baseURL
         let baseURL = (baseURLStr != nil && !baseURLStr!.isEmpty) ? URL(string: baseURLStr!) : nil
         let authStyle = config.settings(for: providerID).authStyle
+        let requestEndpoints = ProviderRegistry.requestEndpoints(for: providerID, config: config)
 
         Task {
             let key: String?
@@ -1390,7 +1426,20 @@ struct SettingsView: View {
                     credentialCache.retryDenied(for: providerID)
                 }
                 _ = await CredentialFirstUse.resolve(providerID, cache: credentialCache)
-                key = credentialCache.resolvedKey(for: providerID)
+                // The model list is a passive question: a key bound elsewhere,
+                // or never bound at a custom address, is not sent to read it.
+                if !requestEndpoints.isEmpty,
+                   case .allowed(let allowed) = CredentialEndpointBinding.authorize(
+                    providerID: providerID,
+                    endpoints: requestEndpoints,
+                    purpose: .passive,
+                    credentials: credentialCache,
+                    bundle: credentialBundle
+                   ) {
+                    key = allowed
+                } else {
+                    key = nil
+                }
             } else {
                 key = typedKey
             }
@@ -2145,6 +2194,7 @@ struct SettingsView: View {
         guard credentialPreview == nil else { return }
         guard !headless || allowsOffscreenChecks else { return }
         let check = {
+            self.credentials.endpointControl = self.credentialEndpoint
             self.credentials.check(
                 providerID: self.config.provider,
                 config: self.config,
@@ -2152,7 +2202,8 @@ struct SettingsView: View {
                 serviceName: self.selectedPreset.name,
                 requiresKey: self.selectedPreset.key == .required,
                 allowsKey: self.selectedPreset.key != .none,
-                immediate: immediate
+                immediate: immediate,
+                userInitiated: userInitiated
             )
         }
         if userInitiated {
@@ -4006,9 +4057,11 @@ private struct SettingsCachedTab<Content: View>: NSViewRepresentable {
 private struct AssistantPageTab: View {
     @Binding var config: DotConfig
     let onChange: () -> Void
-    let onSetKey: (String, String) async -> String?
+    let onSetKey: (String, String, [URL]?) async -> String?
     let onDeleteKey: (String) async -> String?
     let pageSelection: SettingsPageSelection
+    let credentialEndpoint: CredentialEndpointControl?
+    let credentialBundle: CredentialBundleStore
 
     var body: some View {
         AssistantPage(
@@ -4016,7 +4069,9 @@ private struct AssistantPageTab: View {
             onChange: onChange,
             onSetKey: onSetKey,
             onDeleteKey: onDeleteKey,
-            isActive: pageSelection.current == .assistant
+            isActive: pageSelection.current == .assistant,
+            credentialEndpointOverride: credentialEndpoint,
+            credentialBundle: credentialBundle
         )
     }
 }
