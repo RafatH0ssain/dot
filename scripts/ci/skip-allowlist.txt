@@ -10,6 +10,9 @@ DotTests.AboutAwayFrameCostTests/testTheAwayFrameCost
 DotTests.AboutCompanionAboveLatticeTests/testTheFramesMatchTheUnfixedBuild
 DotTests.AboutCompanionAboveLatticeTests/testWriteTheCompanionAboveLatticeFrames
 DotTests.AboutLiquidRenderTests/testRenderTheLiquidStudy
+# Writes the row icons' story contact sheets and 60 fps clips for review;
+# skipped unless DOT_ICON_STORY_DIR names a directory.
+DotTests.AboutRowIconStoryEvidenceTests/testTheStoriesRenderToSheetsAndClips
 # The row icons' parts are fitted to the macOS 27 SF Symbols glyphs, which
 # the hosted macOS 26 runners draw differently; the fit reference skips there.
 DotTests.AboutRowIconTests/testTheAssembledPartsCoverTheSymbol

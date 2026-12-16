@@ -284,8 +284,24 @@ final class AboutMotionStore {
         Log.shared.info("about.motion", fields)
     }
 
-    /// Whether the plate needs display frames now.
-    var wantsTicks: Bool { attached && presented && !paused }
+    /// Whether a row icon's story is playing or settling. The icons draw from
+    /// the shared tick rather than a clock of their own, so a story holds the
+    /// frame demand while its parts move and gives it back the moment the
+    /// last icon is home.
+    @ObservationIgnored private(set) var iconDemand = false
+
+    /// Whether the plate needs display frames now: the plate's own clock is
+    /// running, or an icon story is moving.
+    var wantsTicks: Bool { attached && presented && (!paused || iconDemand) }
+
+    /// An icon's phase changed. The stories hold the frame demand through the
+    /// ticker's owner token below, so a story keeps the ticker running even
+    /// while the plate's own clock is parked, and lets it stop when it ends.
+    func setIconDemand(_ wants: Bool) {
+        guard iconDemand != wants else { return }
+        iconDemand = wants
+        syncTickDemand()
+    }
 
     /// `owner` takes the frame demand callback, replacing any earlier
     /// owner's. The ticker starts itself when the store already wants ticks.
@@ -305,10 +321,34 @@ final class AboutMotionStore {
 
     /// The plate's view reports whether it is on screen. `reason` names why a
     /// presented stretch ended and is what the visit's log line carries.
+    ///
+    /// A plate nobody can see draws nothing: every row icon stops and goes to
+    /// rest with it, and its story is not resumed when the page is shown
+    /// again. A plate bound again after a dismantle draws its first frame from
+    /// the rest timelines the dismantle wrote, which no leaf observes; the
+    /// drawing flags the leaves do observe are written on the next main-actor
+    /// turn, so nothing observed changes inside the view update that binds
+    /// the page. See `dismantleIcons`.
     func setPresented(_ value: Bool, reason: AboutVisitEnd = .detached) {
         guard presented != value else { return }
         presented = value
-        if !value { endVisit(reason: reason) }
+        if !value {
+            stopAllIcons()
+            endVisit(reason: reason)
+        }
+        syncTickDemand()
+    }
+
+    /// The plate's view was dismantled with the view graph.
+    ///
+    /// The presentation ends in this call, through the store's own state, so
+    /// the ticker stops with it. The icons go back to rest after the
+    /// dismantle returns: see `dismantleIcons`.
+    func dismantlePresentation() {
+        guard presented else { return }
+        presented = false
+        dismantleIcons()
+        endVisit(reason: .detached)
         syncTickDemand()
     }
 
@@ -402,7 +442,16 @@ final class AboutMotionStore {
     @ObservationIgnored private var frameReading: Double?
     /// Each About row's icon, in row order. Every icon is observed only by
     /// its own leaf.
-    @ObservationIgnored let iconStates: [AboutIconState] = AboutRowIcon.allCases.map { _ in AboutIconState() }
+    @ObservationIgnored let iconStates: [AboutIconState] = AboutRowIcon.allCases.map { AboutIconState(icon: $0) }
+    /// The rest a dismantle left the icons, written to their drawing flags on
+    /// the next main-actor turn. The timelines were already put back to rest
+    /// by the dismantle; the flags, which the icon leaves observe, wait for
+    /// the turn, so no observed state changes inside the view update that
+    /// dismantles or rebuilds the page. An icon that hears from the pointer
+    /// applies the rest first and clears it, so the turn's write finds nothing
+    /// of its own to land: it can neither put a hover entered since back to
+    /// rest nor draw a rebuilt page at a stale story pose.
+    @ObservationIgnored var pendingIconRest: AboutIconRest?
     @ObservationIgnored private var scrollObserver: UUID?
     /// The scheduler the icons' dwell and end wait on.
     var iconScheduler: AboutWakeScheduling { scheduler }
@@ -502,7 +551,11 @@ final class AboutMotionStore {
 
     /// Starts the loop if it is not running and, on a first attach, the
     /// entrance. Reattaching the same page reuses the store and never replays
-    /// an entrance that already ran.
+    /// an entrance that already ran. A store attached again before a
+    /// dismantle's rest has landed draws its icons from rest, whose timelines
+    /// the dismantle wrote, and leaves the observed drawing flags to the
+    /// dismantle's turn: nothing observed changes inside the view update that
+    /// attaches the page.
     func attach() {
         guard !attached else {
             syncLoop()
@@ -529,7 +582,7 @@ final class AboutMotionStore {
             DotScrollInteraction.removeObserver(scrollObserver)
             self.scrollObserver = nil
         }
-        stopAllIcons()
+        dismantleIcons()
         loop?.cancel()
         loop = nil
         cancelEntranceToken()
