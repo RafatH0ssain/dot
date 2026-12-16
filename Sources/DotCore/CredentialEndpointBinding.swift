@@ -87,9 +87,19 @@ public struct EndpointOrigin: Hashable, Sendable, CustomStringConvertible {
     /// printed only the host would say the address did not change.
     public var displayHost: String {
         let schemeDefault = scheme == EndpointPolicy.secureScheme ? 443 : 80
-        guard port != schemeDefault else { return host }
         let renderedHost = host.contains(":") ? "[\(host)]" : host
-        return "\(renderedHost):\(port)"
+        return port == schemeDefault ? renderedHost : "\(renderedHost):\(port)"
+    }
+
+    /// The host as a person reads it in a sentence, with the scheme in front.
+    ///
+    /// A host name alone can name two different origins: `http://127.0.0.1`
+    /// and `https://127.0.0.1` both read `127.0.0.1`, and a sentence that
+    /// said an address changed from one to the other would print the same
+    /// host on both sides. The scheme is named only when a host name alone
+    /// would hide the difference.
+    public var displayAddress: String {
+        "\(scheme)://\(displayHost)"
     }
 
     /// Whether a host is written in ASCII only.
@@ -175,11 +185,44 @@ public struct EndpointOriginSet: Hashable, Sendable, CustomStringConvertible {
     /// The hosts as a person reads them, one per origin, in stored order.
     ///
     /// Two origins can reach one host over two schemes, and one host name is
-    /// named once in a sentence.
+    /// named once in a sentence. A pair of sets whose names would hide two
+    /// different origins is read through ``sentenceHosts(old:new:)`` instead.
     public var hosts: [String] {
+        hostNames(withScheme: false)
+    }
+
+    /// The hosts of two sets as a sentence names them.
+    ///
+    /// A host name alone can name two different origins: `http://127.0.0.1`
+    /// and `https://127.0.0.1` both read `127.0.0.1`, and a sentence that
+    /// said an address changed from one to the other would print the same
+    /// host on both sides. When any two origins of the two sets, whether from
+    /// one set or from one each, would share a host name, every host of both
+    /// sets is named with its scheme instead.
+    ///
+    /// - Parameters:
+    ///   - old: the origins the key is bound to, when it is bound to any.
+    ///   - new: the origins the request would reach.
+    /// - Returns: the names of both sets, in stored order, each name once.
+    public static func sentenceHosts(
+        old: EndpointOriginSet?,
+        new: EndpointOriginSet
+    ) -> (old: [String], new: [String]) {
+        let all = (old?.origins ?? []) + new.origins
+        let sharedName = Dictionary(grouping: all, by: \.displayHost)
+            .values.contains { Set($0).count > 1 }
+        guard sharedName else { return (old?.hosts ?? [], new.hosts) }
+        return (
+            old?.hostNames(withScheme: true) ?? [],
+            new.hostNames(withScheme: true)
+        )
+    }
+
+    /// The hosts of the set in stored order, each name once.
+    private func hostNames(withScheme: Bool) -> [String] {
         var seen = Set<String>()
         return origins.compactMap { origin in
-            let name = origin.displayHost
+            let name = withScheme ? origin.displayAddress : origin.displayHost
             return seen.insert(name).inserted ? name : nil
         }
     }
@@ -505,16 +548,19 @@ public enum CredentialEndpointBinding {
     ///
     /// The line names the provider and the two host sets only: a key never
     /// goes into a log, and neither does a stored binding value that was not a
-    /// parsed origin nor a path or a query a service put in the URL.
+    /// parsed origin nor a path or a query a service put in the URL. The
+    /// scheme is named when the two sets would otherwise print the same host
+    /// name for two different origins.
     private static func logMismatch(
         providerID: String,
         from old: EndpointOriginSet,
         to new: EndpointOriginSet
     ) {
+        let names = EndpointOriginSet.sentenceHosts(old: old, new: new)
         Log.shared.warn("credential.endpoint_mismatch", [
             "provider": .string(providerID),
-            "old_host": .string(old.hosts.joined(separator: ",")),
-            "new_host": .string(new.hosts.joined(separator: ",")),
+            "old_host": .string(names.old.joined(separator: ",")),
+            "new_host": .string(names.new.joined(separator: ",")),
         ])
     }
 }

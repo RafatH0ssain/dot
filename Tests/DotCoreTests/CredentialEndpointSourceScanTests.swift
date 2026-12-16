@@ -207,7 +207,6 @@ final class CredentialEndpointSourceScanTests: XCTestCase {
         ]
         for consumer in [
             "DotCore/Providers/ProviderRegistry.swift",
-            "DotCore/Assistant/AssistantCredentials.swift",
             "Dot/SpeechEngineStatus.swift",
             "Dot/AppDelegate.swift",
             "Dot/SettingsView.swift",

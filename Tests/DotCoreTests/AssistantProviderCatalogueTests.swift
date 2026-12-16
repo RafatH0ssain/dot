@@ -521,35 +521,40 @@ final class AssistantProviderCatalogueTests: XCTestCase {
 
     /// The address a caller asks about before a chat request is the address
     /// the provider is built from: the trusted discovered route, the typed
-    /// address, or the row's own, and none for a row with no address.
-    func testTheRequestBaseURLIsTheAddressTheProviderIsBuiltFrom() throws {
+    /// address, or the row's own, and a row with no address and nothing typed
+    /// is refused.
+    func testTheRequestTargetIsTheAddressTheProviderIsBuiltFrom() throws {
         var openCode = AssistantSettings(providerID: "opencode-go", model: "claude-haiku-5-5")
         openCode.discoveredModel = discovered()
         XCTAssertEqual(
-            try AssistantProviderCatalogue.requestBaseURL(settings: openCode)?.absoluteString,
+            try AssistantProviderCatalogue.requestTarget(settings: openCode).baseURL.absoluteString,
             "https://opencode.ai/inference/go/anthropic/v1"
         )
 
         XCTAssertEqual(
-            try AssistantProviderCatalogue.requestBaseURL(
+            try AssistantProviderCatalogue.requestTarget(
                 settings: AssistantSettings(providerID: "openai")
-            )?.absoluteString,
+            ).baseURL.absoluteString,
             "https://api.openai.com/v1"
         )
 
         var typed = AssistantSettings(providerID: "openai")
         typed.baseURL = "https://proxy.example.com/v1"
         XCTAssertEqual(
-            try AssistantProviderCatalogue.requestBaseURL(settings: typed)?.absoluteString,
+            try AssistantProviderCatalogue.requestTarget(settings: typed).baseURL.absoluteString,
             "https://proxy.example.com/v1"
         )
 
-        XCTAssertNil(
-            try AssistantProviderCatalogue.requestBaseURL(
+        XCTAssertThrowsError(
+            try AssistantProviderCatalogue.requestTarget(
                 settings: AssistantSettings(providerID: "custom")
             ),
             "a row with no address and nothing typed has no request address"
-        )
+        ) { error in
+            guard case ProviderError.unavailable = error else {
+                return XCTFail("expected unavailable, got \(error)")
+            }
+        }
     }
 
     /// The models request the check and the model list send keeps the row's
@@ -563,7 +568,7 @@ final class AssistantProviderCatalogueTests: XCTestCase {
             baseURL: "https://token-plan-cn.xiaomimimo.com/v1"
         )
         XCTAssertEqual(
-            try AssistantProviderCatalogue.requestBaseURL(settings: xiaomi)?.absoluteString,
+            try AssistantProviderCatalogue.requestTarget(settings: xiaomi).baseURL.absoluteString,
             "https://token-plan-cn.xiaomimimo.com/v1",
             "the chat request follows the subscription route the service published"
         )
@@ -584,7 +589,7 @@ final class AssistantProviderCatalogueTests: XCTestCase {
             baseURL: "https://api.openai.com:8443/v1"
         )
         XCTAssertEqual(
-            try AssistantProviderCatalogue.requestBaseURL(settings: ported)?.absoluteString,
+            try AssistantProviderCatalogue.requestTarget(settings: ported).baseURL.absoluteString,
             "https://api.openai.com:8443/v1"
         )
         XCTAssertEqual(

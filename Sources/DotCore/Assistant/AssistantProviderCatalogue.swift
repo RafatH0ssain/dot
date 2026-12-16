@@ -486,25 +486,6 @@ extension AssistantProviderCatalogue {
         )
     }
 
-    /// The address the next request of a chat provider is sent to.
-    ///
-    /// Reads ``requestTarget(settings:)``, the same value
-    /// ``makeProvider(settings:apiKey:session:temperature:forRewrite:)`` builds
-    /// the provider from. A binding decision uses ``requestEndpoints(settings:)``
-    /// instead, which also names the models request address.
-    ///
-    /// - Parameter settings: the chat settings, which name the service, any
-    ///   typed address and the discovered model.
-    /// - Returns: the address, or `nil` when none is known.
-    /// - Throws: ``EndpointPolicy/Rejection`` when the address is refused.
-    public static func requestBaseURL(settings: AssistantSettings) throws -> URL? {
-        do {
-            return try requestTarget(settings: settings).baseURL
-        } catch ProviderError.unavailable {
-            return nil
-        }
-    }
-
     /// Every address the assistant's key may be sent to for these settings.
     ///
     /// One key serves two requests. A chat request is posted to the base of

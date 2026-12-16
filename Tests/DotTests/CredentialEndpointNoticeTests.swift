@@ -207,6 +207,68 @@ final class CredentialEndpointNoticeTests: XCTestCase {
         XCTAssertEqual(try flow.store.endpointOrigin(for: provider), "https://other.example:443")
     }
 
+    /// A binding on `http://127.0.0.1` and a configuration naming
+    /// `https://127.0.0.1` are two origins on one host name. The alert names
+    /// each scheme, so it does not say the address changed from 127.0.0.1 to
+    /// 127.0.0.1.
+    func testASchemeChangeOnOneLoopbackHostNamesBothSchemesInTheAlert() async throws {
+        let flow = makeFlow(bound: "http://127.0.0.1:80", endpoint: "https://127.0.0.1/v1/audio")
+        var asked: [CredentialEndpointQuestion] = []
+        let control = CredentialEndpointControl.answering(true) { asked.append($0) }
+
+        let result = await CredentialEndpointFlow.authorize(
+            providerID: provider,
+            endpoint: flow.url,
+            purpose: .active,
+            control: control,
+            credentials: flow.cache,
+            bundle: flow.store
+        )
+
+        XCTAssertEqual(result, .allowed(key))
+        let question = try XCTUnwrap(asked.first)
+        XCTAssertEqual(question.oldHosts, ["http://127.0.0.1"])
+        XCTAssertEqual(question.newHosts, ["https://127.0.0.1"])
+        let alert = CredentialEndpointAlertFactory.make(
+            providerID: question.providerID,
+            oldHosts: question.oldHosts,
+            newHosts: question.newHosts
+        )
+        XCTAssertEqual(alert.messageText, "Send your OpenAI key to https://127.0.0.1?")
+        XCTAssertEqual(
+            alert.informativeText,
+            "This provider's address changed from http://127.0.0.1 to https://127.0.0.1. Only continue if you made this change."
+        )
+        XCTAssertEqual(try flow.store.endpointOrigin(for: provider), "https://127.0.0.1:443")
+
+        let reverse = makeFlow(bound: "https://127.0.0.1:443", endpoint: "http://127.0.0.1/v1/audio")
+        var reverseAsked: [CredentialEndpointQuestion] = []
+        let reverseControl = CredentialEndpointControl.answering(true) { reverseAsked.append($0) }
+        let reverseResult = await CredentialEndpointFlow.authorize(
+            providerID: provider,
+            endpoint: reverse.url,
+            purpose: .active,
+            control: reverseControl,
+            credentials: reverse.cache,
+            bundle: reverse.store
+        )
+        XCTAssertEqual(reverseResult, .allowed(key))
+        let reverseQuestion = try XCTUnwrap(reverseAsked.first)
+        XCTAssertEqual(reverseQuestion.oldHosts, ["https://127.0.0.1"])
+        XCTAssertEqual(reverseQuestion.newHosts, ["http://127.0.0.1"])
+        let reverseAlert = CredentialEndpointAlertFactory.make(
+            providerID: reverseQuestion.providerID,
+            oldHosts: reverseQuestion.oldHosts,
+            newHosts: reverseQuestion.newHosts
+        )
+        XCTAssertEqual(reverseAlert.messageText, "Send your OpenAI key to http://127.0.0.1?")
+        XCTAssertEqual(
+            reverseAlert.informativeText,
+            "This provider's address changed from https://127.0.0.1 to http://127.0.0.1. Only continue if you made this change."
+        )
+        XCTAssertEqual(try reverse.store.endpointOrigin(for: provider), "http://127.0.0.1:80")
+    }
+
     /// Not Now sends nothing: no key comes back and the old binding stands.
     func testNotNowReturnsNoKeyAndKeepsTheOldBinding() async throws {
         let flow = makeFlow(bound: "https://api.openai.com:443", endpoint: "http://127.0.0.1:8765/v1/audio")

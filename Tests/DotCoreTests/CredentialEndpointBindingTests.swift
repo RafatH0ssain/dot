@@ -140,6 +140,12 @@ final class CredentialEndpointBindingTests: XCTestCase {
         XCTAssertEqual(EndpointOrigin(url: url("http://127.0.0.1/v1"))?.displayHost, "127.0.0.1")
         XCTAssertEqual(EndpointOrigin(url: url("http://127.0.0.1:8765/v1"))?.displayHost, "127.0.0.1:8765")
         XCTAssertEqual(EndpointOrigin(url: url("http://[::1]:8080/v1"))?.displayHost, "[::1]:8080")
+        XCTAssertEqual(EndpointOrigin(url: url("https://[::1]/v1"))?.displayHost, "[::1]")
+        XCTAssertEqual(EndpointOrigin(url: url("http://127.0.0.1/v1"))?.displayAddress, "http://127.0.0.1")
+        XCTAssertEqual(
+            EndpointOrigin(url: url("https://api.openai.com:8443/v1"))?.displayAddress,
+            "https://api.openai.com:8443"
+        )
         XCTAssertEqual(
             EndpointOriginSet(urls: [
                 url("https://api.openai.com/v1"),
@@ -147,6 +153,72 @@ final class CredentialEndpointBindingTests: XCTestCase {
             ])?.hosts,
             ["api.openai.com", "api.openai.com:8443"]
         )
+    }
+
+    /// A host name alone can name two different origins. The two sets are then
+    /// read with the scheme, and every other pair keeps the plain host names.
+    func testTwoSetsThatShareAHostNameForDifferentOriginsAreNamedWithTheirSchemes() throws {
+        let loopbackHTTP = try XCTUnwrap(EndpointOriginSet(string: "http://127.0.0.1:80"))
+        let loopbackHTTPS = try XCTUnwrap(EndpointOriginSet(string: "https://127.0.0.1:443"))
+        let forward = EndpointOriginSet.sentenceHosts(old: loopbackHTTP, new: loopbackHTTPS)
+        XCTAssertEqual(forward.old, ["http://127.0.0.1"])
+        XCTAssertEqual(forward.new, ["https://127.0.0.1"])
+        let reverse = EndpointOriginSet.sentenceHosts(old: loopbackHTTPS, new: loopbackHTTP)
+        XCTAssertEqual(reverse.old, ["https://127.0.0.1"])
+        XCTAssertEqual(reverse.new, ["http://127.0.0.1"])
+
+        let clearPort = try XCTUnwrap(EndpointOriginSet(string: "http://127.0.0.1:8443"))
+        let securedPort = try XCTUnwrap(EndpointOriginSet(string: "https://127.0.0.1:8443"))
+        let ported = EndpointOriginSet.sentenceHosts(old: clearPort, new: securedPort)
+        XCTAssertEqual(ported.old, ["http://127.0.0.1:8443"])
+        XCTAssertEqual(ported.new, ["https://127.0.0.1:8443"])
+
+        let bothSchemes = try XCTUnwrap(
+            EndpointOriginSet(urls: [
+                url("http://127.0.0.1/v1"),
+                url("https://127.0.0.1/v1"),
+            ])
+        )
+        let unbound = EndpointOriginSet.sentenceHosts(old: nil, new: bothSchemes)
+        XCTAssertEqual(unbound.old, [])
+        XCTAssertEqual(unbound.new, ["http://127.0.0.1", "https://127.0.0.1"])
+
+        let stt = try XCTUnwrap(EndpointOriginSet(string: "https://eastus.stt.speech.microsoft.com:443"))
+        let bothAzure = try XCTUnwrap(
+            EndpointOriginSet(
+                string: "https://eastus.api.cognitive.microsoft.com:443,https://eastus.stt.speech.microsoft.com:443"
+            )
+        )
+        let azure = EndpointOriginSet.sentenceHosts(old: stt, new: bothAzure)
+        XCTAssertEqual(azure.old, ["eastus.stt.speech.microsoft.com"])
+        XCTAssertEqual(
+            azure.new,
+            ["eastus.api.cognitive.microsoft.com", "eastus.stt.speech.microsoft.com"],
+            "one host over one scheme keeps the plain host name"
+        )
+
+        let plain = try XCTUnwrap(EndpointOriginSet(string: "https://api.openai.com:443"))
+        let withPort = try XCTUnwrap(
+            EndpointOriginSet(string: "https://api.openai.com:443,https://api.openai.com:8443")
+        )
+        let ports = EndpointOriginSet.sentenceHosts(old: plain, new: withPort)
+        XCTAssertEqual(ports.old, ["api.openai.com"])
+        XCTAssertEqual(
+            ports.new,
+            ["api.openai.com", "api.openai.com:8443"],
+            "a port already tells the two origins apart"
+        )
+
+        let other = try XCTUnwrap(EndpointOriginSet(string: "https://other.example:443"))
+        let changed = EndpointOriginSet.sentenceHosts(old: plain, new: other)
+        XCTAssertEqual(changed.old, ["api.openai.com"])
+        XCTAssertEqual(changed.new, ["other.example"])
+
+        let v6HTTP = try XCTUnwrap(EndpointOriginSet(string: "http://[::1]:80"))
+        let v6HTTPS = try XCTUnwrap(EndpointOriginSet(string: "https://[::1]:443"))
+        let v6 = EndpointOriginSet.sentenceHosts(old: v6HTTP, new: v6HTTPS)
+        XCTAssertEqual(v6.old, ["http://[::1]"])
+        XCTAssertEqual(v6.new, ["https://[::1]"])
     }
 
     func testAnAddressWithNoHostOrAnUnspokenSchemeIsNotAnOrigin() {

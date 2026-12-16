@@ -78,10 +78,20 @@ struct CredentialEndpointQuestion: Equatable, Sendable {
     let newOrigins: EndpointOriginSet
 
     /// The hosts the key is bound to now, as a person reads them.
-    var oldHosts: [String] { oldOrigins?.hosts ?? [] }
+    var oldHosts: [String] { displayNames.old }
 
     /// The hosts the configuration now names, as a person reads them.
-    var newHosts: [String] { newOrigins.hosts }
+    var newHosts: [String] { displayNames.new }
+
+    /// The names both sets are read with.
+    ///
+    /// The two sets are read together: a host name alone cannot say that an
+    /// address changed from `http://127.0.0.1` to `https://127.0.0.1`, so
+    /// when two origins of the question would share a host name, every host
+    /// is named with its scheme.
+    private var displayNames: (old: [String], new: [String]) {
+        EndpointOriginSet.sentenceHosts(old: oldOrigins, new: newOrigins)
+    }
 }
 
 /// Builds the endpoint confirmation alert, with the app icon NSAlert supplies.
