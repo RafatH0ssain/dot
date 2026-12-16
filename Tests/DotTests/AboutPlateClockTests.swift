@@ -872,6 +872,13 @@ final class AboutPlateClockTests: XCTestCase {
         var instructions: [Double] = []
     }
 
+    /// How long a driven frame may take to reach the leaves before the
+    /// harness stops waiting for it. A frame whose update was delivered on
+    /// its first run loop pass never reaches this bound. A product that
+    /// stopped drawing reaches it on every frame: 660 frames then take 33 s
+    /// per pass and the draw assertions fail.
+    private static let frameDrawDeadline: Double = 0.05
+
     private func threadCPU() -> Double {
         Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)) / 1_000_000
     }
@@ -918,10 +925,30 @@ final class AboutPlateClockTests: XCTestCase {
             if index % 40 == 0 {
                 store.emitRipple(at: CGPoint(x: 60 + Double(index % 400), y: 50), at: clock.time)
             }
+            let drawn = host.probe.matrixSamples
+            let companionDrawn = host.probe.companionSamples
             let cpuStart = threadCPU()
             let instructionStart = retiredInstructions()
             store.frameTick()
             RunLoop.current.run(until: Date())
+            // Every driven frame must draw before the next tick. SwiftUI
+            // delivers the update the tick invalidated on a run loop pass or
+            // on a layout pass; a pass that returns before that update has
+            // run leaves the frame pending, and the next tick would coalesce
+            // with it and this frame would go undrawn on a runner whose turn
+            // returned early. Keep turning the loop and laying the host out
+            // until both leaves have drawn, bounded so a product that stops
+            // drawing fails the draw assertions instead of spinning here.
+            if host.probe.matrixSamples == drawn || host.probe.companionSamples == companionDrawn {
+                let deadline = Date().addingTimeInterval(Self.frameDrawDeadline)
+                repeat {
+                    host.hosting.layoutSubtreeIfNeeded()
+                    if host.probe.matrixSamples != drawn,
+                       host.probe.companionSamples != companionDrawn { break }
+                    if Date() >= deadline { break }
+                    RunLoop.current.run(until: Date().addingTimeInterval(0.001))
+                } while true
+            }
             host.hosting.layoutSubtreeIfNeeded()
             host.hosting.displayIfNeeded()
             CATransaction.flush()
