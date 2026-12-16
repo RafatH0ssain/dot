@@ -250,8 +250,22 @@ final class CredentialAccessNoticeTests: XCTestCase {
         await fulfillment(of: [readEntered], timeout: 2)
         XCTAssertEqual(harness.presenter.count, 1)
 
+        // The stop is decided on this turn: the card leaves recording before
+        // the press returns, and the one drain of the engine is only queued
+        // behind whatever the audio queue was doing.
         harness.delegate.recordPressed(from: .keyboard)
-        XCTAssertEqual(harness.engine.stopCount, 1)
+        XCTAssertEqual(
+            harness.delegate.state,
+            .working,
+            "the stop press was not accepted while the access read was busy"
+        )
+        // The engine is stopped when that queue runs its drain, so the count is
+        // waited for, not read off the caller's turn.
+        await waitUntil(
+            { harness.engine.stopCount == 1 },
+            description: { "the stop drain did not reach the engine: stops=\(harness.engine.stopCount)" }
+        )
+        XCTAssertEqual(harness.engine.stopCount, 1, "the stop drained the take more or less than once")
         releaseRead.signal()
     }
 
