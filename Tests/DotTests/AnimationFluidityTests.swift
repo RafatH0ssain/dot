@@ -8,6 +8,64 @@ import XCTest
 
 @testable import Dot
 
+/// A row shaped like a History transcript row, drawn by SwiftUI for the scroll
+/// gate's reference workload. It holds no HistoryView code, so a regression in
+/// the real row moves the scroll measurement and not this.
+private struct HistoryReferenceRow: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .center, spacing: 12) {
+            Text(text)
+                .font(DotTheme.bodyFont)
+                .lineSpacing(2)
+                .foregroundStyle(DotTheme.ink)
+                .lineLimit(3)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Image(systemName: "doc.on.doc")
+                .font(DotType.font(11, .semibold))
+                .foregroundStyle(DotTheme.ink3)
+                .frame(width: 27, height: 27)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(DotTheme.keycapFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(DotTheme.keycapBorder, lineWidth: 1)
+                )
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 12)
+        .frame(maxWidth: .infinity, minHeight: 56, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .fill(DotTheme.cardFill)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 13, style: .continuous)
+                .strokeBorder(DotTheme.cardBorder, lineWidth: 1)
+        )
+    }
+}
+
+/// One screen of the reference rows, laid out in a hosting view.
+private struct HistoryReferenceList: View {
+    let texts: [String]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            ForEach(texts.indices, id: \.self) { index in
+                HistoryReferenceRow(text: texts[index])
+            }
+        }
+        .padding(.horizontal, DotTheme.windowPadding)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+        .background(DotTheme.paper)
+    }
+}
+
 @MainActor
 final class AnimationFluidityTests: XCTestCase {
     private final class VisibleOffscreenWindow: OffscreenWindow {
@@ -75,6 +133,15 @@ final class AnimationFluidityTests: XCTestCase {
         let sorted = values.sorted()
         let index = min(sorted.count - 1, Int((Double(sorted.count - 1) * 0.95).rounded(.up)))
         return sorted[index]
+    }
+
+    private static func median(_ values: [Double]) -> Double {
+        guard !values.isEmpty else { return 0 }
+        let sorted = values.sorted()
+        let middle = sorted.count / 2
+        return sorted.count.isMultiple(of: 2)
+            ? (sorted[middle - 1] + sorted[middle]) / 2
+            : sorted[middle]
     }
 
     func testHUDRecordingAndExpandedLiveFluidityAcrossAllFiveVisualizers() {
@@ -1036,6 +1103,72 @@ final class AnimationFluidityTests: XCTestCase {
         XCTAssertFalse(DotScrollInteraction.isScrolling, "scroll gate did not settle after release")
     }
 
+    /// How many rows one History scroll reference iteration lays out: one
+    /// screen of the list, the rows a scroll step exposes at the 620 by 560
+    /// window the scroll test uses.
+    private static let historyRowReferenceRows = 9
+
+    /// How many screens of distinct rows the reference prepares: the warm-ups
+    /// and the measured iterations together, so that no iteration lays out a
+    /// string the process has already laid out.
+    private static let historyRowReferenceScreens = 18
+
+    /// The History scroll reference: one screen of row-shaped views, laid out
+    /// and committed by SwiftUI, timed in the same thread CPU clock and on the
+    /// same main thread as a scroll step.
+    ///
+    /// A hosted runner's scroll p95 is read against this reference instead of
+    /// in milliseconds, so a slower runner or a busier machine, which slows both
+    /// by the same factor, is not read as a regression in Dot
+    /// (Tests/DotTests/FrameTiming.swift,
+    /// ``FrameTiming/historyScrollReferenceRatioCeiling``). The reference holds
+    /// what a scroll step spends its time on when rows come into view, the
+    /// SwiftUI layout of a row's text and shapes and the Core Animation commit,
+    /// in ``HistoryReferenceRow``, which has no HistoryView code, so a
+    /// regression in the real row moves only the scroll side of the ratio.
+    ///
+    /// The Core Text layout of the same rows into a bitmap was measured as a
+    /// reference first and rejected: it leaves out the view graph and the Core
+    /// Animation commit that a scroll step pays, and its ratio to the scroll
+    /// followed the machine less closely than this one (correlation with the
+    /// scroll p95 0.89 against 0.92, ratio CV 20.9% against 16.9% over the same
+    /// 32 runs).
+    ///
+    /// - Returns: the thread-CPU milliseconds of each of ``iterations`` measured
+    ///   iterations; the first ``warmup`` are discarded so the hosting view, the
+    ///   glyph cache and the Core Animation state are warm.
+    private static func historyRowReferenceMS(
+        entries: [String],
+        iterations: Int = 15,
+        warmup: Int = 3
+    ) -> [Double] {
+        let rows = historyRowReferenceRows
+        let pool = Array(entries.prefix(rows * historyRowReferenceScreens))
+        guard pool.count >= rows * (warmup + iterations) else { return [] }
+        let hosting = NSHostingView(rootView: HistoryReferenceList(texts: Array(pool[0..<rows])))
+        hosting.frame = NSRect(x: 0, y: 0, width: 620, height: 560)
+        let window = OffscreenWindow(size: CGSize(width: 620, height: 560), styleMask: [.borderless])
+        window.contentView = hosting
+        window.orderFrontRegardless()
+        hosting.layoutSubtreeIfNeeded()
+        window.displayIfNeeded()
+        var samples: [Double] = []
+        samples.reserveCapacity(iterations)
+        for iteration in 0..<(warmup + iterations) {
+            let start = iteration * rows
+            let texts = Array(pool[start..<(start + rows)])
+            let started = clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID)
+            hosting.rootView = HistoryReferenceList(texts: texts)
+            hosting.layoutSubtreeIfNeeded()
+            CATransaction.flush()
+            let spent = Double(clock_gettime_nsec_np(CLOCK_THREAD_CPUTIME_ID) - started) / 1_000_000
+            if iteration >= warmup { samples.append(spent) }
+        }
+        window.contentView = nil
+        window.orderOut(nil)
+        return samples
+    }
+
     func testHistoryViewLargeListScrollFluidityAndIsolatedHover() throws {
         let entries = (0..<250).map { "Transcript line \($0): Testing smooth scrolling performance without frame drops." }
         let size = CGSize(width: 620, height: 560)
@@ -1069,6 +1202,14 @@ final class AnimationFluidityTests: XCTestCase {
         stepTimesMS.reserveCapacity(60)
         wallTimesMS.reserveCapacity(60)
 
+        // A reference workload timed in the scroll's own clock and on the same
+        // thread, immediately before (and after) it: a slower runner moves both
+        // together. One discarded call first: the first HistoryReferenceList in
+        // the process pays SwiftUI's one-time setup of its view types, which
+        // would otherwise land in the pre-scroll measurement only.
+        _ = Self.historyRowReferenceMS(entries: entries, iterations: 0)
+        let referenceBefore = Self.historyRowReferenceMS(entries: entries)
+
         NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scrollView)
         XCTAssertTrue(DotScrollInteraction.isScrolling)
 
@@ -1092,20 +1233,36 @@ final class AnimationFluidityTests: XCTestCase {
             maxTravel = max(maxTravel, origin)
         }
 
+        let referenceAfter = Self.historyRowReferenceMS(entries: entries)
+
         NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scrollView)
         XCTAssertFalse(DotScrollInteraction.isLiveScrolling)
         XCTAssertEqual(maxTravel, maxY, accuracy: 1)
 
         let p95 = Self.percentile95(stepTimesMS)
         let over33 = stepTimesMS.filter { $0 > 33.0 }.count
-        print(String(format: "FLUIDITY-HISTORY-SCROLL: docH=%.1f step_cpu_p95=%.3fms over33=%d wall_p95=%.3fms",
-                     docH, p95, over33, Self.percentile95(wallTimesMS)))
+        let referenceMedian = Self.median(referenceBefore + referenceAfter)
+        let ratio = referenceMedian > 0 ? p95 / referenceMedian : .infinity
+        print(String(
+            format: "FLUIDITY-HISTORY-SCROLL: docH=%.1f step_cpu_p95=%.3fms over33=%d wall_p95=%.3fms ref_median_ms=%.3f ratio=%.3f ref_before_ms=%.3f ref_after_ms=%.3f",
+            docH, p95, over33, Self.percentile95(wallTimesMS),
+            referenceMedian, ratio, Self.median(referenceBefore), Self.median(referenceAfter)
+        ))
         // Thread CPU time, so it holds a ceiling even where wall-clock budgets
         // are only reported; hosted runners measured 32 ms against 15 ms here.
-        let cpuBudget = FrameTiming.isEnforced ? 15.0 : 60.0
-        XCTAssertLessThan(p95, cpuBudget, "History scroll p95 exceeded \(cpuBudget) ms: \(p95)")
+        // On a hosted runner the scroll is read against the reference row
+        // layout timed beside it rather than in milliseconds, because a slower
+        // runner moves both together: the same tree measured a p95 of 26 ms on
+        // one runner and 96 ms on another.
         if FrameTiming.isEnforced {
+            XCTAssertLessThan(p95, 15.0, "History scroll p95 exceeded 15 ms: \(p95)")
             XCTAssertEqual(over33, 0, "History scroll had \(over33) steps over 33 ms")
+        } else {
+            XCTAssertLessThan(
+                ratio,
+                FrameTiming.historyScrollReferenceRatioCeiling,
+                "History scroll p95 was \(p95) ms, \(ratio) times the \(referenceMedian) ms reference row layout, over the \(FrameTiming.historyScrollReferenceRatioCeiling) ceiling"
+            )
         }
     }
 
