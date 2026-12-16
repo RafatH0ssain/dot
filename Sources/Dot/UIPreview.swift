@@ -1939,21 +1939,21 @@ enum UIPreview {
         )
     }
 
-    /// Each row icon at 0, 40, 90, 140, 200 and 280 ms into its play, and its
-    /// parts at rest in white with the real symbol over them in red.
+    /// Each row icon at 0, 1/6, 2/6 ... 5/6 of its story, and its parts at
+    /// rest in white with the real symbol over them in red.
     private static func writeRowIconSheet(to directory: URL) throws {
-        let times: [Double] = [0, 40, 90, 140, 200, 280]
+        let fractions: [Double] = [0, 1, 2, 3, 4, 5].map { $0 / 6 }
         let cell = CGSize(width: 36, height: 30)
-        func pose(_ time: Double) -> AboutIconPose {
-            var timeline = AboutIconTimeline()
+        func pose(_ icon: AboutRowIcon, _ fraction: Double) -> AboutIconPose {
+            var timeline = AboutIconTimeline(icon: icon)
             timeline.enter(at: 0, allowed: true)
             timeline.begin(at: AboutIconTimeline.dwell, allowed: true)
-            return timeline.pose(at: AboutIconTimeline.dwell + time)
+            return timeline.pose(at: AboutIconTimeline.dwell + fraction * icon.storyDuration)
         }
         let sheet = VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 4) {
-                ForEach(times, id: \.self) { time in
-                    Text("\(Int(time)) ms").frame(width: cell.width)
+                ForEach(fractions, id: \.self) { fraction in
+                    Text("\(Int((fraction * 100).rounded())) %").frame(width: cell.width)
                 }
                 Text("rest").frame(width: cell.width)
             }
@@ -1961,8 +1961,8 @@ enum UIPreview {
             .foregroundStyle(Color.black)
             ForEach(AboutRowIcon.allCases, id: \.self) { icon in
                 HStack(spacing: 4) {
-                    ForEach(times, id: \.self) { time in
-                        AboutRowIconLeaf.posed(icon, pose: pose(time))
+                    ForEach(fractions, id: \.self) { fraction in
+                        AboutRowIconLeaf.posed(icon, pose: pose(icon, fraction))
                             .font(DotType.font(16, .medium))
                             .foregroundStyle(DotTheme.ink2)
                             .frame(width: cell.width, height: cell.height)
