@@ -61,7 +61,7 @@ ESCAPE_RE = re.compile(
     """,
     re.VERBOSE,
 )
-STARTED_RE = re.compile(rb"^Test Case '-\[(?P<identifier>[^\]]+)\]' started\b")
+STARTED_RE = re.compile(rb"Test Case '-\[(?P<identifier>[^\]]+)\]' started\b")
 THREAD_LINE_RE = re.compile(r"^\s+\d+\s+Thread_")
 CALL_GRAPH_END_RE = re.compile(
     r"^(?:Total number in stack|Sort by top of stack|Binary Images:)"
@@ -69,30 +69,39 @@ CALL_GRAPH_END_RE = re.compile(
 
 
 def clean(line: bytes) -> bytes:
-    """Drop terminal escapes and carriage returns so the log reads as a file."""
-    return ESCAPE_RE.sub(b"", line).replace(b"\r", b"")
+    """Drop terminal escapes, carriage returns and backspaces from a line."""
+    return ESCAPE_RE.sub(b"", line).replace(b"\r", b"").replace(b"\b", b"")
 
 
 class LineSplitter:
     """Cut the pty byte stream into lines the way a file reader would see them."""
 
     def __init__(self) -> None:
-        self.pending = b""
+        self.parts: list[bytes] = []
 
     def feed(self, chunk: bytes) -> list[bytes]:
-        self.pending += chunk
         lines: list[bytes] = []
+        start = 0
         while True:
-            index = self.pending.find(b"\n")
+            index = chunk.find(b"\n", start)
             if index < 0:
                 break
-            lines.append(clean(self.pending[:index]))
-            self.pending = self.pending[index + 1 :]
+            self.parts.append(chunk[start:index])
+            lines.append(clean(b"".join(self.parts)))
+            self.parts = []
+            start = index + 1
+        if start < len(chunk):
+            # A partial line is held as a list of pieces, so a long line that
+            # arrives in many reads costs one copy per read, not one per byte.
+            self.parts.append(chunk[start:])
         return lines
 
     def flush(self) -> list[bytes]:
-        rest, self.pending = self.pending, b""
-        return [clean(rest)] if rest else []
+        if not self.parts:
+            return []
+        rest = clean(b"".join(self.parts))
+        self.parts = []
+        return [rest]
 
 
 def say(text: str) -> None:
@@ -120,14 +129,19 @@ def spawn(command: list[str]) -> tuple[int, int]:
     return pid, master
 
 
-def descendants(pid: int) -> list[tuple[int, str]]:
-    """Every live descendant of pid, parents before children."""
-    listing = subprocess.run(
-        ["ps", "-ax", "-o", "pid=,ppid=,command="],
-        capture_output=True,
-        text=True,
-    )
-    children: dict[int, list[tuple[int, str]]] = {}
+def process_table() -> dict[int, tuple[int, str]]:
+    """pid to (parent pid, command) for every live process, or {} without ps."""
+    try:
+        listing = subprocess.run(
+            ["ps", "-ax", "-o", "pid=,ppid=,command="],
+            capture_output=True,
+            text=True,
+        )
+    except OSError:
+        return {}
+    if listing.returncode != 0:
+        return {}
+    table: dict[int, tuple[int, str]] = {}
     for row in listing.stdout.splitlines():
         parts = row.split(None, 2)
         if len(parts) != 3:
@@ -136,7 +150,19 @@ def descendants(pid: int) -> list[tuple[int, str]]:
             child, parent = int(parts[0]), int(parts[1])
         except ValueError:
             continue
-        children.setdefault(parent, []).append((child, parts[2]))
+        table[child] = (parent, parts[2])
+    return table
+
+
+def descendants(
+    pid: int, table: dict[int, tuple[int, str]] | None = None
+) -> list[tuple[int, str]]:
+    """Every live descendant of pid, parents before children."""
+    if table is None:
+        table = process_table()
+    children: dict[int, list[tuple[int, str]]] = {}
+    for child, (parent, command) in table.items():
+        children.setdefault(parent, []).append((child, command))
     found: list[tuple[int, str]] = []
     queue = [pid]
     while queue:
@@ -146,14 +172,23 @@ def descendants(pid: int) -> list[tuple[int, str]]:
     return found
 
 
-def find_xctest(pid: int) -> int:
-    """The xctest runner under pid, or pid itself when it has none yet."""
+def program_name(command: str) -> str:
+    tokens = command.split()
+    return os.path.basename(tokens[0]) if tokens else "process"
+
+
+def find_target(pid: int, command: list[str]) -> tuple[int, str]:
+    """The xctest runner under pid, or pid itself, and the name to report."""
+    table = process_table()
     target = pid
-    for child, command in descendants(pid):
-        executable = command.split()
-        if executable and os.path.basename(executable[0]) == "xctest":
+    name = os.path.basename(command[0])
+    if pid in table:
+        name = program_name(table[pid][1])
+    for child, child_command in descendants(pid, table):
+        if program_name(child_command) == "xctest":
             target = child
-    return target
+            name = program_name(child_command)
+    return target, name
 
 
 def kill_tree(pid: int) -> None:
@@ -232,8 +267,8 @@ def report_hang(
     started: float,
     sample_path: Path,
 ) -> int:
-    """Name the hung case, sample xctest, and kill it."""
-    target = find_xctest(pid)
+    """Name the hung case, sample the test process, and kill it."""
+    target, name = find_target(pid, command)
     if last_case is None:
         last = "no test case had started"
     else:
@@ -245,13 +280,13 @@ def report_hang(
     say(
         f"::error::swift test printed nothing for {stamp(silent_for)} "
         f"(silence limit {stamp(limit)}): {last}. "
-        f"Sampling xctest pid {target} for {SAMPLE_SECONDS} s, then killing it; "
+        f"Sampling {name} pid {target} for {SAMPLE_SECONDS} s, then killing it; "
         f"the full report is saved to {sample_path}."
     )
     report, note = sample_report(target)
     taken = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     header = [
-        f"# sample of xctest pid {target}, taken {taken} "
+        f"# sample of {name} pid {target}, taken {taken} "
         f"after {stamp(silent_for)} without output",
         f"# last test case started: {'none' if last_case is None else last_case[0]}",
         f"# command: {' '.join(command)}",
@@ -261,15 +296,15 @@ def report_hang(
         sample_path.write_text(
             "\n".join(header) + "\n" + report, encoding="utf-8", errors="replace"
         )
-        say(f"--- sample of xctest pid {target} for {SAMPLE_SECONDS} s, {taken} ---")
+        say(f"--- sample of {name} pid {target} for {SAMPLE_SECONDS} s, {taken} ---")
         say(excerpt(report))
         say("--- end of sample ---")
     else:
-        say(f"::error::no stack for xctest pid {target}: {note}")
+        say(f"::error::no stack for {name} pid {target}: {note}")
     try:
         os.kill(target, signal.SIGKILL)
     except (ProcessLookupError, PermissionError) as error:
-        say(f"could not kill xctest pid {target}: {error}")
+        say(f"could not kill {name} pid {target}: {error}")
     deadline = time.monotonic() + KILL_GRACE_SECONDS
     while time.monotonic() < deadline:
         reaped, status = os.waitpid(pid, os.WNOHANG)
@@ -281,7 +316,7 @@ def report_hang(
         kill_tree(pid)
         say(
             f"swift test did not exit within {stamp(KILL_GRACE_SECONDS)} of "
-            "xctest being killed; killed the process tree"
+            f"{name} pid {target} being killed; killed the process tree"
         )
         code = 0
     say(
@@ -312,23 +347,21 @@ def run(
     last_case: tuple[str, float] | None = None
     splitter = LineSplitter()
     status: int | None = None
+    output_closed = False
     with open(log_path, "wb") as log:
         while True:
             if status is None:
                 reaped, child_status = os.waitpid(pid, os.WNOHANG)
                 if reaped == pid:
                     status = child_status
-            if status is None:
-                wait = min(1.0, max(0.0, limit - (time.monotonic() - last_output)))
-            else:
+            if status is not None and output_closed:
+                break
+            if status is not None:
                 wait = 0.2
-            ready, _, _ = select.select([master], [], [], wait)
-            if not ready:
-                if status is not None:
-                    break
+            else:
                 silent_for = time.monotonic() - last_output
                 if silent_for >= limit:
-                    code = report_hang(
+                    return report_hang(
                         pid=pid,
                         command=command,
                         limit=limit,
@@ -337,20 +370,35 @@ def run(
                         started=started,
                         sample_path=sample_path,
                     )
-                    return code
+                wait = min(1.0, limit - silent_for)
+            if output_closed:
+                # The test process closed its output and is still running: keep
+                # polling it against the silence deadline instead of waiting on
+                # it without a bound.
+                time.sleep(min(wait, 0.2))
+                continue
+            ready, _, _ = select.select([master], [], [], wait)
+            if not ready:
+                if status is not None:
+                    break
                 continue
             try:
                 chunk = os.read(master, 65536)
             except OSError:
-                break
+                chunk = b""
             if not chunk:
-                break
+                output_closed = True
+                try:
+                    os.close(master)
+                except OSError:
+                    pass
+                continue
             now = time.monotonic()
             last_output = now
             for line in splitter.feed(chunk):
-                started_case = STARTED_RE.match(line)
-                if started_case is not None:
-                    identifier = started_case.group("identifier").decode(
+                matches = list(STARTED_RE.finditer(line))
+                if matches:
+                    identifier = matches[-1].group("identifier").decode(
                         "utf-8", "replace"
                     )
                     last_case = (identifier, now)
@@ -366,6 +414,9 @@ def run(
             log.flush()
             say(line.decode("utf-8", "replace"))
     if status is None:
+        # The loop above leaves no live child behind, so this cannot block for
+        # long; the kill keeps it bounded even if it ever does.
+        kill_tree(pid)
         _, status = os.waitpid(pid, 0)
     return exited(status)
 

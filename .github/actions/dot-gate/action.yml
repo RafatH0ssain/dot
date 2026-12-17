@@ -83,12 +83,17 @@ runs:
           # The runner gives swift test a pseudo-terminal, so every test case
           # line reaches the log as it prints instead of in 16 KiB blocks, and
           # a run that goes quiet names the case it hung in and samples the
-          # main thread before the job timeout would cancel it.
-          python3 scripts/ci/run_test_watchdog.py \
+          # main thread before the job timeout would cancel it. The runner's
+          # status is taken inside the if, because the step runs with -e and a
+          # plain assignment after a failing command never runs.
+          if python3 scripts/ci/run_test_watchdog.py \
             --log "$log" \
             --sample "$EVIDENCE_DIR/test-${run}-main-thread-sample.log" \
-            -- swift test
-          status=$?
+            -- swift test; then
+            status=0
+          else
+            status=$?
+          fi
           if [ "$status" -ne 0 ]; then
             echo "::error::swift test run $run exited with status $status"
             failed=1

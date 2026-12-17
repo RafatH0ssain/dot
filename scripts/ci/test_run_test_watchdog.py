@@ -3,41 +3,81 @@
 
 from __future__ import annotations
 
+import os
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import run_test_watchdog as watchdog  # noqa: E402
 
 HERE = Path(__file__).resolve().parent
 RUNNER = HERE / "run_test_watchdog.py"
+PROGRAM = os.path.basename(sys.executable)
+
+
+def runner_command(
+    log: Path, sample: Path, limit: float, script: str, arguments: list[str] | None = None
+) -> list[str]:
+    return [
+        sys.executable,
+        str(RUNNER),
+        "--log",
+        str(log),
+        "--sample",
+        str(sample),
+        "--silence-limit",
+        str(limit),
+        "--",
+        sys.executable,
+        "-c",
+        script,
+        *(arguments or []),
+    ]
 
 
 def run_runner(
-    log: Path, sample: Path, limit: float, script: str
+    log: Path,
+    sample: Path,
+    limit: float,
+    script: str,
+    arguments: list[str] | None = None,
+    environment: dict[str, str] | None = None,
+    timeout: float = 120,
 ) -> subprocess.CompletedProcess:
     return subprocess.run(
-        [
-            sys.executable,
-            str(RUNNER),
-            "--log",
-            str(log),
-            "--sample",
-            str(sample),
-            "--silence-limit",
-            str(limit),
-            "--",
-            sys.executable,
-            "-c",
-            script,
-        ],
+        runner_command(log, sample, limit, script, arguments),
         capture_output=True,
         text=True,
-        timeout=120,
+        timeout=timeout,
+        env=environment,
     )
+
+
+def wait_for_file(path: Path, seconds: float = 10.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        if path.exists() and path.read_text().strip():
+            return True
+        time.sleep(0.05)
+    return False
+
+
+def wait_for_exit(pid: int, seconds: float = 5.0) -> bool:
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return True
+        time.sleep(0.05)
+    return False
 
 
 class LineSplitterTests(unittest.TestCase):
@@ -72,6 +112,34 @@ class LineSplitterTests(unittest.TestCase):
         splitter = watchdog.LineSplitter()
         lines = splitter.feed(b"progress 10%\rprogress 20%\r\n")
         self.assertEqual(lines, [b"progress 10%progress 20%"])
+
+    def test_backspaces_are_dropped(self) -> None:
+        self.assertEqual(watchdog.clean(b"progress\x08\x08\x08 50%"), b"progress 50%")
+
+    def test_a_progress_fragment_before_a_case_line_keeps_the_case(self) -> None:
+        splitter = watchdog.LineSplitter()
+        lines = splitter.feed(b"progress 10%\rTest Case '-[X y]' started.\r\n")
+        self.assertEqual(len(lines), 1)
+        self.assertRegex(lines[0], rb"Test Case '-\[X y\]' started\.")
+
+    def test_a_twenty_megabyte_line_arrives_in_linear_time(self) -> None:
+        splitter = watchdog.LineSplitter()
+        chunk = b"x" * 4096
+        started = time.monotonic()
+        for _ in range(5120):
+            self.assertEqual(splitter.feed(chunk), [])
+        lines = splitter.flush()
+        elapsed = time.monotonic() - started
+        self.assertEqual(len(lines), 1)
+        self.assertEqual(len(lines[0]), 5120 * 4096)
+        self.assertLess(elapsed, 2.0, f"one 20 MB line took {elapsed:.1f} s")
+
+
+class DescendantsTests(unittest.TestCase):
+    def test_descendants_is_empty_when_ps_cannot_run(self) -> None:
+        with tempfile.TemporaryDirectory() as empty:
+            with mock.patch.dict(os.environ, {"PATH": empty}):
+                self.assertEqual(watchdog.descendants(os.getpid()), [])
 
 
 class RunTests(unittest.TestCase):
@@ -114,19 +182,133 @@ class RunTests(unittest.TestCase):
             "DotTests.ProbeTests testTheMainThreadBlocks had been running for",
             finished.stdout,
         )
+        # The message names the program that was sampled, which here is the
+        # test command itself rather than an xctest runner.
+        self.assertIn(f"Sampling {PROGRAM} pid ", finished.stdout)
         self.assertEqual(
             self.log.read_text(encoding="utf-8").splitlines(),
             ["Test Case '-[DotTests.ProbeTests testTheMainThreadBlocks]' started."],
         )
         # sample(1) exists only on macOS; elsewhere the runner says so and still kills.
         self.assertTrue(
-            self.sample.exists() or "no stack for xctest pid" in finished.stdout,
+            self.sample.exists() or "no stack for " in finished.stdout,
+            finished.stdout,
+        )
+
+    def test_a_hang_is_still_reported_when_ps_is_missing(self) -> None:
+        script = (
+            "import time\n"
+            "print(\"Test Case '-[DotTests.ProbeTests testWithoutPS]' started.\")\n"
+            "time.sleep(120)\n"
+        )
+        empty = self.root / "empty-bin"
+        empty.mkdir()
+        environment = dict(os.environ, PATH=str(empty))
+        finished = run_runner(
+            self.log, self.sample, 1.0, script, environment=environment, timeout=60
+        )
+        self.assertNotEqual(finished.returncode, 0)
+        self.assertIn(
+            "::error::swift test printed nothing for 1.0 s (silence limit 1.0 s): "
+            "DotTests.ProbeTests testWithoutPS had been running for",
+            finished.stdout,
+        )
+
+    def test_a_child_that_closes_its_output_is_still_reported_and_killed(self) -> None:
+        script = (
+            "import os, time\n"
+            "print(\"Test Case '-[DotTests.ProbeTests testClosesItsOutput]' started.\","
+            "      flush=True)\n"
+            "os.close(0)\n"
+            "os.close(1)\n"
+            "os.close(2)\n"
+            "time.sleep(20)\n"
+        )
+        finished = run_runner(self.log, self.sample, 1.5, script, timeout=15)
+        self.assertNotEqual(finished.returncode, 0)
+        self.assertIn(
+            "::error::swift test printed nothing for 1.5 s (silence limit 1.5 s): "
+            "DotTests.ProbeTests testClosesItsOutput had been running for",
+            finished.stdout,
+        )
+        self.assertEqual(
+            self.log.read_text(encoding="utf-8").splitlines(),
+            ["Test Case '-[DotTests.ProbeTests testClosesItsOutput]' started."],
+        )
+
+    def test_a_progress_fragment_before_a_case_line_still_names_the_case(self) -> None:
+        script = (
+            "import time\n"
+            "case = \"Test Case '-[DotTests.ProbeTests testAfterProgress]' started.\"\n"
+            "print(\"progress 10%\\r\" + case, flush=True)\n"
+            "time.sleep(120)\n"
+        )
+        finished = run_runner(self.log, self.sample, 1.0, script)
+        self.assertNotEqual(finished.returncode, 0)
+        self.assertIn(
+            "DotTests.ProbeTests testAfterProgress had been running for",
             finished.stdout,
         )
 
     def test_the_test_command_status_is_reported_the_way_a_shell_does(self) -> None:
         finished = run_runner(self.log, self.sample, 30.0, "import sys; sys.exit(3)")
         self.assertEqual(finished.returncode, 3)
+
+    def test_a_signalled_test_process_reports_128_plus_the_signal(self) -> None:
+        script = "import os, signal\nos.kill(os.getpid(), signal.SIGKILL)\n"
+        finished = run_runner(self.log, self.sample, 30.0, script)
+        self.assertEqual(finished.returncode, 128 + signal.SIGKILL)
+
+    def test_sigterm_is_forwarded_to_the_test_process(self) -> None:
+        pid_file = self.root / "test.pid"
+        script = (
+            "import os, sys, time\n"
+            "with open(sys.argv[1], 'w') as handle:\n"
+            "    handle.write(str(os.getpid()))\n"
+            "time.sleep(120)\n"
+        )
+        runner = subprocess.Popen(
+            runner_command(self.log, self.sample, 30.0, script, [str(pid_file)]),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        self.addCleanup(runner.wait)
+        self.assertTrue(wait_for_file(pid_file), "the test process never started")
+        child = int(pid_file.read_text())
+        runner.send_signal(signal.SIGTERM)
+        self.assertEqual(runner.wait(timeout=10), 128 + signal.SIGTERM)
+        self.assertTrue(wait_for_exit(child), f"the test process {child} outlived the runner")
+
+    def test_a_test_process_that_outlives_the_kill_has_its_tree_killed(self) -> None:
+        sleep = shutil.which("sleep")
+        self.assertIsNotNone(sleep)
+        bundle = self.root / "bin"
+        bundle.mkdir()
+        xctest = bundle / "xctest"
+        os.symlink(sleep, xctest)
+        pid_file = self.root / "test.pid"
+        script = (
+            "import os, subprocess, sys, time\n"
+            "with open(sys.argv[2], 'w') as handle:\n"
+            "    handle.write(str(os.getpid()))\n"
+            "print(\"Test Case '-[DotTests.ProbeTests testOutlivesTheKill]' started.\","
+            "      flush=True)\n"
+            "subprocess.Popen([sys.argv[1], '60'])\n"
+            "time.sleep(120)\n"
+        )
+        finished = run_runner(
+            self.log,
+            self.sample,
+            1.0,
+            script,
+            arguments=[str(xctest), str(pid_file)],
+            timeout=60,
+        )
+        self.assertEqual(finished.returncode, watchdog.KILLED_FOR_SILENCE_STATUS)
+        self.assertIn("Sampling xctest pid ", finished.stdout)
+        self.assertIn("killed the process tree", finished.stdout)
+        child = int(pid_file.read_text())
+        self.assertTrue(wait_for_exit(child), f"the test process {child} outlived the runner")
 
 
 if __name__ == "__main__":
