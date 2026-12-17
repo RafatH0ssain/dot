@@ -982,7 +982,15 @@ final class SettingsPresentationTests: XCTestCase {
         )
         XCTAssertEqual(
             SettingsExplanation.formatHelp,
-            "Dot formats pasted text for the app where you started dictating. History keeps the original transcript."
+            "Dot formats pasted text for the app where you started dictating. History keeps the transcript before formatting."
+        )
+        XCTAssertEqual(
+            SettingsExplanation.wordsSubtitle,
+            "Capitals are ignored and only whole words change."
+        )
+        XCTAssertEqual(
+            SettingsExplanation.wordsHelp,
+            "Separate the phrases Dot hears with commas. The corrected text is what Dot pastes, keeps in History and rewrites."
         )
         XCTAssertEqual(
             SettingsExplanation.segmentSubtitle,

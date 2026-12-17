@@ -221,7 +221,7 @@ enum SettingsExplanation {
     static let historyHelp =
         "How many recent transcripts Dot keeps in ~/Library/Application Support/Dot/history.json. Older ones are removed from that file."
     static let formatHelp =
-        "Dot formats pasted text for the app where you started dictating. History keeps the original transcript."
+        "Dot formats pasted text for the app where you started dictating. History keeps the transcript before formatting."
     static let wordsHelp =
         "Separate the phrases Dot hears with commas. The corrected text is what Dot pastes, keeps in History and rewrites."
     static let segmentSubtitle =
