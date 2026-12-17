@@ -731,38 +731,66 @@ struct SettingsView: View {
 
     private var wordsSection: some View {
         SettingsSection(GeneralSection.words.title) {
-            ForEach(Array(config.wordReplacements.enumerated()), id: \.element.id) { index, replacement in
-                let id = replacement.id
-                HStack(spacing: 10) {
-                    TextField("Write", text: wordBinding(id, \.write))
-                        .modifier(DotFieldStyle(focused: focusedField == .wordWrite(id)))
-                        .focused($focusedField, equals: .wordWrite(id))
-                        .frame(width: 150)
-                        .accessibilityLabel("Write, word \(index + 1)")
-                    TextField("When Dot hears, comma separated", text: wordBinding(id, \.heard))
-                        .modifier(DotFieldStyle(focused: focusedField == .wordHeard(id)))
-                        .focused($focusedField, equals: .wordHeard(id))
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .accessibilityLabel("When Dot hears, word \(index + 1)")
-                    AppRemoveButton {
-                        removeWord(id)
-                    }
-                }
-                .padding(.vertical, 9)
-                .frame(minHeight: 40)
-                SettingsDivider()
-            }
             SettingsRow(
                 "Fix words Dot mishears",
                 subtitle: SettingsExplanation.wordsSubtitle,
                 help: SettingsExplanation.wordsHelp
-            ) {
+            )
+            SettingsDivider()
+            if !config.wordReplacements.isEmpty {
+                wordsColumnHeaders
+                SettingsDivider()
+                ForEach(Array(config.wordReplacements.enumerated()), id: \.element.id) { index, replacement in
+                    let id = replacement.id
+                    HStack(spacing: 10) {
+                        TextField("Write", text: wordBinding(id, \.write))
+                            .modifier(DotFieldStyle(focused: focusedField == .wordWrite(id)))
+                            .focused($focusedField, equals: .wordWrite(id))
+                            .frame(width: 150)
+                            .accessibilityLabel("Write, correction \(index + 1)")
+                        TextField("When Dot hears, comma separated", text: wordBinding(id, \.heard))
+                            .modifier(DotFieldStyle(focused: focusedField == .wordHeard(id)))
+                            .focused($focusedField, equals: .wordHeard(id))
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .accessibilityLabel("When Dot hears, correction \(index + 1)")
+                        AppRemoveButton("Remove correction \(index + 1)") {
+                            removeWord(id)
+                        }
+                    }
+                    .padding(.vertical, 9)
+                    .frame(minHeight: 40)
+                    SettingsDivider()
+                }
+            }
+            HStack(spacing: 0) {
                 Button("Add word") {
                     addWord()
                 }
                 .buttonStyle(DotSecondaryButtonStyle())
+                Spacer(minLength: 0)
             }
+            .padding(.vertical, 9)
+            .frame(minHeight: 40)
         }
+    }
+
+    /// The labels over the two correction columns, in the secondary caption
+    /// face the rows use for their facts and aligned to the text fields below.
+    private var wordsColumnHeaders: some View {
+        HStack(spacing: 10) {
+            Text("Write")
+                .padding(.leading, 9)
+                .frame(width: 150, alignment: .leading)
+            Text("When Dot hears")
+                .padding(.leading, 9)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Color.clear
+                .frame(width: 22, height: 22)
+        }
+        .font(DotType.tabularFont(11, .medium))
+        .foregroundStyle(DotTheme.ink2)
+        .padding(.vertical, 9)
+        .frame(minHeight: 40)
     }
 
     private var historyLimitRow: some View {
@@ -3764,9 +3792,15 @@ private struct SwatchPalette {
 
 /// The remove control of a formatting row: quiet until the pointer reaches it.
 private struct AppRemoveButton: View {
+    let label: String
     let action: () -> Void
 
     @State private var hovering = false
+
+    init(_ label: String = "Remove", action: @escaping () -> Void) {
+        self.label = label
+        self.action = action
+    }
 
     var body: some View {
         Button(action: action) {
@@ -3784,7 +3818,7 @@ private struct AppRemoveButton: View {
             }
             self.hovering = hovering
         }
-        .accessibilityLabel("Remove")
+        .accessibilityLabel(label)
     }
 }
 
