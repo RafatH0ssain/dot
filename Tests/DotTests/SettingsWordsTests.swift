@@ -168,6 +168,183 @@ final class SettingsWordsTests: XCTestCase {
     }
 
 
+    private struct SettleOutcome {
+        let reached: Bool
+        let elapsed: TimeInterval
+        let polls: Int
+    }
+
+    /// Polls every ~16 ms until the condition holds or the deadline passes.
+    @discardableResult
+    private func settle(
+        deadline: TimeInterval = 2.0,
+        _ condition: () -> Bool
+    ) -> SettleOutcome {
+        let start = CACurrentMediaTime()
+        var polls = 0
+        while true {
+            polls += 1
+            if condition() {
+                return SettleOutcome(reached: true, elapsed: CACurrentMediaTime() - start, polls: polls)
+            }
+            let elapsed = CACurrentMediaTime() - start
+            if elapsed >= deadline {
+                return SettleOutcome(reached: false, elapsed: elapsed, polls: polls)
+            }
+            pump(0.016)
+        }
+    }
+
+    private func sendKey(
+        _ character: String,
+        keyCode: UInt16,
+        flags: NSEvent.ModifierFlags = [],
+        to window: NSWindow
+    ) throws {
+        for type in [NSEvent.EventType.keyDown, .keyUp] {
+            let event = try XCTUnwrap(NSEvent.keyEvent(
+                with: type,
+                location: .zero,
+                modifierFlags: flags,
+                timestamp: ProcessInfo.processInfo.systemUptime,
+                windowNumber: window.windowNumber,
+                context: nil,
+                characters: character,
+                charactersIgnoringModifiers: character.lowercased(),
+                isARepeat: false,
+                keyCode: keyCode
+            ))
+            window.sendEvent(event)
+        }
+    }
+
+    private func addWordProxy(in mounted: Mounted) throws -> NSView {
+        try XCTUnwrap(
+            keyProxies(in: mounted).max { $0.frame.maxY < $1.frame.maxY },
+            "the General page drew no Add word button"
+        )
+    }
+
+    /// Clicking Add word draws a new row and moves keyboard focus to its Write
+    /// field within the settle window, the way #85 settles a page update.
+    func testAddWordDrawsANewRowAndFocusesItsWriteField() throws {
+        let session = Session(config: .default)
+        defer { session.close() }
+        try session.show()
+        let mounted = try mounted(session)
+        scrollToBottom(mounted)
+        XCTAssertEqual(session.store.config.wordReplacements.count, 0)
+
+        let add = try addWordProxy(in: mounted)
+        try sendClick(mounted, at: CGPoint(x: add.frame.midX, y: add.frame.midY))
+        var observedField: NSTextField?
+        var observedEditor: NSTextView?
+        let outcome = settle {
+            mounted.container.layoutSubtreeIfNeeded()
+            let writes = textFields(placeholder: "Write", in: mounted)
+            guard writes.count == 1, session.store.config.wordReplacements.count == 1 else { return false }
+            let field = writes[0]
+            guard let current = field.currentEditor() as? NSTextView,
+                  mounted.window.firstResponder === current
+            else { return false }
+            observedField = field
+            observedEditor = current
+            return true
+        }
+        print("WORDS-ADD drawn=\(observedField != nil) focused=\(observedEditor != nil) rows=\(session.store.config.wordReplacements.count) elapsed_ms=\(Int((outcome.elapsed * 1000).rounded())) polls=\(outcome.polls) reached=\(outcome.reached)")
+        XCTAssertTrue(outcome.reached, "Add word drew no focused Write field within 2 s: rows=\(session.store.config.wordReplacements.count), fields=\(textFields(placeholder: "Write", in: mounted).count), firstResponder=\(String(describing: mounted.window.firstResponder))")
+        let field = try XCTUnwrap(observedField)
+        let fieldEditor = try XCTUnwrap(observedEditor)
+        XCTAssertEqual(field.stringValue, "", "the new row's Write field did not start empty")
+        XCTAssertTrue(mounted.window.firstResponder === fieldEditor, "the new row's Write field is not first responder")
+    }
+
+    /// Typing Anand with real key events reaches the field, the store and
+    /// leaves the very same field editor first responder after every key.
+    func testTypingAnandKeepsTheSameFieldEditorFirstResponderOnEveryKeystroke() throws {
+        let session = Session(config: .default)
+        defer { session.close() }
+        try session.show()
+        let mounted = try mounted(session)
+        scrollToBottom(mounted)
+        let add = try addWordProxy(in: mounted)
+        try sendClick(mounted, at: CGPoint(x: add.frame.midX, y: add.frame.midY))
+        let focused = settle {
+            mounted.container.layoutSubtreeIfNeeded()
+            let writes = textFields(placeholder: "Write", in: mounted)
+            return writes.count == 1 && writes[0].currentEditor() != nil
+                && mounted.window.firstResponder === writes[0].currentEditor()
+        }
+        XCTAssertTrue(focused.reached, "Add word did not focus the new Write field within 2 s")
+        let writeField = try XCTUnwrap(textFields(placeholder: "Write", in: mounted).first)
+        let editor = try XCTUnwrap(writeField.currentEditor() as? NSTextView, "the Write field has no field editor")
+        let editorIdentity = ObjectIdentifier(editor)
+        XCTAssertTrue(mounted.window.firstResponder === editor, "the Write field editor is not first responder before typing")
+
+        let keys: [(String, UInt16, NSEvent.ModifierFlags)] = [
+            ("A", 0, .shift),
+            ("n", 45, []),
+            ("a", 0, []),
+            ("n", 45, []),
+            ("d", 2, []),
+        ]
+        var typed = ""
+        for (character, keyCode, flags) in keys {
+            try sendKey(character, keyCode: keyCode, flags: flags, to: mounted.window)
+            typed += character
+            pump(0.05)
+            mounted.container.layoutSubtreeIfNeeded()
+            let currentEditor = writeField.currentEditor() as? NSTextView
+            let first = mounted.window.firstResponder as? NSTextView
+            print("WORDS-TYPE typed=\(typed) editor_same=\(currentEditor.map { ObjectIdentifier($0) == editorIdentity } ?? false) first_same=\(first.map { ObjectIdentifier($0) == editorIdentity } ?? false) field=\(writeField.stringValue) store=\(session.store.config.wordReplacements.map(\.write))")
+            XCTAssertTrue(
+                currentEditor === editor && first === editor,
+                "typing \(typed) replaced the field editor or lost first responder: field editor=\(String(describing: currentEditor)), first responder=\(String(describing: first))"
+            )
+        }
+        let stored = settle {
+            session.store.config.wordReplacements.first?.write == "Anand"
+        }
+        print("WORDS-TYPE-FINAL field=\(writeField.stringValue) editor=\(editor.string) store=\(session.store.config.wordReplacements.map { "\($0.write)|\($0.heard)" }) reached=\(stored.reached) elapsed_ms=\(Int((stored.elapsed * 1000).rounded())) polls=\(stored.polls)")
+        XCTAssertEqual(writeField.stringValue, "Anand", "the Write field did not show Anand")
+        XCTAssertEqual(editor.string, "Anand", "the field editor did not hold Anand")
+        XCTAssertTrue(stored.reached, "the store did not receive Anand")
+        XCTAssertEqual(
+            session.store.config.wordReplacements.first?.write,
+            "Anand",
+            "the store did not hold Anand"
+        )
+        XCTAssertTrue(mounted.window.firstResponder === editor, "the field editor lost first responder after typing Anand")
+    }
+
+    /// Closing Settings and reopening it draws the rows in the store, including
+    /// changes written while it was closed.
+    func testCloseAndReopenShowsTheStoredRows() throws {
+        let session = Session(config: threeRows())
+        defer { session.close() }
+        try session.show()
+        let first = try mounted(session)
+        scrollToBottom(first)
+        XCTAssertEqual(
+            textFields(placeholder: "Write", in: first).map(\.stringValue),
+            ["Alpha", "Beta", "Gamma"]
+        )
+        session.close()
+        pump(0.2)
+        session.store.config.wordReplacements = [
+            WordReplacement(write: "Anand", heard: "anand"),
+            WordReplacement(write: "Gamma", heard: "three"),
+        ]
+        try session.show()
+        let reopened = try mounted(session)
+        scrollToBottom(reopened)
+        let writes = textFields(placeholder: "Write", in: reopened).map(\.stringValue)
+        let heard = textFields(placeholder: "When Dot hears, comma separated", in: reopened).map(\.stringValue)
+        print("WORDS-REOPEN writes=\(writes) heard=\(heard) store=\(session.store.config.wordReplacements.count)")
+        XCTAssertEqual(writes, ["Anand", "Gamma"], "the reopened Settings did not draw the stored rows")
+        XCTAssertEqual(heard, ["anand", "three"], "the reopened Settings did not draw the stored heard phrases")
+    }
+
     /// Removing the middle of three rows leaves the other two showing their
     /// own words: a row keeps its identity by id, not by its old position.
     func testRemovingTheMiddleRowLeavesTheOtherRowsShowingTheirOwnWords() throws {
