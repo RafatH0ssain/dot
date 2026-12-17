@@ -8,7 +8,9 @@ import XCTest
 /// Every window here is a nonactivating panel placed off every display, so it
 /// can take the keyboard without activating the test process or appearing on
 /// screen. The field editor records a paste instead of reading the pasteboard,
-/// and History copies into a list, so no test touches the clipboard.
+/// the panel records a key-binding command nothing answers instead of letting
+/// AppKit play the alert sound, and History copies into a list, so no test
+/// touches the clipboard.
 @MainActor
 final class EditMenuTests: XCTestCase {
     private var savedMenu: NSMenu?
@@ -51,13 +53,20 @@ final class EditMenuTests: XCTestCase {
     /// Command-V pastes into a focused field only once the Edit menu is installed.
     ///
     /// Without the menu the same event reaches nothing, which is the defect: a
-    /// key could be typed into the API key field but not pasted.
+    /// key could be typed into the API key field but not pasted. The panel
+    /// records the paste command nothing answers, so the test proves that
+    /// without the alert sound the unanswered command would have played.
     func testCommandVReachesTheFocusedFieldOnlyThroughTheEditMenu() throws {
         let (panel, editor) = focusedField()
 
         NSApp.mainMenu = nil
         NSApp.sendEvent(try commandKey("v", in: panel))
         XCTAssertEqual(editor.pastes, 0, "without an Edit menu Command-V should reach nothing")
+        XCTAssertEqual(
+            panel.unhandledCommands,
+            [#selector(NSText.paste(_:))],
+            "Command-V should reach the panel as a paste command nothing answers"
+        )
 
         NSApp.mainMenu = EditMenu.makeMainMenu()
         NSApp.sendEvent(try commandKey("v", in: panel))
@@ -165,7 +174,7 @@ final class EditMenuTests: XCTestCase {
         settle(host)
         XCTAssertEqual(textView.string, reset)
 
-        NSApp.sendEvent(try commandKey("z", in: panel))
+        assertUndoIsUnavailable(in: panel)
         XCTAssertEqual(textView.string, reset, "Command-Z replayed earlier edits into the replaced prompt")
         XCTAssertEqual(saved.text, reset)
     }
@@ -205,7 +214,7 @@ final class EditMenuTests: XCTestCase {
         XCTAssertFalse(secondView === firstView, "the editor was kept, so the test proves nothing")
         XCTAssertTrue(panel.makeFirstResponder(secondView))
         XCTAssertEqual(panel.undoManager?.canUndo, false, "the replaced editor left its typing to undo")
-        NSApp.sendEvent(try commandKey("z", in: panel))
+        assertUndoIsUnavailable(in: panel)
 
         XCTAssertEqual(first.text, "The first style's prompt edited", "Command-Z undid typing in the replaced editor")
         XCTAssertEqual(second.text, "The second style's prompt")
@@ -253,7 +262,7 @@ final class EditMenuTests: XCTestCase {
         type(" Edited.", into: textView)
         host.rootView = island(systemInk: true)
         settle(host)
-        NSApp.sendEvent(try commandKey("z", in: panel))
+        assertUndoIsUnavailable(in: panel)
         XCTAssertEqual(textView.string, "The first version. Edited.", "Command-Z undid typing made in the old ink")
 
         type(" Again.", into: textView)
@@ -263,7 +272,7 @@ final class EditMenuTests: XCTestCase {
         settle(host)
         XCTAssertEqual(textView.string, next)
 
-        NSApp.sendEvent(try commandKey("z", in: panel))
+        assertUndoIsUnavailable(in: panel)
         XCTAssertEqual(textView.string, next, "Command-Z replayed earlier typing into the replaced text")
     }
 
@@ -327,6 +336,31 @@ final class EditMenuTests: XCTestCase {
         ))
     }
 
+    /// Asserts the Edit menu's Undo item has nothing to act on in this panel.
+    ///
+    /// Undo has no target, so AppKit validates it against the key panel's
+    /// responder chain. With an empty undo stack the item is disabled, and a
+    /// Command-Z key equivalent that reaches the menu would answer with the
+    /// alert sound instead of an action. The test asks the menu for that state
+    /// rather than pressing the key, so it proves the same thing silently.
+    private func assertUndoIsUnavailable(
+        in panel: KeyPanel,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) {
+        let undo = NSApp.mainMenu?.items
+            .compactMap(\.submenu)
+            .flatMap(\.items)
+            .first { $0.action == NSSelectorFromString("undo:") }
+        NSApp.mainMenu?.update()
+        guard let undo else {
+            XCTFail("the installed main menu has no Undo item", file: file, line: line)
+            return
+        }
+        XCTAssertFalse(undo.isEnabled, "Undo is enabled with nothing to undo", file: file, line: line)
+        XCTAssertEqual(panel.undoManager?.canUndo, false, "the panel has typing to undo", file: file, line: line)
+    }
+
     private func allViews(in view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap { allViews(in: $0) }
     }
@@ -360,8 +394,13 @@ private final class RecordingFieldEditor: NSTextView {
 /// A nonactivating panel becomes key without activating its app, which is how
 /// the island takes the keyboard for inline edits; a test can therefore give
 /// it the keyboard without taking focus from whatever the person is using.
+///
+/// A key-binding command that reaches the end of the responder chain is
+/// recorded instead of left to AppKit, which answers it with the alert sound.
 private final class KeyPanel: NSPanel {
     private let editor: RecordingFieldEditor?
+    /// The commands the panel was asked for and nothing in the chain answered.
+    private(set) var unhandledCommands: [Selector] = []
 
     init(size: CGSize, editor: RecordingFieldEditor?) {
         self.editor = editor
@@ -383,6 +422,12 @@ private final class KeyPanel: NSPanel {
 
     override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
         editor ?? super.fieldEditor(createFlag, for: object)
+    }
+
+    override func doCommand(by selector: Selector) {
+        if !tryToPerform(selector, with: nil) {
+            unhandledCommands.append(selector)
+        }
     }
 }
 
