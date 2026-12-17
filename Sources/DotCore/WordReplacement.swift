@@ -58,11 +58,21 @@ public struct WordReplacement: Codable, Equatable, Sendable {
     /// Written text is inserted as it stands, so a `$` or a backslash in
     /// `write` is a plain character rather than part of the pattern.
     ///
-    /// Only whole words match. That is what keeps a correction from firing
-    /// inside a longer word or beside a digit, and it is also why a phrase
-    /// typed in a script that is written without spaces matches only when it
-    /// stands alone: the same boundary is what protects it inside a longer
-    /// run of characters.
+    /// Only whole words match. The boundary uses Unicode letters, marks,
+    /// numbers, format characters and the underscore, so a correction neither
+    /// fires inside a longer word or beside a digit nor inside an emoji joined
+    /// by a zero-width joiner. A word right after an apostrophe is the tail of
+    /// a contraction, so `t` does not change the end of `don't`, while a whole
+    /// phrase before a possessive still changes: `anand's` becomes `Anand's`.
+    ///
+    /// Phrases are normalized to NFC before the pattern is built, so a phrase
+    /// typed with a combining accent matches the precomposed letters a service
+    /// sends. The text itself is never normalized: its characters, including
+    /// combining marks, come out exactly as they went in.
+    ///
+    /// Case matching follows Unicode simple case folding: a phrase with `i` or
+    /// `I` matches both ASCII letters, but not the Turkish dotted capital `İ`
+    /// or the dotless `ı`, which stay separate letters.
     ///
     /// - Parameters:
     ///   - replacements: the corrections to apply, in the order they are listed.
@@ -76,6 +86,7 @@ public struct WordReplacement: Codable, Equatable, Sendable {
             guard !write.isEmpty else { continue }
             for piece in replacement.heard.split(separator: ",", omittingEmptySubsequences: false) {
                 let phrase = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .precomposedStringWithCanonicalMapping
                 guard !phrase.isEmpty else { continue }
                 let words = phrase.split(whereSeparator: { $0.isWhitespace }).map(String.init)
                 guard !words.isEmpty else { continue }
@@ -109,9 +120,11 @@ public struct WordReplacement: Codable, Equatable, Sendable {
                     .joined(separator: "\\s+")
                 + ")"
         }
-        let pattern = "(?<![\\p{L}\\p{M}\\p{N}_])(?:"
+        // A match cannot begin inside a word, number, format sequence or
+        // underscore, nor at the tail of a contraction after an apostrophe.
+        let pattern = "(?<![\\p{L}\\p{M}\\p{N}\\p{Cf}_])(?<![\\p{L}\\p{M}\\p{N}]['’])(?:"
             + branches.joined(separator: "|")
-            + ")(?![\\p{L}\\p{M}\\p{N}_])"
+            + ")(?![\\p{L}\\p{M}\\p{N}\\p{Cf}_])"
         guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
             return text
         }

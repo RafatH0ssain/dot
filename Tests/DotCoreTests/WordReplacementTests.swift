@@ -144,4 +144,40 @@ final class WordReplacementTests: XCTestCase {
         XCTAssertEqual(WordReplacement.apply(rows, to: "🎧 Zephyrine 🎧"), "🎧 Quillmark 🎧")
         XCTAssertEqual(WordReplacement.apply(rows, to: "🎧Zephyrine🎧"), "🎧Quillmark🎧")
     }
+
+    func testAOneLetterPhraseDoesNotChangeTheTailOfAContraction() {
+        let t = [WordReplacement(write: "Quillmark", heard: "t")]
+        XCTAssertEqual(WordReplacement.apply(t, to: "don't"), "don't")
+        XCTAssertEqual(WordReplacement.apply(t, to: "don’t"), "don’t")
+        XCTAssertEqual(WordReplacement.apply(t, to: "t is a letter"), "Quillmark is a letter")
+
+        let s = [WordReplacement(write: "Quillmark", heard: "s")]
+        XCTAssertEqual(WordReplacement.apply(s, to: "it's"), "it's")
+        XCTAssertEqual(WordReplacement.apply(s, to: "it’s"), "it’s")
+        XCTAssertEqual(WordReplacement.apply(s, to: "s is a letter"), "Quillmark is a letter")
+    }
+
+    func testAPhraseBeforeAPossessiveStillChanges() {
+        let row = [WordReplacement(write: "Anand", heard: "anand")]
+        XCTAssertEqual(WordReplacement.apply(row, to: "anand's"), "Anand's")
+        XCTAssertEqual(WordReplacement.apply(row, to: "anand’s"), "Anand’s")
+    }
+
+    func testAZeroWidthJoinerKeepsAnEmojiWhole() {
+        let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}"
+        let man = [WordReplacement(write: "Quillmark", heard: "\u{1F468}")]
+        XCTAssertEqual(WordReplacement.apply(man, to: family), family)
+        let woman = [WordReplacement(write: "Quillmark", heard: "\u{1F469}")]
+        XCTAssertEqual(WordReplacement.apply(woman, to: family), family)
+        XCTAssertEqual(WordReplacement.apply(man, to: "\u{1F468}"), "Quillmark")
+    }
+
+    func testAnNFDTypedPhraseMatchesPrecomposedText() {
+        let row = [WordReplacement(write: "Quillmark", heard: "Cafe\u{0301}")]
+        XCTAssertEqual(WordReplacement.apply(row, to: "Caf\u{00E9} spoke"), "Quillmark spoke")
+        XCTAssertEqual(
+            WordReplacement.apply(rows, to: "Cafe\u{0301} Zephyrine"),
+            "Cafe\u{0301} Quillmark"
+        )
+    }
 }
