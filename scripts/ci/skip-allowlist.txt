@@ -121,6 +121,19 @@ DotTests.VisualizerPresenterCompositeTests/testTheLayersSwitchAtTheFirstCommitAn
 DotTests.VisualizerPresenterCompositeTests/testThePresentedLayerCompositesLikeTheLiveLayer
 DotTests.VisualizerPresenterResizeTests/testTheMainThreadNeverRewritesTheDrawableSize
 DotTests.VisualizerRedesignTests/testEvidenceRenders
+# The Wave dynamics evidence, identity and cost measurements skip unless their
+# environment variable names the build (WAVE_DYNAMICS_EVIDENCE_OUT,
+# WAVE_DYNAMICS_IDENTITY_DIR, WAVE_DYNAMICS_COST), and the bin walk's
+# zero-allocation count needs a release+DEBUG test build where the counter is
+# live.
+DotTests.WaveDynamicsCostTests/testTheAudioCallbackCostWithBins
+DotTests.WaveDynamicsCostTests/testTheDrawCostStaysWithinTwoPercentOfTheShippedRow
+DotTests.WaveDynamicsEvidenceTests/testAmTonePattern
+DotTests.WaveDynamicsEvidenceTests/testPerMicMapEvidence
+DotTests.WaveDynamicsEvidenceTests/testSpeechEvidence
+DotTests.WaveDynamicsEvidenceTests/testSteadyTone
+DotTests.WaveDynamicsIdentityTests/testTheOtherVisualizersPixelsMatchTheBaseline
+DotTests.WaveDynamicsTests/testTheBinWalkAllocatesNothing
 # Retina-only, measured at 2 px per point.
 DotTests.WaveInkTests/testContrastThresholds
 DotTests.WaveInkTests/testRenderedBlackSpeechIsTheStop
