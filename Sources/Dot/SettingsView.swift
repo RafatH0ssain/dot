@@ -12,6 +12,10 @@ final class SettingsReplaySelection {
     var microphoneUIDs: [String] = []
     var defaultInputUID: String?
     var aboutProbe: AboutLiveProbe?
+    #if DEBUG
+    /// The style the Assistant page opens its Styles card on, for a click test.
+    var assistantStyleSelection: AssistantPage.StyleSelection?
+    #endif
 }
 
 /// The tab a retained Settings window should show on the next presentation.
@@ -35,19 +39,10 @@ private struct SettingsPageRequestKey: EnvironmentKey {
     static let defaultValue: SettingsPageRequest? = nil
 }
 
-private struct SettingsRetainedContentKey: EnvironmentKey {
-    static let defaultValue = false
-}
-
 extension EnvironmentValues {
     var settingsPageRequest: SettingsPageRequest? {
         get { self[SettingsPageRequestKey.self] }
         set { self[SettingsPageRequestKey.self] = newValue }
-    }
-
-    var settingsRetainedContent: Bool {
-        get { self[SettingsRetainedContentKey.self] }
-        set { self[SettingsRetainedContentKey.self] = newValue }
     }
 }
 
@@ -4001,9 +3996,6 @@ private struct DwellSliderRow: View {
 }
 
 private struct SettingsCachedTab<Content: View>: NSViewRepresentable {
-    @Environment(\.settingsRetainedContent) private var retainedContent
-    @Environment(\.settingsPageRequest) private var pageRequest
-
     let isVisible: Bool
     let surface: String?
     let colorScheme: ColorScheme
@@ -4040,11 +4032,7 @@ private struct SettingsCachedTab<Content: View>: NSViewRepresentable {
             nsView.isHidden = true
         } else {
             if isVisible {
-                let revision = pageRequest?.revision ?? 0
-                if !retainedContent || nsView.rootRevision != revision {
-                    nsView.setRootView(AnyView(content))
-                    nsView.rootRevision = revision
-                }
+                nsView.setRootView(AnyView(content))
                 nsView.scrollView.updateScrollMetrics()
             }
             if visibilityChanged {
