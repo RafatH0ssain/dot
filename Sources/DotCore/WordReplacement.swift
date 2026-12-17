@@ -18,6 +18,23 @@ public struct WordReplacement: Codable, Equatable, Sendable {
         self.heard = heard
     }
 
+    private enum CodingKeys: String, CodingKey {
+        case write
+        case heard
+    }
+
+    /// Reads one correction, keeping every field it can.
+    ///
+    /// Each field is read on its own: a missing key, or a value of another type
+    /// where a string belongs, loads as an empty string instead of failing the
+    /// row and the rest of the list with it. A row left empty on both sides is
+    /// dropped by ``DotConfig`` at load.
+    public init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.write = (try? container.decodeIfPresent(String.self, forKey: .write)) ?? ""
+        self.heard = (try? container.decodeIfPresent(String.self, forKey: .heard)) ?? ""
+    }
+
     /// The words of `text` with every usable row applied to them.
     ///
     /// The whole list becomes one regular expression and the text is walked

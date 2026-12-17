@@ -760,6 +760,23 @@ public enum ConfigError: Error, Equatable, LocalizedError {
     }
 }
 
+/// One element of the stored corrections list, read without failing the list.
+///
+/// An element that is not a row object at all decodes as `nil`, so it is
+/// dropped while the other rows and the rest of the configuration survive.
+private struct LossyWordReplacement: Decodable {
+    let value: WordReplacement?
+
+    init(from decoder: Decoder) throws {
+        value = try? WordReplacement(from: decoder)
+    }
+}
+
+extension CodingUserInfoKey {
+    /// The log a configuration decode sends its dropped-correction count to.
+    static let dotConfigLog = CodingUserInfoKey(rawValue: "com.andlo.dot.configLog")!
+}
+
 extension DotConfig {
     /// Decoding that fills in the defaults for the fields a file does not set.
     public init(from decoder: Decoder) throws {
@@ -825,11 +842,25 @@ extension DotConfig {
         // A file written before the corrections existed has no field, and one
         // edited by hand may hold a row of the wrong shape: both load as no
         // corrections, because a list of words is not a reason to lose the
-        // settings around it.
-        self.wordReplacements = ((try? container.decodeIfPresent(
-            [WordReplacement].self,
+        // settings around it. Each element is read on its own so a non-object
+        // element is dropped and the rest of the list is kept. A row whose two
+        // fields are empty after trimming is dropped here, at load, never at
+        // save: a row the person has just added is empty while they type in it.
+        let storedReplacements = (try? container.decodeIfPresent(
+            [LossyWordReplacement].self,
             forKey: .wordReplacements
-        )) ?? nil) ?? fallback.wordReplacements
+        )) ?? nil
+        let decodedReplacements = (storedReplacements ?? []).compactMap(\.value)
+        let filledReplacements = decodedReplacements.filter {
+            !$0.write.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                || !$0.heard.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+        let droppedReplacements = (storedReplacements?.count ?? 0) - filledReplacements.count
+        if droppedReplacements > 0 {
+            let log = (decoder.userInfo[.dotConfigLog] as? Log) ?? Log.shared
+            log.info("config.word_replacements.dropped", ["count": .int(droppedReplacements)])
+        }
+        self.wordReplacements = filledReplacements
         self.outputGrammarEnabled = try container.decodeIfPresent(
             Bool.self,
             forKey: .outputGrammarEnabled

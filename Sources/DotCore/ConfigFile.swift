@@ -84,7 +84,9 @@ enum ConfigFile {
         // endpoint the app talks to. Reading it is the moment to restrict it.
         SecureFile.tighten(url)
         do {
-            return try JSONDecoder().decode(DotConfig.self, from: data)
+            let decoder = JSONDecoder()
+            decoder.userInfo[.dotConfigLog] = log
+            return try decoder.decode(DotConfig.self, from: data)
         } catch {
             log.warn("config.unreadable", [
                 "path": .string(url.path),
