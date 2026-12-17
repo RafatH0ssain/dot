@@ -1,0 +1,116 @@
+import Foundation
+
+/// One correction for words Dot mishears.
+///
+/// The person types the words Dot hears as plain comma separated text, so
+/// `heard` keeps exactly what was typed: editing it in a text field never
+/// rewrites it into another shape.
+public struct WordReplacement: Codable, Equatable, Sendable {
+    /// What Dot writes in place of the words it heard.
+    public var write: String
+    /// The words Dot hears, separated by commas.
+    public var heard: String
+
+    /// Creates a correction. Both fields start empty, which is the state a row
+    /// is in the moment it is added.
+    public init(write: String = "", heard: String = "") {
+        self.write = write
+        self.heard = heard
+    }
+
+    /// The words of `text` with every usable row applied to them.
+    ///
+    /// The whole list becomes one regular expression and the text is walked
+    /// once, so the words one row writes are never looked at again: a row that
+    /// produces a phrase another row also corrects leaves that phrase alone.
+    /// Written text is inserted as it stands, so a `$` or a backslash in
+    /// `write` is a plain character rather than part of the pattern.
+    ///
+    /// Only whole words match. That is what keeps a correction from firing
+    /// inside a longer word or beside a digit, and it is also why a phrase
+    /// typed in a script that is written without spaces matches only when it
+    /// stands alone: the same boundary is what protects it inside a longer
+    /// run of characters.
+    ///
+    /// - Parameters:
+    ///   - replacements: the corrections to apply, in the order they are listed.
+    ///   - text: the words Dot heard.
+    /// - Returns: the corrected words, or `text` unchanged when no row has
+    ///   both something to write and a phrase to hear.
+    public static func apply(_ replacements: [WordReplacement], to text: String) -> String {
+        var heard: [Phrase] = []
+        for (row, replacement) in replacements.enumerated() {
+            let write = replacement.write.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !write.isEmpty else { continue }
+            for piece in replacement.heard.split(separator: ",", omittingEmptySubsequences: false) {
+                let phrase = piece.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !phrase.isEmpty else { continue }
+                let words = phrase.split(whereSeparator: { $0.isWhitespace }).map(String.init)
+                guard !words.isEmpty else { continue }
+                heard.append(Phrase(write: write, words: words, phrase: phrase, row: row))
+            }
+        }
+        guard !heard.isEmpty else { return text }
+
+        // The longest phrase is tried first, so a longer phrase starting at the
+        // same place wins the match. The row number settles a tie, which keeps
+        // the earlier row when two rows carry phrases of the same length.
+        let ordered = heard.sorted { lhs, rhs in
+            if lhs.phrase.count != rhs.phrase.count {
+                return lhs.phrase.count > rhs.phrase.count
+            }
+            return lhs.row < rhs.row
+        }
+
+        // One pattern for the whole list: the words the person typed between
+        // two words of a phrase stand for any run of whitespace, so a phrase
+        // written with a space still matches the newline the service returned.
+        // Either apostrophe stands for both: a text field can curl the one that
+        // was typed while the service sends the straight one.
+        let branches = ordered.map { phrase in
+            "("
+                + phrase.words
+                    .map { word in
+                        NSRegularExpression.escapedPattern(for: word)
+                            .replacingOccurrences(of: "['’]", with: "['’]", options: .regularExpression)
+                    }
+                    .joined(separator: "\\s+")
+                + ")"
+        }
+        let pattern = "(?<![\\p{L}\\p{M}\\p{N}_])(?:"
+            + branches.joined(separator: "|")
+            + ")(?![\\p{L}\\p{M}\\p{N}_])"
+        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
+            return text
+        }
+
+        var corrected = ""
+        var written = text.startIndex
+        let whole = NSRange(text.startIndex ..< text.endIndex, in: text)
+        for match in regex.matches(in: text, range: whole) {
+            guard let range = Range(match.range, in: text) else { continue }
+            // Only one branch of the alternation can have matched, so the one
+            // capture group holding a range names the row that owns these words.
+            guard let group = (1 ... ordered.count).first(where: { match.range(at: $0).location != NSNotFound })
+            else { continue }
+            corrected += text[written ..< range.lowerBound]
+            corrected += ordered[group - 1].write
+            written = range.upperBound
+        }
+        corrected += text[written...]
+        return corrected
+    }
+
+    /// One usable correction, in the shape the pattern is built from.
+    private struct Phrase {
+        /// The trimmed words Dot writes.
+        let write: String
+        /// The phrase split into words, which is what the pattern joins again
+        /// with the whitespace a person may have typed instead.
+        let words: [String]
+        /// The phrase as it was typed, kept only to compare lengths.
+        let phrase: String
+        /// The row the phrase came from, which settles a tie between rows.
+        let row: Int
+    }
+}

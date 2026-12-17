@@ -1,0 +1,147 @@
+import XCTest
+
+@testable import DotCore
+
+/// The corrections Dot applies to the words it mishears.
+///
+/// Every word in this file is invented for the test. Nothing here may name a
+/// real product, service or model, because a test is a document people read.
+final class WordReplacementTests: XCTestCase {
+    private let rows = [WordReplacement(write: "Quillmark", heard: "Zephyrine")]
+
+    func testAListedPhraseIsReplaced() {
+        XCTAssertEqual(WordReplacement.apply(rows, to: "Zephyrine spoke"), "Quillmark spoke")
+    }
+
+    func testSeveralPhrasesInOneRow() {
+        let row = [WordReplacement(write: "Quillmark", heard: "Zephyrine, Thistledown")]
+        XCTAssertEqual(
+            WordReplacement.apply(row, to: "Zephyrine met Thistledown"),
+            "Quillmark met Quillmark"
+        )
+    }
+
+    func testCapitalsAreIgnored() {
+        XCTAssertEqual(WordReplacement.apply(rows, to: "ZEPHYRINE spoke"), "Quillmark spoke")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "zephyrine spoke"), "Quillmark spoke")
+    }
+
+    /// The written word keeps its own casing even when the person typed the
+    /// same word in a different case on both sides of the row.
+    func testTheWrittenCasingWinsWhenTheHeardPhraseIsTheSameWord() {
+        let row = [WordReplacement(write: "Zephyrine", heard: "zephyrine")]
+        XCTAssertEqual(WordReplacement.apply(row, to: "ZEPHYRINE spoke"), "Zephyrine spoke")
+    }
+
+    func testOnlyWholeWordsChange() {
+        XCTAssertEqual(WordReplacement.apply(rows, to: "The Zephyrines stayed"), "The Zephyrines stayed")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "A Zephyrineish mood"), "A Zephyrineish mood")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "Zephyrine9 stayed"), "Zephyrine9 stayed")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "9Zephyrine stayed"), "9Zephyrine stayed")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "éZephyrine stayed"), "éZephyrine stayed")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "Zephyrineé stayed"), "Zephyrineé stayed")
+    }
+
+    func testPunctuationAndThePossessiveAreKept() {
+        XCTAssertEqual(WordReplacement.apply(rows, to: "Zephyrine's note"), "Quillmark's note")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "Ask Zephyrine, then."), "Ask Quillmark, then.")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "(Zephyrine)"), "(Quillmark)")
+    }
+
+    /// A text field can turn the typed apostrophe into a curly one while the
+    /// service sends a straight one, or the other way round.
+    func testStraightAndCurlyApostrophesMatchEachOther() {
+        for (heard, text) in [("O'Zeph", "O’Zeph spoke"), ("O’Zeph", "O'Zeph spoke")] {
+            let row = [WordReplacement(write: "Quillmark", heard: heard)]
+            XCTAssertEqual(WordReplacement.apply(row, to: text), "Quillmark spoke")
+        }
+    }
+
+    func testTheStartAndTheEndOfTheText() {
+        XCTAssertEqual(WordReplacement.apply(rows, to: "Zephyrine spoke first"), "Quillmark spoke first")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "It was Zephyrine"), "It was Quillmark")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "Zephyrine"), "Quillmark")
+    }
+
+    func testAnyRunOfWhitespaceServesAsTheSpaceTypedInThePhrase() {
+        let row = [WordReplacement(write: "Quillmark", heard: "Zephyrine Thistledown")]
+        XCTAssertEqual(WordReplacement.apply(row, to: "Zephyrine Thistledown"), "Quillmark")
+        XCTAssertEqual(WordReplacement.apply(row, to: "Zephyrine   Thistledown"), "Quillmark")
+        XCTAssertEqual(WordReplacement.apply(row, to: "Zephyrine\nThistledown"), "Quillmark")
+    }
+
+    func testTheLongestPhraseWins() {
+        let shortestFirst = [
+            WordReplacement(write: "one word", heard: "Zephyrine"),
+            WordReplacement(write: "two words", heard: "Zephyrine Thistledown"),
+        ]
+        XCTAssertEqual(WordReplacement.apply(shortestFirst, to: "Zephyrine Thistledown"), "two words")
+        // The longer phrase is listed second and still wins, because the order
+        // comes from the length of the phrase rather than from the list.
+        XCTAssertEqual(
+            WordReplacement.apply(shortestFirst.reversed(), to: "Zephyrine Thistledown"),
+            "two words"
+        )
+    }
+
+    /// Two rows can name the same phrase, and only one of them may write: the
+    /// earlier row keeps it.
+    func testTheEarlierRowWinsATie() {
+        let tied = [
+            WordReplacement(write: "first", heard: "Zephyrine"),
+            WordReplacement(write: "second", heard: "Zephyrine"),
+        ]
+        XCTAssertEqual(WordReplacement.apply(tied, to: "Zephyrine spoke"), "first spoke")
+    }
+
+    func testOneRowsOutputIsNotCorrectedByAnotherRow() {
+        let chain = [
+            WordReplacement(write: "Zephyrine", heard: "Zafir"),
+            WordReplacement(write: "Quillmark", heard: "Zephyrine"),
+        ]
+        XCTAssertEqual(WordReplacement.apply(chain, to: "Zafir spoke"), "Zephyrine spoke")
+    }
+
+    func testRegularExpressionCharactersInTheHeardPhraseAreLiteral() {
+        let plus = [WordReplacement(write: "Quillmark", heard: "C++")]
+        XCTAssertEqual(WordReplacement.apply(plus, to: "I write C++ daily"), "I write Quillmark daily")
+        XCTAssertEqual(WordReplacement.apply(plus, to: "I write CCCC daily"), "I write CCCC daily")
+
+        let dot = [WordReplacement(write: "Quillmark", heard: "a.b")]
+        XCTAssertEqual(WordReplacement.apply(dot, to: "a.b is the phrase"), "Quillmark is the phrase")
+        XCTAssertEqual(WordReplacement.apply(dot, to: "axb is not"), "axb is not")
+    }
+
+    func testDollarAndBackslashInTheWrittenWordArePlainCharacters() {
+        let row = [WordReplacement(write: #"Quillmark $1 \ path"#, heard: "Zephyrine")]
+        XCTAssertEqual(
+            WordReplacement.apply(row, to: "Zephyrine spoke"),
+            #"Quillmark $1 \ path"# + " spoke"
+        )
+    }
+
+    func testBlankRowsAndStrayCommasAreIgnored() {
+        let blankWrite = [WordReplacement(write: "", heard: "Zephyrine")]
+        XCTAssertEqual(WordReplacement.apply(blankWrite, to: "Zephyrine spoke"), "Zephyrine spoke")
+
+        let blankHeard = [WordReplacement(write: "Quillmark", heard: " , , ")]
+        XCTAssertEqual(WordReplacement.apply(blankHeard, to: "Zephyrine spoke"), "Zephyrine spoke")
+
+        let strayCommas = [
+            WordReplacement(write: "", heard: "Zephyrine"),
+            WordReplacement(write: "Quillmark", heard: ""),
+            WordReplacement(write: "Quillmark", heard: " ,  Zephyrine , "),
+        ]
+        XCTAssertEqual(WordReplacement.apply(strayCommas, to: "Zephyrine spoke"), "Quillmark spoke")
+    }
+
+    func testAnEmptyListLeavesTheTextUnchanged() {
+        XCTAssertEqual(WordReplacement.apply([], to: "Zephyrine spoke"), "Zephyrine spoke")
+        XCTAssertEqual(WordReplacement.apply([], to: ""), "")
+    }
+
+    func testEmojiAroundTheMatchAreKept() {
+        XCTAssertEqual(WordReplacement.apply(rows, to: "🎧 Zephyrine 🎧"), "🎧 Quillmark 🎧")
+        XCTAssertEqual(WordReplacement.apply(rows, to: "🎧Zephyrine🎧"), "🎧Quillmark🎧")
+    }
+}

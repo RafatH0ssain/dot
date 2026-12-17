@@ -573,7 +573,7 @@ struct SettingsView: View {
 
     /// The General page's sections, top to bottom.
     enum GeneralSection: CaseIterable {
-        case recording, output, microphone, formatting
+        case recording, output, microphone, formatting, words
 
         var title: String {
             switch self {
@@ -581,6 +581,7 @@ struct SettingsView: View {
             case .output: "Output"
             case .microphone: "Microphone"
             case .formatting: "Formatting"
+            case .words: "Words"
             }
         }
     }
@@ -600,6 +601,7 @@ struct SettingsView: View {
         case .output: outputSection
         case .microphone: microphoneSection
         case .formatting: formattingSection
+        case .words: wordsSection
         }
     }
 
@@ -728,6 +730,41 @@ struct SettingsView: View {
                 }
                 SettingsDivider()
                 addAppRow
+            }
+        }
+    }
+
+    private var wordsSection: some View {
+        SettingsSection(GeneralSection.words.title) {
+            ForEach(config.wordReplacements.indices, id: \.self) { index in
+                HStack(spacing: 10) {
+                    TextField("Write", text: wordBinding(index, \.write))
+                        .modifier(DotFieldStyle(focused: focusedField == .wordWrite(index)))
+                        .focused($focusedField, equals: .wordWrite(index))
+                        .frame(width: 150)
+                        .accessibilityLabel("Write, word \(index + 1)")
+                    TextField("When Dot hears, comma separated", text: wordBinding(index, \.heard))
+                        .modifier(DotFieldStyle(focused: focusedField == .wordHeard(index)))
+                        .focused($focusedField, equals: .wordHeard(index))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .accessibilityLabel("When Dot hears, word \(index + 1)")
+                    AppRemoveButton {
+                        removeWord(index)
+                    }
+                }
+                .padding(.vertical, 9)
+                .frame(minHeight: 40)
+                SettingsDivider()
+            }
+            SettingsRow(
+                "Fix words Dot mishears",
+                subtitle: SettingsExplanation.wordsSubtitle,
+                help: SettingsExplanation.wordsHelp
+            ) {
+                Button("Add word") {
+                    addWord()
+                }
+                .buttonStyle(DotSecondaryButtonStyle())
             }
         }
     }
@@ -918,6 +955,43 @@ struct SettingsView: View {
     private func removeOverride(_ bundleID: String) {
         guard config.outputGrammarTargets[bundleID] != nil else { return }
         config.outputGrammarTargets.removeValue(forKey: bundleID)
+    }
+
+    /// One field of one correction, read and written only while its row is
+    /// still in the list.
+    ///
+    /// A row can be removed while one of its fields still holds focus, and
+    /// that field reads its binding once more on the way out: both sides check
+    /// the index so the read cannot reach past the end of the list.
+    private func wordBinding(
+        _ index: Int,
+        _ keyPath: WritableKeyPath<WordReplacement, String>
+    ) -> Binding<String> {
+        Binding(
+            get: {
+                guard config.wordReplacements.indices.contains(index) else { return "" }
+                return config.wordReplacements[index][keyPath: keyPath]
+            },
+            set: { value in
+                guard config.wordReplacements.indices.contains(index) else { return }
+                config.wordReplacements[index][keyPath: keyPath] = value
+            }
+        )
+    }
+
+    /// Adds an empty correction and puts the cursor in its write field, so the
+    /// person starts typing where the new row waits for them.
+    private func addWord() {
+        config.wordReplacements.append(WordReplacement())
+        focusedField = .wordWrite(config.wordReplacements.count - 1)
+    }
+
+    /// Drops one correction. The focus is cleared first, because the field it
+    /// names belongs to the row that is about to go.
+    private func removeWord(_ index: Int) {
+        focusedField = nil
+        guard config.wordReplacements.indices.contains(index) else { return }
+        config.wordReplacements.remove(at: index)
     }
 
     /// The retention choices. The list is short on purpose: a picker with twenty
@@ -2700,6 +2774,8 @@ struct SettingsView: View {
         case numSpeakers
         case transcriptEdit
         case groqPrompt
+        case wordWrite(Int)
+        case wordHeard(Int)
     }
 
     /// One page of the window.

@@ -211,6 +211,7 @@ enum SettingsExplanation {
     static let microphoneSubtitle = "The input Dot records from."
     static let calibrationSubtitle = "Sets the meter floor and the threshold for trimming silent ends."
     static let formatSubtitle = "Adapts pasted text to the app where you start dictating."
+    static let wordsSubtitle = "Capitals are ignored and only whole words change."
     static let standingRulesSubtitle = "Adds these rules to the end of each Agent prompt Dot writes."
     static let calibrationNone = "Not learned yet."
     static let calibrationOne = "Learned from 1 recording."
@@ -221,6 +222,8 @@ enum SettingsExplanation {
         "How many recent transcripts Dot keeps in ~/Library/Application Support/Dot/history.json. Older ones are removed from that file."
     static let formatHelp =
         "Dot formats pasted text for the app where you started dictating. History keeps the original transcript."
+    static let wordsHelp =
+        "Separate the phrases Dot hears with commas. The corrected text is what Dot pastes, keeps in History and rewrites."
     static let segmentSubtitle =
         "Longer recordings are sent in parts of this length."
     static let segmentHelp =

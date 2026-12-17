@@ -2348,7 +2348,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     } else if !trimmed.isEmpty {
                         self.ledger?.recordProvisional(range: reqRange, text: trimmed)
                     }
-                    self.hud.showLiveText(self.ledger?.displayText ?? "")
+                    self.hud.showLiveText(
+                        WordReplacement.apply(self.config.wordReplacements, to: self.ledger?.displayText ?? "")
+                    )
                     let afterCommit = CFAbsoluteTimeGetCurrent()
                     self.hud.recordLiveTranscriptionMainActor(ms: (afterCommit - textReceived) * 1000)
                 } catch {
@@ -2451,7 +2453,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                                 "ms": .int(Int(((CACurrentMediaTime() - startedAt) * 1000).rounded())),
                             ])
                         }
-                        self.hud.showLiveText(text)
+                        self.hud.showLiveText(WordReplacement.apply(self.config.wordReplacements, to: text))
                     }
                 },
                 onTermination: { [weak self] reason in
@@ -2914,6 +2916,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             abandonTranscription()
             return
         }
+        // This is the one place every finished take passes, so the paste, the
+        // history, the archive and the rewrite all get the corrected words.
+        let transcript = WordReplacement.apply(config.wordReplacements, to: transcript)
         cancelPendingDelivery()
         lastTranscript = transcript
         let deliveredAt = Date()

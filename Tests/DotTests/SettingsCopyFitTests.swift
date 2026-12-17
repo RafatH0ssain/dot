@@ -120,6 +120,11 @@ final class SettingsCopyFitTests: XCTestCase {
             ),
             RowFixture(title: "Format for each app", subtitle: SettingsExplanation.formatSubtitle, control: .toggle),
             RowFixture(
+                title: "Fix words Dot mishears",
+                subtitle: SettingsExplanation.wordsSubtitle,
+                control: .button("Add word")
+            ),
+            RowFixture(
                 title: AssistantPage.standingRulesTitle,
                 subtitle: SettingsExplanation.standingRulesSubtitle,
                 control: .toggle
@@ -246,10 +251,10 @@ final class SettingsCopyFitTests: XCTestCase {
         XCTAssertTrue(theme.contains(".padding(.horizontal, 16)"))
     }
 
-    func testGeneralHasExactlyItsFourSections() {
+    func testGeneralHasExactlyItsFiveSections() {
         XCTAssertEqual(
             SettingsView.GeneralSection.allCases.map(\.title),
-            ["Recording", "Output", "Microphone", "Formatting"]
+            ["Recording", "Output", "Microphone", "Formatting", "Words"]
         )
     }
 }

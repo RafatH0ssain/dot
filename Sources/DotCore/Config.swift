@@ -485,6 +485,12 @@ public struct DotConfig: Codable, Sendable, Equatable {
     public var reduceMotion: Bool
     /// Which mouse button, if any, is held to record.
     public var mouseTriggerButton: MouseTriggerButton
+    /// The words Dot writes instead of the words it heard.
+    ///
+    /// A name or an abbreviation is misheard the same way every time, so the
+    /// correction is written once and belongs in the file with the rest of the
+    /// person's settings rather than in the memory of one launch.
+    public var wordReplacements: [WordReplacement]
     /// Whether a transcript is rewritten for the app it is going into.
     ///
     /// Off by default. A rewrite changes the words that are inserted, so it is
@@ -534,6 +540,7 @@ public struct DotConfig: Codable, Sendable, Equatable {
         recordingMode: .toggle,
         reduceMotion: false,
         mouseTriggerButton: .off,
+        wordReplacements: [],
         outputGrammarEnabled: false,
         outputGrammarTargets: [:],
         microphoneCalibration: [:],
@@ -599,6 +606,7 @@ public struct DotConfig: Codable, Sendable, Equatable {
         recordingMode: RecordingMode = .toggle,
         reduceMotion: Bool = false,
         mouseTriggerButton: MouseTriggerButton = .off,
+        wordReplacements: [WordReplacement] = [],
         outputGrammarEnabled: Bool = false,
         outputGrammarTargets: [String: DictationTarget] = [:],
         microphoneCalibration: [String: MicrophoneCalibration] = [:],
@@ -624,6 +632,7 @@ public struct DotConfig: Codable, Sendable, Equatable {
         self.recordingMode = recordingMode
         self.reduceMotion = reduceMotion
         self.mouseTriggerButton = mouseTriggerButton
+        self.wordReplacements = wordReplacements
         self.outputGrammarEnabled = outputGrammarEnabled
         self.outputGrammarTargets = outputGrammarTargets
         self.microphoneCalibration = microphoneCalibration
@@ -813,6 +822,14 @@ extension DotConfig {
             forKey: .mouseTriggerButton
         )) ?? nil
         self.mouseTriggerButton = storedMouseButton ?? fallback.mouseTriggerButton
+        // A file written before the corrections existed has no field, and one
+        // edited by hand may hold a row of the wrong shape: both load as no
+        // corrections, because a list of words is not a reason to lose the
+        // settings around it.
+        self.wordReplacements = ((try? container.decodeIfPresent(
+            [WordReplacement].self,
+            forKey: .wordReplacements
+        )) ?? nil) ?? fallback.wordReplacements
         self.outputGrammarEnabled = try container.decodeIfPresent(
             Bool.self,
             forKey: .outputGrammarEnabled
