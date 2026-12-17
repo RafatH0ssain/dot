@@ -180,4 +180,56 @@ final class WordReplacementTests: XCTestCase {
             "Cafe\u{0301} Quillmark"
         )
     }
+
+    /// A word after an apostrophe still changes when it is not the tail of an
+    /// English contraction: an elided article or a shortened word is not a
+    /// contraction.
+    func testAWordAfterAnApostropheStillChangesWhenItIsNotAContractionTail() {
+        let clock = [WordReplacement(write: "Clock", heard: "clock")]
+        XCTAssertEqual(WordReplacement.apply(clock, to: "o'clock"), "o'Clock")
+
+        let all = [WordReplacement(write: "All", heard: "all")]
+        XCTAssertEqual(WordReplacement.apply(all, to: "y'all"), "y'All")
+
+        let roll = [WordReplacement(write: "Roll", heard: "roll")]
+        XCTAssertEqual(WordReplacement.apply(roll, to: "rock'n'roll"), "rock'n'Roll")
+
+        let ai = [WordReplacement(write: "AI", heard: "IA")]
+        XCTAssertEqual(WordReplacement.apply(ai, to: "l'IA"), "l'AI")
+
+        let accord = [WordReplacement(write: "Accord", heard: "accord")]
+        XCTAssertEqual(WordReplacement.apply(accord, to: "d'accord"), "d'Accord")
+    }
+
+    /// Every one or two letter English contraction tail is left alone after a
+    /// straight or curly apostrophe, while a whole phrase before a possessive
+    /// still changes.
+    func testEveryContractionTailAfterBothApostrophesIsLeftAlone() {
+        let tails: [(heard: String, straight: String, curly: String)] = [
+            ("t", "don't", "don\u{2019}t"),
+            ("s", "it's", "it\u{2019}s"),
+            ("d", "I'd", "I\u{2019}d"),
+            ("m", "I'm", "I\u{2019}m"),
+            ("ll", "we'll", "we\u{2019}ll"),
+            ("re", "they're", "they\u{2019}re"),
+            ("ve", "I've", "I\u{2019}ve"),
+        ]
+        for (heard, straight, curly) in tails {
+            let row = [WordReplacement(write: "Quillmark", heard: heard)]
+            XCTAssertEqual(
+                WordReplacement.apply(row, to: straight),
+                straight,
+                "\(heard) changed the tail of \(straight)"
+            )
+            XCTAssertEqual(
+                WordReplacement.apply(row, to: curly),
+                curly,
+                "\(heard) changed the tail of \(curly)"
+            )
+        }
+
+        let anand = [WordReplacement(write: "Anand", heard: "anand")]
+        XCTAssertEqual(WordReplacement.apply(anand, to: "anand's"), "Anand's")
+        XCTAssertEqual(WordReplacement.apply(anand, to: "anand\u{2019}s"), "Anand\u{2019}s")
+    }
 }

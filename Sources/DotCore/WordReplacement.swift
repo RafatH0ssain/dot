@@ -65,9 +65,15 @@ public struct WordReplacement: Codable, Equatable, Sendable {
     /// Only whole words match. The boundary uses Unicode letters, marks,
     /// numbers, format characters and the underscore, so a correction neither
     /// fires inside a longer word or beside a digit nor inside an emoji joined
-    /// by a zero-width joiner. A word right after an apostrophe is the tail of
-    /// a contraction, so `t` does not change the end of `don't`, while a whole
-    /// phrase before a possessive still changes: `anand's` becomes `Anand's`.
+    /// by a zero-width joiner. A word after an apostrophe is refused only when
+    /// it is the tail of an English contraction: the text before the match is
+    /// a letter, mark or number and an apostrophe, and the text from the match
+    /// is `s`, `t`, `d`, `m`, `ll`, `re` or `ve` followed by a character that
+    /// is not a letter, mark, number, format character or underscore. So `t`
+    /// does not change the end of `don't`, while `clock` still changes in
+    /// `o'clock`, `all` in `y'all`, `roll` in `rock'n'roll`, `IA` in `l'IA`
+    /// and `accord` in `d'accord`. A whole phrase before a possessive still
+    /// changes: `anand's` becomes `Anand's`.
     ///
     /// Phrases are normalized to NFC before the pattern is built, so a phrase
     /// typed with a combining accent matches the precomposed letters a service
@@ -140,8 +146,11 @@ public struct WordReplacement: Codable, Equatable, Sendable {
                 + ")"
         }
         // A match cannot begin inside a word, number, format sequence or
-        // underscore, nor at the tail of a contraction after an apostrophe.
-        let pattern = "(?<![\\p{L}\\p{M}\\p{N}\\p{Cf}_])(?<![\\p{L}\\p{M}\\p{N}]['’])(?:"
+        // underscore, nor on the s, t, d, m, ll, re or ve that ends an English
+        // contraction after a letter and an apostrophe. Any other word after an
+        // apostrophe still matches, so `clock` changes in `o'clock`.
+        let pattern = "(?<![\\p{L}\\p{M}\\p{N}\\p{Cf}_])"
+            + "(?!(?<=[\\p{L}\\p{M}\\p{N}]['’])(?:s|t|d|m|ll|re|ve)(?![\\p{L}\\p{M}\\p{N}\\p{Cf}_]))(?:"
             + branches.joined(separator: "|")
             + ")(?![\\p{L}\\p{M}\\p{N}\\p{Cf}_])"
         let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
