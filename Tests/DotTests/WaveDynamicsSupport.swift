@@ -43,6 +43,18 @@ enum WaveDynamicsFixture {
         return Decoded(samples: mono, sampleRate: format.sampleRate)
     }
 
+    /// The input block's buffer and fed flag. `AVAudioConverter` calls the
+    /// block synchronously on the calling thread during `convert`, so the
+    /// state never crosses threads and `@unchecked Sendable` is safe.
+    private final class ResamplerInput: @unchecked Sendable {
+        let buffer: AVAudioPCMBuffer
+        var fed = false
+
+        init(buffer: AVAudioPCMBuffer) {
+            self.buffer = buffer
+        }
+    }
+
     /// Resamples mono float samples to another rate with `AVAudioConverter`.
     static func resampled(_ samples: [Float], from sourceRate: Double, to targetRate: Double) throws -> [Float] {
         guard sourceRate != targetRate else { return samples }
@@ -74,7 +86,7 @@ enum WaveDynamicsFixture {
                 inputChannel.update(from: base, count: samples.count)
             }
         }
-        var fed = false
+        let state = ResamplerInput(buffer: input)
         var output: [Float] = []
         output.reserveCapacity(Int(Double(samples.count) * targetRate / sourceRate) + 4096)
         var calls = 0
@@ -83,13 +95,13 @@ enum WaveDynamicsFixture {
             guard let out = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: 16_384) else { break }
             var error: NSError?
             let status = converter.convert(to: out, error: &error) { _, outStatus in
-                if fed {
+                if state.fed {
                     outStatus.pointee = .endOfStream
                     return nil
                 }
-                fed = true
+                state.fed = true
                 outStatus.pointee = .haveData
-                return input
+                return state.buffer
             }
             if status == .error {
                 throw error ?? NSError(domain: "WaveDynamicsFixture", code: 4)
