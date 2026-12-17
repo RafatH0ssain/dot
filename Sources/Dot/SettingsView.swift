@@ -731,20 +731,21 @@ struct SettingsView: View {
 
     private var wordsSection: some View {
         SettingsSection(GeneralSection.words.title) {
-            ForEach(config.wordReplacements.indices, id: \.self) { index in
+            ForEach(Array(config.wordReplacements.enumerated()), id: \.element.id) { index, replacement in
+                let id = replacement.id
                 HStack(spacing: 10) {
-                    TextField("Write", text: wordBinding(index, \.write))
-                        .modifier(DotFieldStyle(focused: focusedField == .wordWrite(index)))
-                        .focused($focusedField, equals: .wordWrite(index))
+                    TextField("Write", text: wordBinding(id, \.write))
+                        .modifier(DotFieldStyle(focused: focusedField == .wordWrite(id)))
+                        .focused($focusedField, equals: .wordWrite(id))
                         .frame(width: 150)
                         .accessibilityLabel("Write, word \(index + 1)")
-                    TextField("When Dot hears, comma separated", text: wordBinding(index, \.heard))
-                        .modifier(DotFieldStyle(focused: focusedField == .wordHeard(index)))
-                        .focused($focusedField, equals: .wordHeard(index))
+                    TextField("When Dot hears, comma separated", text: wordBinding(id, \.heard))
+                        .modifier(DotFieldStyle(focused: focusedField == .wordHeard(id)))
+                        .focused($focusedField, equals: .wordHeard(id))
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .accessibilityLabel("When Dot hears, word \(index + 1)")
                     AppRemoveButton {
-                        removeWord(index)
+                        removeWord(id)
                     }
                 }
                 .padding(.vertical, 9)
@@ -955,20 +956,25 @@ struct SettingsView: View {
     /// One field of one correction, read and written only while its row is
     /// still in the list.
     ///
-    /// A row can be removed while one of its fields still holds focus, and
-    /// that field reads its binding once more on the way out: both sides check
-    /// the index so the read cannot reach past the end of the list.
+    /// The binding finds its row by the row's id, not by the position it had
+    /// when the field was drawn: removing one row moves every row under it up
+    /// a place, and the fields left on the page must keep reading and writing
+    /// their own words. A row can also be removed while one of its fields still
+    /// holds focus, and that field reads its binding once more on the way out,
+    /// so both sides stop when the id no longer matches a row.
     private func wordBinding(
-        _ index: Int,
+        _ id: UUID,
         _ keyPath: WritableKeyPath<WordReplacement, String>
     ) -> Binding<String> {
         Binding(
             get: {
-                guard config.wordReplacements.indices.contains(index) else { return "" }
+                guard let index = config.wordReplacements.firstIndex(where: { $0.id == id })
+                else { return "" }
                 return config.wordReplacements[index][keyPath: keyPath]
             },
             set: { value in
-                guard config.wordReplacements.indices.contains(index) else { return }
+                guard let index = config.wordReplacements.firstIndex(where: { $0.id == id })
+                else { return }
                 config.wordReplacements[index][keyPath: keyPath] = value
             }
         )
@@ -977,15 +983,17 @@ struct SettingsView: View {
     /// Adds an empty correction and puts the cursor in its write field, so the
     /// person starts typing where the new row waits for them.
     private func addWord() {
-        config.wordReplacements.append(WordReplacement())
-        focusedField = .wordWrite(config.wordReplacements.count - 1)
+        let added = WordReplacement()
+        config.wordReplacements.append(added)
+        focusedField = .wordWrite(added.id)
     }
 
-    /// Drops one correction. The focus is cleared first, because the field it
-    /// names belongs to the row that is about to go.
-    private func removeWord(_ index: Int) {
+    /// Drops the correction with this id. The focus is cleared first, because
+    /// the field it names belongs to the row that is about to go.
+    private func removeWord(_ id: UUID) {
         focusedField = nil
-        guard config.wordReplacements.indices.contains(index) else { return }
+        guard let index = config.wordReplacements.firstIndex(where: { $0.id == id })
+        else { return }
         config.wordReplacements.remove(at: index)
     }
 
@@ -2769,8 +2777,8 @@ struct SettingsView: View {
         case numSpeakers
         case transcriptEdit
         case groqPrompt
-        case wordWrite(Int)
-        case wordHeard(Int)
+        case wordWrite(UUID)
+        case wordHeard(UUID)
     }
 
     /// One page of the window.

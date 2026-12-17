@@ -10,10 +10,18 @@ public struct WordReplacement: Codable, Equatable, Sendable {
     public var write: String
     /// The words Dot hears, separated by commas.
     public var heard: String
+    /// What identifies this row while Settings lists it.
+    ///
+    /// It is made afresh when a row is created or read from the file and is
+    /// never encoded, so the file keeps the same shape. Equality compares only
+    /// the two fields, because the id is a handle for one live row and two rows
+    /// with the same words mean the same correction.
+    public let id: UUID
 
     /// Creates a correction. Both fields start empty, which is the state a row
     /// is in the moment it is added.
     public init(write: String = "", heard: String = "") {
+        self.id = UUID()
         self.write = write
         self.heard = heard
     }
@@ -31,8 +39,15 @@ public struct WordReplacement: Codable, Equatable, Sendable {
     /// dropped by ``DotConfig`` at load.
     public init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = UUID()
         self.write = (try? container.decodeIfPresent(String.self, forKey: .write)) ?? ""
         self.heard = (try? container.decodeIfPresent(String.self, forKey: .heard)) ?? ""
+    }
+
+    /// Two corrections are equal when they hold the same words, whatever id
+    /// their live row carries.
+    public static func == (lhs: WordReplacement, rhs: WordReplacement) -> Bool {
+        lhs.write == rhs.write && lhs.heard == rhs.heard
     }
 
     /// The words of `text` with every usable row applied to them.

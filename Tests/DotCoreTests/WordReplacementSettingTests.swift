@@ -188,4 +188,39 @@ final class WordReplacementSettingTests: XCTestCase {
             "an intact list claimed rows were dropped"
         )
     }
+
+    /// A row's id is a handle for the list it is drawn in: fresh on every
+    /// decode, absent from the file, and ignored when two rows are compared.
+    func testRowIdentityIsFreshNotEncodedAndIgnoredByEquality() throws {
+        let row = WordReplacement(write: "Quillmark", heard: "Zephyrine")
+        let sameWords = WordReplacement(write: "Quillmark", heard: "Zephyrine")
+        XCTAssertNotEqual(row.id, sameWords.id, "two rows were given the same id")
+        XCTAssertEqual(row, sameWords, "equality compared the live row id")
+
+        var edited = row
+        edited.write = "Thistledown"
+        XCTAssertEqual(edited.id, row.id, "editing a row changed its id")
+
+        let encoded = try JSONEncoder().encode(row)
+        let object = try XCTUnwrap(
+            JSONSerialization.jsonObject(with: encoded) as? [String: Any]
+        )
+        XCTAssertEqual(Set(object.keys), ["write", "heard"], "the row id was written to the file")
+
+        let decoded = try JSONDecoder().decode(WordReplacement.self, from: encoded)
+        XCTAssertNotEqual(decoded.id, row.id, "decoding a row reused its old id")
+        XCTAssertEqual(decoded, row, "decoding changed the row's words")
+
+        let url = try write("""
+        {"wordReplacements": [{"write": "Quillmark", "heard": "Zephyrine"}]}
+        """)
+        let first = DotConfig.load(from: url, log: Log())
+        let second = DotConfig.load(from: url, log: Log())
+        XCTAssertEqual(first, second, "two loads of the same file compared unequal by row id")
+        XCTAssertNotEqual(
+            first.wordReplacements[0].id,
+            second.wordReplacements[0].id,
+            "two loads of the same file gave a row the same id"
+        )
+    }
 }
