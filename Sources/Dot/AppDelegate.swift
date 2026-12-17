@@ -4500,14 +4500,27 @@ extension AppDelegate {
 
     /// Sets a take's configuration in memory, with no debounced disk write.
     func setConfigurationForTesting(provider: String) {
+        updateConfigurationForTesting {
+            $0.provider = provider
+            $0.autoPaste = false
+        }
+    }
+
+    /// Changes the live configuration in memory, with no debounced disk write.
+    func updateConfigurationForTesting(_ change: (inout DotConfig) -> Void) {
         let onWrite = configStore.onWrite
         configStore.onWrite = nil
         var value = configStore.config
-        value.provider = provider
-        value.autoPaste = false
+        change(&value)
         configStore.config = value
         configStore.onWrite = onWrite
     }
+
+    /// The transcript the last delivery stored after corrections.
+    var lastTranscriptForTesting: String? { lastTranscript }
+
+    /// The raw words the service left in the live ledger.
+    var ledgerTextForTesting: String? { ledger?.displayText }
 
     var applePreviewEngineFactoryForTesting: (@Sendable () -> any AppleLiveSpeechEngine)? {
         get { applePreviewEngineFactory }
