@@ -12,6 +12,10 @@ final class SettingsReplaySelection {
     var microphoneUIDs: [String] = []
     var defaultInputUID: String?
     var aboutProbe: AboutLiveProbe?
+    #if DEBUG
+    /// The style the Assistant page opens its Styles card on, for a click test.
+    var assistantStyleSelection: AssistantPage.StyleSelection?
+    #endif
 }
 
 /// The tab a retained Settings window should show on the next presentation.

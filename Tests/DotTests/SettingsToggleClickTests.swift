@@ -50,6 +50,7 @@ final class SettingsToggleClickTests: XCTestCase {
         super.setUp()
         MainActor.assumeIsolated {
             _ = NSApplication.shared
+            XCTAssertTrue(FontFixture.register())
             AssistantStoredKeysCache.keys = []
             AboutEntranceGate.lastStartedAt = 1_000_000
         }
@@ -88,29 +89,33 @@ final class SettingsToggleClickTests: XCTestCase {
         return config
     }
 
-    /// The owner's configuration, as copied from the support folder.
-    private func ownerConfig() throws -> DotConfig {
-        let url = URL(fileURLWithPath: "/Users/anandlo/Developer/dot-r17/notes/settings-redraw/owner-config.json")
-        guard FileManager.default.fileExists(atPath: url.path) else {
-            throw XCTSkip("no owner config copy at \(url.path)")
-        }
-        return try JSONDecoder().decode(DotConfig.self, from: Data(contentsOf: url))
-    }
-
-    /// The owner's configuration with Reduce motion on, the state the three
-    /// reports were made in. The copy on disk may since have been changed.
-    private func ownerAtReport() throws -> DotConfig {
-        var config = try ownerConfig()
+    /// The owner's configuration at the time of the reports: the boolean and
+    /// enum choices that differ from a fresh configuration, with Reduce motion
+    /// on, the state the three reports were made in.
+    ///
+    /// No prompt, vocabulary, app name or address is copied here and no file
+    /// from the machine is read.
+    private func ownerAtReport() -> DotConfig {
+        var config = DotConfig()
+        config.provider = ProviderIdentifier.apple
+        config.autoPaste = false
+        config.fastRecord = true
+        config.outputGrammarEnabled = true
+        config.hudMaterial = .black
+        config.hudVisualizer = .matrix
+        config.assistant.isSetUp = true
+        config.assistant.serviceChosen = true
+        config.assistant.rewrite.styles = [.concise, .formal, .casual, .genZ]
+        config.providers[ProviderIdentifier.openAI]?.authStyle = .apiKey
+        config.providers[ProviderIdentifier.xiaomi]?.zeroDataRetention = true
         config.reduceMotion = true
         return config
     }
 
     /// The owner's configuration with the assistant pointed at a local service
     /// so the Styles card draws in a test bundle that holds no Keychain key.
-    private func ownerKeyless() throws -> DotConfig {
-        var config = try ownerAtReport()
-        config.assistant.isSetUp = true
-        config.assistant.rewrite.enabled = true
+    private func ownerKeyless() -> DotConfig {
+        var config = ownerAtReport()
         config.assistant.chat = AssistantSettings(providerID: "ollama", model: "llama3.2")
         return config
     }
@@ -120,52 +125,50 @@ final class SettingsToggleClickTests: XCTestCase {
         let tab: Int
         let config: DotConfig
         let loginIndex: Int?
+        let motion: Bool
+
+        var name: String { "\(page) rm=\(motion ? "on" : "off")" }
     }
 
     /// Every page and configuration the matrix clicks, each with Reduce motion
-    /// both off and on. The owner's snapshot cases join only when the copy in
-    /// `notes/settings-redraw` is present, so the matrix runs on a machine that
-    /// has no owner configuration.
+    /// both off and on. The owner cases are built in code, so they run on every
+    /// machine including CI.
     private func makeCases() -> [PageCase] {
         var base: [PageCase] = [
-            PageCase(page: "General", tab: 0, config: defaults, loginIndex: 2),
-            PageCase(page: "Shortcuts", tab: 2, config: defaults, loginIndex: nil),
-            PageCase(page: "Appearance", tab: 3, config: defaults, loginIndex: nil),
-            PageCase(page: "About", tab: 4, config: defaults, loginIndex: nil),
-            PageCase(page: "AI rewrite", tab: 5, config: defaults, loginIndex: nil),
+            PageCase(page: "General", tab: 0, config: defaults, loginIndex: 2, motion: false),
+            PageCase(page: "Shortcuts", tab: 2, config: defaults, loginIndex: nil, motion: false),
+            PageCase(page: "Appearance", tab: 3, config: defaults, loginIndex: nil, motion: false),
+            PageCase(page: "About", tab: 4, config: defaults, loginIndex: nil, motion: false),
+            PageCase(page: "AI rewrite", tab: 5, config: defaults, loginIndex: nil, motion: false),
         ]
         for provider in [ProviderIdentifier.openAI, ProviderIdentifier.apple, ProviderIdentifier.xiaomi, ProviderIdentifier.deepgram, ProviderIdentifier.azure, ProviderIdentifier.elevenLabs] {
             var config = defaults
             config.provider = provider
-            base.append(PageCase(page: "Speech to text (\(provider))", tab: 1, config: config, loginIndex: nil))
+            base.append(PageCase(page: "Speech to text (\(provider))", tab: 1, config: config, loginIndex: nil, motion: false))
         }
         var elevenLabsSpeakers = defaults
         elevenLabsSpeakers.provider = ProviderIdentifier.elevenLabs
         var settings = elevenLabsSpeakers.settings(for: ProviderIdentifier.elevenLabs)
         settings.diarize = true
         elevenLabsSpeakers.providers[ProviderIdentifier.elevenLabs] = settings
-        base.append(PageCase(page: "Speech to text (elevenlabs, Speakers on)", tab: 1, config: elevenLabsSpeakers, loginIndex: nil))
-        base.append(PageCase(page: "AI rewrite (all controls)", tab: 5, config: reveal, loginIndex: nil))
-        if let owner = try? ownerAtReport() {
-            base.append(PageCase(page: "General (owner config)", tab: 0, config: owner, loginIndex: 2))
-            base.append(PageCase(page: "Appearance (owner config)", tab: 3, config: owner, loginIndex: nil))
-            base.append(PageCase(page: "AI rewrite (owner config)", tab: 5, config: owner, loginIndex: nil))
-            if let keyless = try? ownerKeyless() {
-                base.append(PageCase(page: "AI rewrite (owner config, keyless service)", tab: 5, config: keyless, loginIndex: nil))
-            }
-        } else {
-            print("OWNER-CONFIG absent: matrix runs the synthetic cases only")
-        }
+        base.append(PageCase(page: "Speech to text (elevenlabs, Speakers on)", tab: 1, config: elevenLabsSpeakers, loginIndex: nil, motion: false))
+        base.append(PageCase(page: "AI rewrite (all controls)", tab: 5, config: reveal, loginIndex: nil, motion: false))
+        let owner = ownerAtReport()
+        base.append(PageCase(page: "General (owner config)", tab: 0, config: owner, loginIndex: 2, motion: false))
+        base.append(PageCase(page: "Appearance (owner config)", tab: 3, config: owner, loginIndex: nil, motion: false))
+        base.append(PageCase(page: "AI rewrite (owner config)", tab: 5, config: owner, loginIndex: nil, motion: false))
+        base.append(PageCase(page: "AI rewrite (owner config, keyless service)", tab: 5, config: ownerKeyless(), loginIndex: nil, motion: false))
         var cases: [PageCase] = []
         for entry in base {
             for motion in [false, true] {
                 var config = entry.config
                 config.reduceMotion = motion
                 cases.append(PageCase(
-                    page: "\(entry.page) rm=\(motion ? "on" : "off")",
+                    page: entry.page,
                     tab: entry.tab,
                     config: config,
-                    loginIndex: entry.loginIndex
+                    loginIndex: entry.loginIndex,
+                    motion: motion
                 ))
             }
         }
@@ -182,6 +185,7 @@ final class SettingsToggleClickTests: XCTestCase {
         let providers: [MenuProvider]
         let credentialBundle: CredentialBundleStore
         let selection = SettingsReplaySelection()
+        private(set) var window: NSWindow?
 
         init(config: DotConfig, bundle: CredentialBundleStore) {
             store = ConfigStore(config: config)
@@ -192,6 +196,7 @@ final class SettingsToggleClickTests: XCTestCase {
         }
 
         func show(_ tab: Int) {
+            let existing = Set(NSApplication.shared.windows.map { ObjectIdentifier($0) })
             controller.show(
                 store: store,
                 providers: providers,
@@ -203,16 +208,16 @@ final class SettingsToggleClickTests: XCTestCase {
                 selectionBinding: selection
             )
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+            if let created = NSApplication.shared.windows.first(where: {
+                !existing.contains(ObjectIdentifier($0)) && $0.title == "Dot Settings"
+            }) {
+                window = created
+            }
         }
 
         func close() {
             controller.close()
         }
-    }
-
-    private func visibleSettingsWindow() throws -> NSWindow {
-        let visible = NSApplication.shared.windows.filter { $0.title == "Dot Settings" && $0.isVisible }
-        return try XCTUnwrap(visible.last, "no visible Dot Settings window")
     }
 
     private func visibleContainer(in view: NSView?) -> DotPageScrollHostView? {
@@ -225,7 +230,7 @@ final class SettingsToggleClickTests: XCTestCase {
     }
 
     private func mounted(_ session: Session) throws -> Mounted {
-        let window = try visibleSettingsWindow()
+        let window = try XCTUnwrap(session.window, "the session did not record its Settings window when it showed")
         let container = try XCTUnwrap(visibleContainer(in: window.contentView), "the Settings window drew no page container")
         container.layoutSubtreeIfNeeded()
         return Mounted(
@@ -262,7 +267,7 @@ final class SettingsToggleClickTests: XCTestCase {
     }
 
     /// One press and release at a point in the hosting view's coordinates.
-    private func click(_ mounted: Mounted, at viewPoint: CGPoint) throws {
+    private func sendClick(_ mounted: Mounted, at viewPoint: CGPoint) throws {
         let windowPoint = mounted.hosting.convert(viewPoint, to: nil)
         for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
             let event = try XCTUnwrap(NSEvent.mouseEvent(
@@ -278,39 +283,98 @@ final class SettingsToggleClickTests: XCTestCase {
             ))
             mounted.window.sendEvent(event)
         }
-        pump(0.3)
+    }
+
+    private struct Settle {
+        let drawn: Bool
+        let elapsed: TimeInterval
+        let samples: Int
+    }
+
+    /// Samples the drawn switch every ~16 ms until it matches the store on two
+    /// consecutive samples, or `deadline` seconds pass.
+    @discardableResult
+    private func settleDrawn(
+        _ mounted: Mounted,
+        _ proxy: NSView,
+        untilMatches expected: Bool,
+        deadline: TimeInterval = 2.0
+    ) -> Settle {
+        let start = CACurrentMediaTime()
+        var matches = 0
+        var samples = 0
+        while true {
+            let drawn = renderedIsOn(mounted, proxy)
+            samples += 1
+            if drawn == expected { matches += 1 } else { matches = 0 }
+            let elapsed = CACurrentMediaTime() - start
+            if matches >= 2 || elapsed >= deadline {
+                return Settle(drawn: drawn, elapsed: elapsed, samples: samples)
+            }
+            pump(0.016)
+        }
+    }
+
+    private struct ResidualSettle {
+        let pixels: Data
+        let residual: Int
+        let elapsed: TimeInterval
+        let polls: Int
+    }
+
+    /// Polls the open page's bitmap against a page mounted fresh at the same
+    /// store value until the pixels match, the page host's root installations
+    /// stop rising, or `deadline` seconds pass.
+    private func settleResidual(
+        _ mounted: Mounted,
+        freshPixels: Data,
+        deadline: TimeInterval = 2.0
+    ) -> ResidualSettle {
+        let start = CACurrentMediaTime()
+        let initialRoots = mounted.container.debugRootViewUpdateCount
+        var lastRoots = initialRoots
+        var stableAfterRise = 0
+        var sawRise = false
+        var pixels = Data()
+        var residual = Int.max
+        var polls = 0
+        while true {
+            polls += 1
+            pixels = rawPixels(mounted) ?? Data()
+            residual = differingPixels(pixels, freshPixels).pixels
+            let roots = mounted.container.debugRootViewUpdateCount
+            if roots > lastRoots {
+                sawRise = true
+                stableAfterRise = 0
+            } else if roots == lastRoots && sawRise {
+                stableAfterRise += 1
+            }
+            lastRoots = roots
+            let elapsed = CACurrentMediaTime() - start
+            if residual == 0 || (sawRise && stableAfterRise >= 3) || elapsed >= deadline {
+                return ResidualSettle(pixels: pixels, residual: residual, elapsed: elapsed, polls: polls)
+            }
+            pump(0.016)
+        }
     }
 
     /// Whether the switch's track is drawn green (on) in the page's hosting
     /// view. The 40 x 23 track is filled with `DotTheme.switchOn` at full
     /// opacity when on and is the paper-grey `DotTheme.switchOff` when off.
+    ///
+    /// Only the track's own rect is rendered, so the state can be sampled
+    /// every ~16 ms while a click settles without redrawing the whole page.
     private func renderedIsOn(_ mounted: Mounted, _ proxy: NSView) -> Bool {
         let view = mounted.hosting
-        let size = view.bounds.size
-        guard size.width > 0, size.height > 0,
-              let rep = NSBitmapImageRep(
-                  bitmapDataPlanes: nil,
-                  pixelsWide: Int(size.width),
-                  pixelsHigh: Int(size.height),
-                  bitsPerSample: 8,
-                  samplesPerPixel: 4,
-                  hasAlpha: true,
-                  isPlanar: false,
-                  colorSpaceName: .deviceRGB,
-                  bytesPerRow: 0,
-                  bitsPerPixel: 0
-              )
+        let rect = proxy.frame.insetBy(dx: 1, dy: 1)
+        guard rect.width > 0, rect.height > 0,
+              let rep = view.bitmapImageRepForCachingDisplay(in: rect)
         else { return false }
-        rep.size = size
-        view.cacheDisplay(in: NSRect(origin: .zero, size: size), to: rep)
-        let r = proxy.frame.insetBy(dx: 1, dy: 1)
+        view.cacheDisplay(in: rect, to: rep)
         var green = 0
         var total = 0
-        let x0 = max(0, Int(r.minX)), x1 = min(rep.pixelsWide - 1, Int(r.maxX))
-        let y0 = max(0, Int(r.minY)), y1 = min(rep.pixelsHigh - 1, Int(r.maxY))
-        guard x0 <= x1, y0 <= y1 else { return false }
-        for x in x0...x1 {
-            for y in y0...y1 {
+        for x in 0..<rep.pixelsWide {
+            for y in 0..<rep.pixelsHigh {
                 guard let colour = rep.colorAt(x: x, y: y) else { continue }
                 total += 1
                 if colour.greenComponent - max(colour.redComponent, colour.blueComponent) > 0.12 {
@@ -395,10 +459,12 @@ final class SettingsToggleClickTests: XCTestCase {
         let renderedMatchesStore: Bool
         let renderedBackMatchesStore: Bool
         let key: String
+        let settleFirstMs: Int
+        let settleSecondMs: Int
         let note: String
 
         var storeLine: String {
-            "TOGGLE variant=\(variant) page=\(page) label=\(label) clicked=\(clicked) store=\(storeChanged) save=\(saveScheduled) flippedBack=\(flippedBack) save2=\(saveAfterSecondClick) key=\(key)\(note.isEmpty ? "" : " note=\(note)")"
+            "TOGGLE variant=\(variant) page=\(page) label=\(label) clicked=\(clicked) store=\(storeChanged) save=\(saveScheduled) flippedBack=\(flippedBack) save2=\(saveAfterSecondClick) key=\(key) settle1_ms=\(settleFirstMs) settle2_ms=\(settleSecondMs)\(note.isEmpty ? "" : " note=\(note)")"
         }
 
         var renderLine: String {
@@ -425,6 +491,12 @@ final class SettingsToggleClickTests: XCTestCase {
     ) throws -> [Row] {
         var rows: [Row] = []
         let found = switchProxies(in: mounted)
+        if let loginIndex {
+            _ = try XCTUnwrap(
+                found.indices.contains(loginIndex) ? found[loginIndex] : nil,
+                "\(variant)/\(page): the login switch at index \(loginIndex) was not drawn; found \(found.count) switches, so the page was left unclicked"
+            )
+        }
         for (index, proxy) in found.enumerated() {
             if let loginIndex, index == loginIndex {
                 let drawn = renderedIsOn(mounted, proxy)
@@ -432,8 +504,8 @@ final class SettingsToggleClickTests: XCTestCase {
                     variant: variant, page: page, label: "Open at login", clicked: false,
                     renderedFlipped: false, storeChanged: false, saveScheduled: false,
                     flippedBack: false, saveAfterSecondClick: false, renderedMatchesStore: true,
-                    renderedBackMatchesStore: true,
-                    key: "", note: "not clicked: login item; drawn=\(drawn ? "on" : "off")"
+                    renderedBackMatchesStore: true, key: "", settleFirstMs: 0, settleSecondMs: 0,
+                    note: "not clicked: login item; drawn=\(drawn ? "on" : "off")"
                 ))
                 continue
             }
@@ -444,11 +516,12 @@ final class SettingsToggleClickTests: XCTestCase {
             let before = current.store.config
             let writesBefore = current.writes.count
             let renderedBefore = renderedIsOn(current, target)
-            try click(current, at: CGPoint(x: target.frame.midX, y: target.frame.midY))
+            try sendClick(current, at: centre)
+            let firstSettle = settleDrawn(current, target, untilMatches: !renderedBefore)
             let after = current.store.config
-            let renderedAfter = renderedIsOn(current, target)
             let changed = changedKeys(from: before, to: after)
             let storeChanged = after != before
+            let renderedAfter = firstSettle.drawn
             let saveScheduled = current.writes.count == writesBefore + 1
             var name = "?"
             if let key = changed.first {
@@ -457,6 +530,7 @@ final class SettingsToggleClickTests: XCTestCase {
             var flippedBack = false
             var saveAfterSecond = false
             var renderedBackMatches = true
+            var secondSettleMs = 0
             if storeChanged {
                 if reopenBetweenClicks {
                     session.close()
@@ -471,15 +545,16 @@ final class SettingsToggleClickTests: XCTestCase {
                     scrollIntoView(reopened, y: target.frame.midY)
                     current = reopened
                 }
-                try click(current, at: CGPoint(x: target.frame.midX, y: target.frame.midY))
+                try sendClick(current, at: CGPoint(x: target.frame.midX, y: target.frame.midY))
+                let secondSettle = settleDrawn(current, target, untilMatches: renderedBefore)
+                renderedBackMatches = secondSettle.drawn == renderedBefore
+                secondSettleMs = Int((secondSettle.elapsed * 1000).rounded())
                 // A provider switch is a `Bool?` whose default is stored as
                 // nil, so the flip back writes the explicit value: the store
                 // differs from `before` while the same one key flipped back.
                 let restored = current.store.config
                 flippedBack = restored != after && changedKeys(from: after, to: restored) == changed
                 saveAfterSecond = current.writes.count == writesBefore + 2
-                let renderedAfterSecond = renderedIsOn(current, target)
-                renderedBackMatches = renderedAfterSecond == renderedBefore
             }
             let renderedFlipped = renderedAfter != renderedBefore
             let renderedMatches: Bool
@@ -494,7 +569,10 @@ final class SettingsToggleClickTests: XCTestCase {
                 saveScheduled: saveScheduled, flippedBack: flippedBack,
                 saveAfterSecondClick: saveAfterSecond, renderedMatchesStore: renderedMatches,
                 renderedBackMatchesStore: renderedBackMatches,
-                key: changed.joined(separator: ","), note: ""
+                key: changed.joined(separator: ","),
+                settleFirstMs: Int((firstSettle.elapsed * 1000).rounded()),
+                settleSecondMs: secondSettleMs,
+                note: ""
             ))
         }
         return rows
@@ -520,9 +598,48 @@ final class SettingsToggleClickTests: XCTestCase {
         var reopensBetweenClicks: Bool { self == .ownerSequence }
     }
 
-    private func run(_ variant: Variant, cases: [PageCase], onlyPages: Set<String>? = nil) throws -> [Row] {
+    private struct PageCount: Equatable {
+        let switches: Int
+        let login: Int
+    }
+
+    /// The clicked switches and login rows each page draws in each variant.
+    ///
+    /// The counts are pinned per page so a page that gains or loses a control
+    /// fails even when the matrix total stays the same. When a Settings switch
+    /// is added or removed, update the count for that page here.
+    private static let expectedPageCounts: [Variant: [String: PageCount]] = {
+        let pages: [String: PageCount] = [
+            "General": PageCount(switches: 4, login: 1),
+            "Shortcuts": PageCount(switches: 0, login: 0),
+            "Appearance": PageCount(switches: 1, login: 0),
+            "About": PageCount(switches: 0, login: 0),
+            "AI rewrite": PageCount(switches: 1, login: 0),
+            "Speech to text (openai)": PageCount(switches: 0, login: 0),
+            "Speech to text (apple)": PageCount(switches: 0, login: 0),
+            "Speech to text (xiaomi)": PageCount(switches: 0, login: 0),
+            "Speech to text (deepgram)": PageCount(switches: 8, login: 0),
+            "Speech to text (azure)": PageCount(switches: 1, login: 0),
+            "Speech to text (elevenlabs)": PageCount(switches: 4, login: 0),
+            "Speech to text (elevenlabs, Speakers on)": PageCount(switches: 6, login: 0),
+            "AI rewrite (all controls)": PageCount(switches: 3, login: 0),
+            "General (owner config)": PageCount(switches: 4, login: 1),
+            "Appearance (owner config)": PageCount(switches: 1, login: 0),
+            "AI rewrite (owner config)": PageCount(switches: 1, login: 0),
+            "AI rewrite (owner config, keyless service)": PageCount(switches: 3, login: 0),
+        ]
+        return Dictionary(uniqueKeysWithValues: Variant.allCases.map { ($0, pages) })
+    }()
+
+    private func run(
+        _ variant: Variant,
+        cases: [PageCase],
+        motion: Bool? = nil,
+        onlyPages: Set<String>? = nil
+    ) throws -> [Row] {
         var rows: [Row] = []
         for testCase in cases {
+            if let motion, testCase.motion != motion { continue }
             if let onlyPages, !onlyPages.contains(testCase.page) { continue }
             DotMotion.reducesMotionOverride = testCase.config.reduceMotion ? true : false
             let session = Session(config: testCase.config, bundle: bundle())
@@ -549,36 +666,101 @@ final class SettingsToggleClickTests: XCTestCase {
                 pump(0.3)
             }
             let mounted = try mounted(session)
-            rows += try exercise(
+            let caseRows = try exercise(
                 variant: variant.rawValue,
-                page: testCase.page,
+                page: testCase.name,
                 tab: testCase.tab,
                 mounted: mounted,
                 session: session,
                 loginIndex: testCase.loginIndex,
                 reopenBetweenClicks: variant.reopensBetweenClicks
             )
+            let expected = Self.expectedPageCounts[variant]?[testCase.page]
+            if let expected {
+                let clicked = caseRows.filter(\.clicked).count
+                let login = caseRows.filter { !$0.clicked }.count
+                XCTAssertEqual(
+                    clicked,
+                    expected.switches,
+                    "\(variant.rawValue)/\(testCase.name): clicked \(clicked) switches, expected \(expected.switches). A Settings switch was added or removed: update expectedPageCounts in SettingsToggleClickTests.swift for \(testCase.page)."
+                )
+                XCTAssertEqual(
+                    login,
+                    expected.login,
+                    "\(variant.rawValue)/\(testCase.name): recorded \(login) login rows, expected \(expected.login). The General page login switch moved or was added or removed: update expectedPageCounts in SettingsToggleClickTests.swift for \(testCase.page)."
+                )
+            } else {
+                XCTFail("\(variant.rawValue)/\(testCase.name): no expectedPageCounts entry for \(testCase.page). Add its switches and login count to expectedPageCounts in SettingsToggleClickTests.swift.")
+            }
+            rows += caseRows
         }
         return rows
     }
 
     // MARK: - Tests
 
-    /// The full matrix: every page and every switch, in four windows states.
+    /// The Settings matrix on the default CI path: `notkey-inactive` with
+    /// Reduce Motion both off and on, and `after-visiting-about` with Reduce
+    /// Motion off.
     ///
-    /// The store columns are asserted here. The drawn columns are printed so
-    /// the table is one artifact; the assertion on them lives in
-    /// `testTheDrawnSwitchFollowsTheStoreAcrossAVariant`, which names the
-    /// failing rows.
+    /// The full page matrix has five variants: `notkey-inactive`,
+    /// `closed-and-reopened`, `after-visiting-about`, `after-config-replaced`
+    /// and `owner-sequence`. This method runs the first variant both ways and
+    /// the third variant with Reduce Motion off; the remaining runs live in
+    /// `testEverySwitchOnEveryPageAcrossTheOtherVariants`, which runs when
+    /// `DOT_SETTINGS_FULL_MATRIX=1` is set.
+    ///
+    /// Both the store columns and the drawn columns are asserted here: a
+    /// switch whose click did not reach the store fails, and a switch whose
+    /// drawn state did not follow the store fails with the row named.
     func testEverySwitchOnEveryPageAcrossVariants() throws {
+        try runMatrix([
+            (Variant.notKey, nil),
+            (Variant.afterAbout, false),
+        ])
+    }
+
+    /// The rest of the Settings matrix: `after-visiting-about` with Reduce
+    /// Motion on, and `closed-and-reopened`, `after-config-replaced` and
+    /// `owner-sequence` with Reduce Motion both off and on.
+    ///
+    /// Skips itself unless `DOT_SETTINGS_FULL_MATRIX=1`, keeping the default
+    /// CI run bounded; with the variable set, this method and
+    /// `testEverySwitchOnEveryPageAcrossVariants` cover all five variants.
+    func testEverySwitchOnEveryPageAcrossTheOtherVariants() throws {
+        guard ProcessInfo.processInfo.environment["DOT_SETTINGS_FULL_MATRIX"] == "1" else {
+            throw XCTSkip("Set DOT_SETTINGS_FULL_MATRIX=1 to run the other three Settings matrix variants and after-visiting-about with Reduce Motion on.")
+        }
+        try runMatrix([
+            (Variant.afterAbout, true),
+            (Variant.reopened, nil),
+            (Variant.reloaded, nil),
+            (Variant.ownerSequence, nil),
+        ])
+    }
+
+    private func runMatrix(_ runs: [(variant: Variant, motion: Bool?)]) throws {
         let app = NSApplication.shared
         print("ENV active=\(app.isActive) policy=\(app.activationPolicy().rawValue)")
         XCTAssertFalse(app.isActive, "the test process became active; the offscreen assumption changed")
         let cases = makeCases()
+        let casePages = Set(cases.map(\.page))
+        for variant in Set(runs.map(\.variant)) {
+            guard let table = Self.expectedPageCounts[variant] else {
+                XCTFail("\(variant.rawValue): expectedPageCounts has no entry for this variant; add its page table in SettingsToggleClickTests.swift")
+                continue
+            }
+            XCTAssertEqual(
+                Set(table.keys),
+                casePages,
+                "\(variant.rawValue): expectedPageCounts names different pages than makeCases(); update the table in SettingsToggleClickTests.swift when a page is added or removed."
+            )
+        }
         var rows: [Row] = []
-        for variant in Variant.allCases {
-            let variantRows = try run(variant, cases: cases)
-            print("VARIANT \(variant.rawValue) switches=\(variantRows.filter(\.clicked).count) login=\(variantRows.filter { !$0.clicked }.count)")
+        for (variant, motion) in runs {
+            let variantRows = try run(variant, cases: cases, motion: motion)
+            let motionName = motion.map { $0 ? "on" : "off" } ?? "both"
+            print("VARIANT \(variant.rawValue) motion=\(motionName) switches=\(variantRows.filter(\.clicked).count) login=\(variantRows.filter { !$0.clicked }.count)")
             report(variantRows)
             rows += variantRows
         }
@@ -592,7 +774,20 @@ final class SettingsToggleClickTests: XCTestCase {
         // A visible page installs every new store value into its hosted root,
         // so every clicked switch drew the other state.
         let renderFailures = rows.filter { $0.clicked && !($0.renderedMatchesStore && $0.renderedBackMatchesStore) }
-        print("RENDER-SUMMARY clicked=\(rows.filter(\.clicked).count) mismatches=\(renderFailures.count)")
+        let clicked = rows.filter(\.clicked)
+        if !clicked.isEmpty {
+            let first = clicked.map(\.settleFirstMs)
+            let second = clicked.map(\.settleSecondMs)
+            let firstAvg = Double(first.reduce(0, +)) / Double(first.count)
+            let secondAvg = Double(second.reduce(0, +)) / Double(second.count)
+            print(
+                String(
+                    format: "SETTLE-STATS clicked=%d first_avg_ms=%.1f first_max_ms=%d second_avg_ms=%.1f second_max_ms=%d",
+                    clicked.count, firstAvg, first.max() ?? 0, secondAvg, second.max() ?? 0
+                )
+            )
+        }
+        print("RENDER-SUMMARY clicked=\(clicked.count) mismatches=\(renderFailures.count)")
         XCTAssertTrue(
             renderFailures.isEmpty,
             "the drawn switch did not follow the store: \(renderFailures.map { "\($0.variant)/\($0.page)/\($0.label) first=\($0.renderedMatchesStore) second=\($0.renderedBackMatchesStore)" })"
@@ -605,13 +800,10 @@ final class SettingsToggleClickTests: XCTestCase {
     /// revision changed, so a click wrote the store while the drawn switch
     /// kept its first render. The visible page now installs every new store
     /// value; this pins the drawn state and the root installation with Reduce
-    /// Motion on and off.
+    /// Motion on and off, sampling the drawn switch until it settles.
     func testTheDrawnSwitchFollowsTheStoreAcrossAVariant() throws {
-        var syntheticOn = defaults
-        syntheticOn.reduceMotion = true
-        let ownerOn = (try? ownerAtReport()) ?? syntheticOn
         let cases: [(String, DotConfig)] = [
-            ("reduce-motion-on", ownerOn),
+            ("reduce-motion-on", ownerAtReport()),
             ("reduce-motion-off", defaults),
         ]
         for (name, config) in cases {
@@ -622,18 +814,20 @@ final class SettingsToggleClickTests: XCTestCase {
             let first = try mounted(session)
             let proxy = try XCTUnwrap(switchProxies(in: first).first, "\(name): the Reduce motion switch was not drawn")
             let drawnBefore = renderedIsOn(first, proxy)
-            let rootsBefore = DotPageScrollHostView.debugRootViewUpdateCount
+            let rootsBefore = first.container.debugRootViewUpdateCount
             XCTAssertEqual(drawnBefore, config.reduceMotion, "\(name): the switch drew \(drawnBefore) for reduceMotion \(config.reduceMotion)")
-            try click(first, at: CGPoint(x: proxy.frame.midX, y: proxy.frame.midY))
-            let drawnAfter = renderedIsOn(first, proxy)
-            let rootsAfter = DotPageScrollHostView.debugRootViewUpdateCount
-            print("DRAWN variant=fresh-config=\(name) reduceMotionBefore=\(config.reduceMotion) storeAfter=\(first.store.config.reduceMotion) writes=\(first.writes.count) drawnBefore=\(drawnBefore) drawnAfter=\(drawnAfter) rootsBefore=\(rootsBefore) rootsAfter=\(rootsAfter)")
-            XCTAssertEqual(first.store.config.reduceMotion, !config.reduceMotion, "\(name): the click did not reach the store")
+            try sendClick(first, at: CGPoint(x: proxy.frame.midX, y: proxy.frame.midY))
+            let settle = settleDrawn(first, proxy, untilMatches: !drawnBefore)
+            let drawnAfter = settle.drawn
+            let rootsAfter = first.container.debugRootViewUpdateCount
+            let storeAfter = first.store.config.reduceMotion
+            print("DRAWN variant=fresh-config=\(name) reduceMotionBefore=\(config.reduceMotion) storeAfter=\(storeAfter) writes=\(first.writes.count) drawnBefore=\(drawnBefore) drawnAfter=\(drawnAfter) rootsBefore=\(rootsBefore) rootsAfter=\(rootsAfter) settle_ms=\(Int((settle.elapsed * 1000).rounded())) samples=\(settle.samples)")
+            XCTAssertEqual(storeAfter, !config.reduceMotion, "\(name): the click did not reach the store")
             XCTAssertEqual(first.writes.count, 1, "\(name): the click did not schedule a save")
             XCTAssertGreaterThan(rootsAfter, rootsBefore, "\(name): the visible page root was not given the new store value")
             XCTAssertEqual(
                 drawnAfter, !drawnBefore,
-                "\(name): the DRAWN switch did not move after a click. Store reduceMotion is \(first.store.config.reduceMotion), the page root was given the new value, and the drawn state is \(drawnAfter) where the store says \(first.store.config.reduceMotion)."
+                "\(name): the DRAWN switch did not move after a click. Store reduceMotion is \(storeAfter), the page root was given the new value, and the drawn state is \(drawnAfter) where the store says \(storeAfter)."
             )
             // A reopen keeps the page drawn from the same store after its root
             // is installed again on the show.
@@ -641,8 +835,13 @@ final class SettingsToggleClickTests: XCTestCase {
             let second = try mounted(session)
             let secondProxy = try XCTUnwrap(switchProxies(in: second).first)
             let drawnReopened = renderedIsOn(second, secondProxy)
-            print("DRAWN variant=reopened-config=\(name) store=\(second.store.config.reduceMotion) drawn=\(drawnReopened) roots=\(DotPageScrollHostView.debugRootViewUpdateCount)")
-            XCTAssertGreaterThanOrEqual(DotPageScrollHostView.debugRootViewUpdateCount, rootsAfter, "\(name): a reopen lost the root installation")
+            let rootsReopened = second.container.debugRootViewUpdateCount
+            print("DRAWN variant=reopened-config=\(name) store=\(second.store.config.reduceMotion) drawn=\(drawnReopened) roots=\(rootsReopened) sameHost=\(second.container === first.container)")
+            if second.container === first.container {
+                XCTAssertGreaterThanOrEqual(rootsReopened, rootsAfter, "\(name): a reopen lost the root installation on the retained page host")
+            } else {
+                XCTAssertGreaterThanOrEqual(rootsReopened, 1, "\(name): a reopen replaced the page host without installing its root")
+            }
             XCTAssertEqual(drawnReopened, second.store.config.reduceMotion, "\(name): the reopened page did not draw the store")
         }
     }
@@ -694,27 +893,86 @@ final class SettingsToggleClickTests: XCTestCase {
             let target = try XCTUnwrap(switches.last, "the Standing rules switch was not drawn")
             scrollIntoView(before, y: target.frame.midY)
             let writesBefore = before.writes.count
-            try click(before, at: CGPoint(x: target.frame.midX, y: target.frame.midY))
+            try sendClick(before, at: CGPoint(x: target.frame.midX, y: target.frame.midY))
+            let settle = settleDrawn(before, target, untilMatches: true)
             let after = try mounted(session)
             let editor = textView(label: AssistantPage.standingRulesTitle, in: after.hosting)
             let editorCount = textViews(in: after.hosting).count
-            print("STANDING-RULES-EDITOR reduceMotion=\(motion) store=\(session.store.config.assistant.rewrite.standingRulesEnabled) writes=\(after.writes.count - writesBefore) editorBefore=false editorAfter=\(editor != nil) editors=\(editorCount)")
+            print("STANDING-RULES-EDITOR reduceMotion=\(motion) store=\(session.store.config.assistant.rewrite.standingRulesEnabled) writes=\(after.writes.count - writesBefore) drawn=\(settle.drawn) settle_ms=\(Int((settle.elapsed * 1000).rounded())) editorBefore=false editorAfter=\(editor != nil) editors=\(editorCount)")
             XCTAssertTrue(
                 session.store.config.assistant.rewrite.standingRulesEnabled,
                 "reduceMotion=\(motion): the click on the Standing rules switch did not reach the store"
             )
             XCTAssertEqual(after.writes.count - writesBefore, 1, "reduceMotion=\(motion): the click did not schedule one save")
+            XCTAssertTrue(settle.drawn, "reduceMotion=\(motion): the Standing rules switch did not draw on after the click")
             XCTAssertNotNil(editor, "reduceMotion=\(motion): the Standing rules switch turned on without drawing its editor")
             XCTAssertEqual(editorCount, 2, "reduceMotion=\(motion): the page drew \(editorCount) editors after the switch was on")
         }
     }
 
+    /// A click on a built-in style's own switch, with Concise selected in the
+    /// Styles card, removes and restores the style in the store and the drawn
+    /// switch follows the store both ways.
+    func testAClickOnABuiltInStyleSwitchFlipsItsStyle() throws {
+        for motion in [false, true] {
+            DotMotion.reducesMotionOverride = motion
+            var config = reveal
+            config.reduceMotion = motion
+            let session = Session(config: config, bundle: bundle())
+            session.selection.assistantStyleSelection = .builtIn(.concise)
+            defer { session.close() }
+            session.show(5)
+            let mounted = try mounted(session)
+            let beforeConfig = session.store.config
+            let stylesBefore = beforeConfig.assistant.rewrite.styles
+            XCTAssertTrue(stylesBefore.contains(.concise), "reduceMotion=\(motion): a fresh configuration does not offer Concise")
+            let switches = switchProxies(in: mounted)
+            XCTAssertGreaterThanOrEqual(switches.count, 2, "reduceMotion=\(motion): the Assistant page with Concise selected drew \(switches.count) switches")
+            let target = try XCTUnwrap(switches.last, "reduceMotion=\(motion): the Concise style switch was not drawn")
+            scrollIntoView(mounted, y: target.frame.midY)
+            let drawnBefore = renderedIsOn(mounted, target)
+            XCTAssertTrue(drawnBefore, "reduceMotion=\(motion): the Concise style switch drew off while the store held Concise")
+            let writesBefore = mounted.writes.count
+            try sendClick(mounted, at: CGPoint(x: target.frame.midX, y: target.frame.midY))
+            let first = settleDrawn(mounted, target, untilMatches: false)
+            let firstConfig = session.store.config
+            let stylesAfter = firstConfig.assistant.rewrite.styles
+            let changed = changedKeys(from: beforeConfig, to: firstConfig)
+            XCTAssertFalse(stylesAfter.contains(.concise), "reduceMotion=\(motion): clicking the Concise style switch left Concise in the store")
+            XCTAssertEqual(changed, ["assistant.rewrite.styles"], "reduceMotion=\(motion): the style click changed \(changed)")
+            XCTAssertEqual(first.drawn, false, "reduceMotion=\(motion): the drawn Concise style switch did not follow the store off")
+            XCTAssertEqual(session.writes.count - writesBefore, 1, "reduceMotion=\(motion): the first style click did not schedule one save")
+
+            try sendClick(mounted, at: CGPoint(x: target.frame.midX, y: target.frame.midY))
+            let second = settleDrawn(mounted, target, untilMatches: true)
+            let restored = session.store.config.assistant.rewrite.styles
+            XCTAssertEqual(restored, stylesBefore, "reduceMotion=\(motion): the second click did not restore the styles")
+            XCTAssertEqual(second.drawn, true, "reduceMotion=\(motion): the drawn Concise style switch did not follow the store back on")
+            XCTAssertEqual(session.writes.count - writesBefore, 2, "reduceMotion=\(motion): the second style click did not schedule a second save")
+            print("STYLE-CLICK reduceMotion=\(motion) style=concise storeHasBefore=\(stylesBefore.contains(.concise)) storeHasAfter=\(stylesAfter.contains(.concise)) changedKeys=\(changed.joined(separator: ",")) drawnBefore=\(drawnBefore) drawnAfter=\(first.drawn) drawnRestored=\(second.drawn) writes=\(session.writes.count) settle1_ms=\(Int((first.elapsed * 1000).rounded())) settle2_ms=\(Int((second.elapsed * 1000).rounded()))")
+        }
+    }
+
     /// A store change to the dwell is drawn while the page stays open: the
     /// readout and slider match a page mounted fresh with the new value, pixel
-    /// for pixel.
+    /// for pixel, polled until the residual is zero or the root stops rising.
     func testTheDwellReadoutFollowsTheStoreWhileOpen() throws {
         for motion in [false, true] {
             DotMotion.reducesMotionOverride = motion
+            var freshConfig = defaults
+            freshConfig.reduceMotion = motion
+            freshConfig.hudDwellSeconds = 6.5
+            var pixelsFresh = Data()
+            do {
+                let fresh = Session(config: freshConfig, bundle: bundle())
+                defer {
+                    fresh.close()
+                    pump(0.1)
+                }
+                fresh.show(0)
+                let freshMounted = try mounted(fresh)
+                pixelsFresh = try XCTUnwrap(rawPixels(freshMounted), "reduceMotion=\(motion): the fresh page drew no bitmap")
+            }
             var config = defaults
             config.reduceMotion = motion
             let session = Session(config: config, bundle: bundle())
@@ -724,86 +982,105 @@ final class SettingsToggleClickTests: XCTestCase {
             let pixelsBefore = try XCTUnwrap(rawPixels(before), "reduceMotion=\(motion): the General page drew no bitmap")
             let old = session.store.config.hudDwellSeconds
             session.store.config.hudDwellSeconds = 6.5
-            pump(0.4)
-            let after = try mounted(session)
-            let pixelsAfter = try XCTUnwrap(rawPixels(after), "reduceMotion=\(motion): the General page drew no bitmap after the change")
-            let changed = differingPixels(pixelsBefore, pixelsAfter).pixels
+            let settle = settleResidual(before, freshPixels: pixelsFresh)
+            let changed = differingPixels(pixelsBefore, settle.pixels).pixels
+            print("DWELL reduceMotion=\(motion) storeBefore=\(old) storeAfter=\(session.store.config.hudDwellSeconds) changedPixels=\(changed) afterVsFreshDifferingPixels=\(settle.residual) polls=\(settle.polls) settle_ms=\(Int((settle.elapsed * 1000).rounded()))")
             XCTAssertEqual(session.store.config.hudDwellSeconds, 6.5, "reduceMotion=\(motion): the dwell write did not reach the store")
             XCTAssertGreaterThan(changed, 0, "reduceMotion=\(motion): the dwell slider and readout did not redraw")
-            var freshConfig = config
-            freshConfig.hudDwellSeconds = 6.5
-            let fresh = Session(config: freshConfig, bundle: bundle())
-            defer { fresh.close() }
-            fresh.show(0)
-            let freshMounted = try mounted(fresh)
-            let pixelsFresh = try XCTUnwrap(rawPixels(freshMounted), "reduceMotion=\(motion): the fresh page drew no bitmap")
-            let residual = differingPixels(pixelsAfter, pixelsFresh).pixels
-            print("DWELL reduceMotion=\(motion) storeBefore=\(old) storeAfter=\(session.store.config.hudDwellSeconds) changedPixels=\(changed) afterVsFreshDifferingPixels=\(residual)")
             XCTAssertEqual(
-                residual,
+                settle.residual,
                 0,
-                "reduceMotion=\(motion): the open page's dwell row differs from a fresh page at the same store value by \(residual) pixels"
+                "reduceMotion=\(motion): the open page's dwell row differs from a fresh page at the same store value by \(settle.residual) pixels"
             )
         }
     }
 
     /// A picker draws the value written to the store: the Service picker on
     /// Speech to text and the Recording mode picker on General both match a
-    /// fresh page at the new value, pixel for pixel.
+    /// fresh page at the new value, pixel for pixel, polled until the residual
+    /// is zero or the root stops rising.
     func testThePickersShowTheValueWrittenToTheStore() throws {
         for motion in [false, true] {
             DotMotion.reducesMotionOverride = motion
             var config = defaults
             config.reduceMotion = motion
 
-            let providerSession = Session(config: config, bundle: bundle())
-            defer { providerSession.close() }
-            providerSession.show(1)
-            let providerBefore = try mounted(providerSession)
-            let providerSelectBefore = try XCTUnwrap(
-                select(label: "Service", in: providerBefore.hosting),
-                "reduceMotion=\(motion): the Speech to text page drew no Service picker"
-            )
-            let providerTitleBefore = providerSelectBefore.accessibilityValue() as? String ?? ""
-            let providerPixelsBefore = try XCTUnwrap(rawPixels(providerBefore))
-            providerSession.store.config.provider = ProviderIdentifier.apple
-            pump(0.4)
-            let providerAfter = try mounted(providerSession)
-            let providerSelectAfter = try XCTUnwrap(select(label: "Service", in: providerAfter.hosting))
-            let providerTitleAfter = providerSelectAfter.accessibilityValue() as? String ?? ""
-            let providerPixelsAfter = try XCTUnwrap(rawPixels(providerAfter))
-            XCTAssertEqual(providerTitleAfter, "Apple Speech", "reduceMotion=\(motion): the Service picker kept \(providerTitleAfter)")
-            XCTAssertNotEqual(providerTitleBefore, providerTitleAfter, "reduceMotion=\(motion): the Service picker never changed")
-            XCTAssertGreaterThan(differingPixels(providerPixelsBefore, providerPixelsAfter).pixels, 0, "reduceMotion=\(motion): the Service picker redrew nothing")
+            var freshProviderPixels = Data()
+            do {
+                var freshProviderConfig = config
+                freshProviderConfig.provider = ProviderIdentifier.apple
+                let freshProvider = Session(config: freshProviderConfig, bundle: bundle())
+                defer {
+                    freshProvider.close()
+                    pump(0.1)
+                }
+                freshProvider.show(1)
+                let freshProviderMounted = try mounted(freshProvider)
+                freshProviderPixels = try XCTUnwrap(rawPixels(freshProviderMounted))
+            }
 
-            var freshProviderConfig = config
-            freshProviderConfig.provider = ProviderIdentifier.apple
-            let freshProvider = Session(config: freshProviderConfig, bundle: bundle())
-            defer { freshProvider.close() }
-            freshProvider.show(1)
-            let freshProviderMounted = try mounted(freshProvider)
-            let freshProviderPixels = try XCTUnwrap(rawPixels(freshProviderMounted))
-            let providerResidual = differingPixels(providerPixelsAfter, freshProviderPixels).pixels
-            print("PICKER kind=provider reduceMotion=\(motion) before=\(providerTitleBefore) after=\(providerTitleAfter) changedPixels=\(differingPixels(providerPixelsBefore, providerPixelsAfter).pixels) afterVsFreshDifferingPixels=\(providerResidual)")
-            XCTAssertEqual(providerResidual, 0, "reduceMotion=\(motion): the open Service picker differs from a fresh page by \(providerResidual) pixels")
+            do {
+                let providerSession = Session(config: config, bundle: bundle())
+                defer {
+                    providerSession.close()
+                    pump(0.1)
+                }
+                providerSession.show(1)
+                let providerBefore = try mounted(providerSession)
+                let providerSelectBefore = try XCTUnwrap(
+                    select(label: "Service", in: providerBefore.hosting),
+                    "reduceMotion=\(motion): the Speech to text page drew no Service picker"
+                )
+                let providerTitleBefore = providerSelectBefore.accessibilityValue() as? String ?? ""
+                let providerPixelsBefore = try XCTUnwrap(rawPixels(providerBefore))
+                providerSession.store.config.provider = ProviderIdentifier.apple
+                let settle = settleResidual(providerBefore, freshPixels: freshProviderPixels)
+                let providerSelectAfter = try XCTUnwrap(select(label: "Service", in: providerBefore.hosting))
+                let providerTitleAfter = providerSelectAfter.accessibilityValue() as? String ?? ""
+                let providerPixelsAfter = settle.pixels
+                XCTAssertEqual(providerTitleAfter, "Apple Speech", "reduceMotion=\(motion): the Service picker kept \(providerTitleAfter)")
+                XCTAssertNotEqual(providerTitleBefore, providerTitleAfter, "reduceMotion=\(motion): the Service picker never changed")
+                XCTAssertGreaterThan(differingPixels(providerPixelsBefore, providerPixelsAfter).pixels, 0, "reduceMotion=\(motion): the Service picker redrew nothing")
+                print("PICKER kind=provider reduceMotion=\(motion) before=\(providerTitleBefore) after=\(providerTitleAfter) changedPixels=\(differingPixels(providerPixelsBefore, providerPixelsAfter).pixels) afterVsFreshDifferingPixels=\(settle.residual) polls=\(settle.polls) settle_ms=\(Int((settle.elapsed * 1000).rounded()))")
+                XCTAssertEqual(settle.residual, 0, "reduceMotion=\(motion): the open Service picker differs from a fresh page by \(settle.residual) pixels")
+            }
 
-            let generalSession = Session(config: config, bundle: bundle())
-            defer { generalSession.close() }
-            generalSession.show(0)
-            let generalBefore = try mounted(generalSession)
-            let modeBefore = try XCTUnwrap(select(label: "Recording mode", in: generalBefore.hosting))
-            let modeTitleBefore = modeBefore.accessibilityValue() as? String ?? ""
-            let generalPixelsBefore = try XCTUnwrap(rawPixels(generalBefore))
-            generalSession.store.config.recordingMode = .hold
-            pump(0.4)
-            let generalAfter = try mounted(generalSession)
-            let modeAfter = try XCTUnwrap(select(label: "Recording mode", in: generalAfter.hosting))
-            let modeTitleAfter = modeAfter.accessibilityValue() as? String ?? ""
-            let generalPixelsAfter = try XCTUnwrap(rawPixels(generalAfter))
-            XCTAssertEqual(modeTitleAfter, RecordingMode.hold.title, "reduceMotion=\(motion): the Recording mode picker kept \(modeTitleAfter)")
-            XCTAssertNotEqual(modeTitleBefore, modeTitleAfter, "reduceMotion=\(motion): the Recording mode picker never changed")
-            XCTAssertGreaterThan(differingPixels(generalPixelsBefore, generalPixelsAfter).pixels, 0, "reduceMotion=\(motion): the Recording mode picker redrew nothing")
-            print("PICKER kind=recording-mode reduceMotion=\(motion) before=\(modeTitleBefore) after=\(modeTitleAfter) changedPixels=\(differingPixels(generalPixelsBefore, generalPixelsAfter).pixels)")
+            var freshRecordingPixels = Data()
+            do {
+                var freshRecordingConfig = config
+                freshRecordingConfig.recordingMode = .hold
+                let freshGeneral = Session(config: freshRecordingConfig, bundle: bundle())
+                defer {
+                    freshGeneral.close()
+                    pump(0.1)
+                }
+                freshGeneral.show(0)
+                let freshGeneralMounted = try mounted(freshGeneral)
+                freshRecordingPixels = try XCTUnwrap(rawPixels(freshGeneralMounted))
+            }
+
+            do {
+                let generalSession = Session(config: config, bundle: bundle())
+                defer {
+                    generalSession.close()
+                    pump(0.1)
+                }
+                generalSession.show(0)
+                let generalBefore = try mounted(generalSession)
+                let modeBefore = try XCTUnwrap(select(label: "Recording mode", in: generalBefore.hosting))
+                let modeTitleBefore = modeBefore.accessibilityValue() as? String ?? ""
+                let generalPixelsBefore = try XCTUnwrap(rawPixels(generalBefore))
+                generalSession.store.config.recordingMode = .hold
+                let settle = settleResidual(generalBefore, freshPixels: freshRecordingPixels)
+                let modeAfter = try XCTUnwrap(select(label: "Recording mode", in: generalBefore.hosting))
+                let modeTitleAfter = modeAfter.accessibilityValue() as? String ?? ""
+                let generalPixelsAfter = settle.pixels
+                XCTAssertEqual(modeTitleAfter, RecordingMode.hold.title, "reduceMotion=\(motion): the Recording mode picker kept \(modeTitleAfter)")
+                XCTAssertNotEqual(modeTitleBefore, modeTitleAfter, "reduceMotion=\(motion): the Recording mode picker never changed")
+                XCTAssertGreaterThan(differingPixels(generalPixelsBefore, generalPixelsAfter).pixels, 0, "reduceMotion=\(motion): the Recording mode picker redrew nothing")
+                print("PICKER kind=recording-mode reduceMotion=\(motion) before=\(modeTitleBefore) after=\(modeTitleAfter) changedPixels=\(differingPixels(generalPixelsBefore, generalPixelsAfter).pixels) afterVsFreshDifferingPixels=\(settle.residual) polls=\(settle.polls) settle_ms=\(Int((settle.elapsed * 1000).rounded()))")
+                XCTAssertEqual(settle.residual, 0, "reduceMotion=\(motion): the open Recording mode picker differs from a fresh page by \(settle.residual) pixels")
+            }
         }
     }
 
@@ -831,8 +1108,9 @@ final class SettingsToggleClickTests: XCTestCase {
             pump(0.4)
             let shown = try mounted(session)
             let shownProxy = try XCTUnwrap(switchProxies(in: shown).first)
-            let drawnOn = renderedIsOn(shown, shownProxy)
-            print("HIDDEN-CHANGE reduceMotion=\(motion) store=\(session.store.config.autoPaste) drawnOn=\(drawnOn) sameContainer=\(shown.container === first.container)")
+            let settle = settleDrawn(shown, shownProxy, untilMatches: true)
+            let drawnOn = settle.drawn
+            print("HIDDEN-CHANGE reduceMotion=\(motion) store=\(session.store.config.autoPaste) drawnOn=\(drawnOn) settle_ms=\(Int((settle.elapsed * 1000).rounded())) sameContainer=\(shown.container === first.container)")
             XCTAssertTrue(shown.container === first.container, "reduceMotion=\(motion): revealing General lost its retained container")
             XCTAssertTrue(drawnOn, "reduceMotion=\(motion): a store change made while General was hidden was not drawn when revealed")
         }

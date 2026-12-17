@@ -191,7 +191,6 @@ final class SettingsWindowRetentionTests: XCTestCase {
 
     func testRetainedRevisitKeepsEachPageHostAndItsState() throws {
         XCTAssertTrue(FontFixture.register())
-        let rootUpdatesAtStart = DotPageScrollHostView.debugRootViewUpdateCount
         let controller = SettingsWindowController(offscreen: true)
         let store = ConfigStore(config: .default)
         store.config.assistant.serviceChosen = true
@@ -269,7 +268,8 @@ final class SettingsWindowRetentionTests: XCTestCase {
         let beforeIDs = Set(hostsBefore.map { ObjectIdentifier($0) })
         let afterIDs = Set(hostsAfter.map { ObjectIdentifier($0) })
         XCTAssertEqual(afterIDs, beforeIDs, "a revisit replaced a cached page container")
-        print("RETAINED-REVISIT hosts=\(hostsAfter.count) initDelta=\(DotPageScrollHostView.debugInitCount - initsBefore) rootUpdates=\(DotPageScrollHostView.debugRootViewUpdateCount - rootUpdatesAtStart) scroll=\(generalAgain.scrollView.contentView.bounds.origin.y) keyState=\(assistantAgain.stringValue)")
+        let rootUpdates = hostsAfter.map(\.debugRootViewUpdateCount).reduce(0, +)
+        print("RETAINED-REVISIT hosts=\(hostsAfter.count) initDelta=\(DotPageScrollHostView.debugInitCount - initsBefore) rootUpdates=\(rootUpdates) scroll=\(generalAgain.scrollView.contentView.bounds.origin.y) keyState=\(assistantAgain.stringValue)")
     }
 
     func testRevealDoesNotResizeAnAlreadySizedWindow() throws {

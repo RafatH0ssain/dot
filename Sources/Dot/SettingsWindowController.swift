@@ -84,6 +84,7 @@ final class SettingsWindowController {
                 .environment(\.settingsPageRequest, request)
                 #if DEBUG
                 .environment(\.settingsReplaySelection, selectionBinding)
+                .environment(\.assistantStyleSelectionPreview, selectionBinding?.assistantStyleSelection)
                 #endif
             }
         }

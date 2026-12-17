@@ -15,6 +15,18 @@ import XCTest
 /// revisit and a reopen install the root once the page is shown again.
 @MainActor
 final class SettingsRedrawCostTests: XCTestCase {
+    nonisolated override func setUp() {
+        super.setUp()
+        MainActor.assumeIsolated {
+            _ = NSApplication.shared
+            for window in NSApplication.shared.windows where window.title == "Dot Settings" {
+                window.close()
+            }
+            DotMotion.reducesMotionOverride = nil
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.05))
+        }
+    }
+
     // MARK: - Fixtures
 
     @MainActor
@@ -24,6 +36,7 @@ final class SettingsRedrawCostTests: XCTestCase {
         let providers: [MenuProvider]
         let credentialBundle: CredentialBundleStore
         let selection = SettingsReplaySelection()
+        private(set) var window: NSWindow?
 
         init(config: DotConfig, bundle: CredentialBundleStore) {
             store = ConfigStore(config: config)
@@ -32,6 +45,7 @@ final class SettingsRedrawCostTests: XCTestCase {
         }
 
         func show(_ tab: Int) {
+            let existing = Set(NSApplication.shared.windows.map { ObjectIdentifier($0) })
             controller.show(
                 store: store,
                 providers: providers,
@@ -43,6 +57,11 @@ final class SettingsRedrawCostTests: XCTestCase {
                 selectionBinding: selection
             )
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.35))
+            if let created = NSApplication.shared.windows.first(where: {
+                !existing.contains(ObjectIdentifier($0)) && $0.title == "Dot Settings"
+            }) {
+                window = created
+            }
         }
 
         func close() {
@@ -78,11 +97,6 @@ final class SettingsRedrawCostTests: XCTestCase {
         return config
     }
 
-    private func visibleSettingsWindow() throws -> NSWindow {
-        let visible = NSApplication.shared.windows.filter { $0.title == "Dot Settings" && $0.isVisible }
-        return try XCTUnwrap(visible.last, "no visible Dot Settings window")
-    }
-
     private func visibleContainer(in view: NSView?) -> DotPageScrollHostView? {
         guard let view, !view.isHidden else { return nil }
         if let host = view as? DotPageScrollHostView { return host }
@@ -93,7 +107,7 @@ final class SettingsRedrawCostTests: XCTestCase {
     }
 
     private func mounted(_ session: Session) throws -> Mounted {
-        let window = try visibleSettingsWindow()
+        let window = try XCTUnwrap(session.window, "the session did not record its Settings window when it showed")
         let container = try XCTUnwrap(visibleContainer(in: window.contentView), "the Settings window drew no page container")
         container.layoutSubtreeIfNeeded()
         return Mounted(
@@ -246,8 +260,9 @@ final class SettingsRedrawCostTests: XCTestCase {
 
     // MARK: - Root installations
 
-    /// Counts `DotPageScrollHostView.setRootView` calls (`debugRootViewUpdateCount`)
-    /// for the four operations the retention test names.
+    /// Counts each page host's `setRootView` installations
+    /// (`debugRootViewUpdateCount`) for the four operations the retention
+    /// test names.
     func testRootViewInstallCountsForScrollIdleReopenAndTabSwitch() throws {
         XCTAssertTrue(FontFixture.register())
         DotMotion.reducesMotionOverride = false
@@ -256,50 +271,57 @@ final class SettingsRedrawCostTests: XCTestCase {
         defer { session.close() }
         session.show(0)
         pump(0.5)
-        let mounted = try mounted(session)
+        let first = try mounted(session)
+        let generalHost = first.container
 
         // (b) One idle second with the window open.
-        DotPageScrollHostView.debugResetRootViewUpdateCount()
+        let idleBefore = generalHost.debugRootViewUpdateCount
         pump(1.0)
-        let idle = DotPageScrollHostView.debugRootViewUpdateCount
+        let idle = generalHost.debugRootViewUpdateCount - idleBefore
 
         // (a) A 3 s scripted page scroll up and back, 180 steps.
-        let clip = mounted.clip
-        let maxY = max(0, mounted.hosting.frame.height - clip.bounds.height)
+        let clip = first.clip
+        let maxY = max(0, first.hosting.frame.height - clip.bounds.height)
         let steps = 180
-        DotPageScrollHostView.debugResetRootViewUpdateCount()
+        let scrollBefore = generalHost.debugRootViewUpdateCount
         for index in 0..<steps {
             let phase = Double(index) / Double(steps - 1)
             let y = maxY * 0.5 * (1 - cos(phase * 2 * .pi))
             clip.scroll(to: NSPoint(x: 0, y: y))
-            mounted.container.scrollView.reflectScrolledClipView(clip)
+            first.container.scrollView.reflectScrolledClipView(clip)
             pump(3.0 / Double(steps))
         }
-        let scroll = DotPageScrollHostView.debugRootViewUpdateCount
+        let scroll = generalHost.debugRootViewUpdateCount - scrollBefore
         clip.scroll(to: .zero)
-        mounted.container.scrollView.reflectScrolledClipView(clip)
+        first.container.scrollView.reflectScrolledClipView(clip)
         pump(0.1)
 
         // (c) Close and reopen the retained window.
         session.close()
         pump(0.25)
-        DotPageScrollHostView.debugResetRootViewUpdateCount()
+        let reopenBefore = generalHost.debugRootViewUpdateCount
         session.show(0)
         pump(0.3)
-        let reopen = DotPageScrollHostView.debugRootViewUpdateCount
+        let reopened = try mounted(session)
+        let reopenHost = reopened.container
+        XCTAssertTrue(reopenHost === generalHost, "a reopen replaced the retained General page host")
+        let reopen = reopenHost.debugRootViewUpdateCount - reopenBefore
 
         // (d) A tab switch to a visited page: visit Assistant, return to
         // General, then measure the revisit to Assistant.
         session.selection.page = .assistant
         pump(0.3)
+        let assistantHost = try mounted(session).container
         session.selection.page = .general
         pump(0.3)
-        DotPageScrollHostView.debugResetRootViewUpdateCount()
+        let tabSwitchBefore = assistantHost.debugRootViewUpdateCount
         session.selection.page = .assistant
         pump(0.3)
-        let tabSwitch = DotPageScrollHostView.debugRootViewUpdateCount
+        let shownAssistantHost = try mounted(session).container
+        XCTAssertTrue(shownAssistantHost === assistantHost, "the revisit to Assistant replaced its retained page host")
+        let tabSwitch = assistantHost.debugRootViewUpdateCount - tabSwitchBefore
 
-        print("ROOT-COUNT idle=\(idle) scroll=\(scroll) reopen=\(reopen) tabSwitch=\(tabSwitch) scrollSteps=\(steps) scrollRange=\(maxY)")
+        print("ROOT-COUNT idle=\(idle) scroll=\(scroll) reopen=\(reopen) tabSwitch=\(tabSwitch) scrollSteps=\(steps) scrollRange=\(maxY) generalHostUpdates=\(generalHost.debugRootViewUpdateCount) assistantHostUpdates=\(assistantHost.debugRootViewUpdateCount)")
         XCTAssertEqual(idle, 0, "an idle second with the window open installed the page root \(idle) times")
         XCTAssertEqual(scroll, 0, "a scripted page scroll installed the page root \(scroll) times")
         XCTAssertGreaterThan(reopen, 0, "reopening the retained window installed no page root")

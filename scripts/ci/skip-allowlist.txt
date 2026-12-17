@@ -94,6 +94,8 @@ DotTests.SettingsPageReplayProbeTests/testOpenVisitRevisitCloseReopenReplay
 DotTests.SettingsRedrawCostTests/testPageRevisitCost
 DotTests.SettingsRedrawCostTests/testReopenAndTabSwitchInstructions
 DotTests.SettingsRedrawCostTests/testSwitchClickCostOnGeneral
+# Full Settings matrix; skips unless DOT_SETTINGS_FULL_MATRIX=1.
+DotTests.SettingsToggleClickTests/testEverySwitchOnEveryPageAcrossTheOtherVariants
 # Timing test; skips itself on a host whose one-minute load is eight or more.
 DotTests.StopResponseTailTests/testTheMainActorAnswersWhileTheTailTrimRuns
 DotTests.StretchScrollTests/testEvidenceRenders

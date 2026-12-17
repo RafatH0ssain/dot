@@ -4420,6 +4420,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func saveConfiguration() {
+        #if DEBUG
+        if Self.configurationSavesSuppressedForTesting { return }
+        #endif
         // A queued save is superseded: flush background writes before writing final quit state.
         pendingSave?.cancel()
         pendingSave = nil
@@ -4434,6 +4437,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func saveConfigurationAsync() {
+        #if DEBUG
+        if Self.configurationSavesSuppressedForTesting { return }
+        #endif
         let snapshot = config
         configSaveQueue.async {
             do {
@@ -4453,9 +4459,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// waited on the file it was editing. Everything that changes behaviour
     /// rather than text still saves off the main thread.
     private func scheduleConfigurationSave() {
-        #if DEBUG
-        if Self.configurationSavesSuppressedForTesting { return }
-        #endif
         pendingSave?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
