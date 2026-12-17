@@ -246,6 +246,60 @@ enum WaveDynamicsFixture {
         }
     }
 
+    /// One phrase of the synthesized Step B take.
+    private struct SyntheticPhrase {
+        let start: Double
+        let duration: Double
+        let frequency: Double
+        let modulationHz: Double
+        let peakRMSDBFS: Double
+    }
+
+    /// A deterministic speech-like take of the owner speech's length, for the
+    /// Step B test on machines without the owner's audio fixture: ten harmonic
+    /// phrases with syllable-rate envelope swings at varied levels over a
+    /// -58 dBFS white-noise bed. Every value is fixed by the code.
+    static func syntheticSpeech(sampleRate: Double = 48_000, seconds: Double = 27.65) -> Decoded {
+        let count = Int((seconds * sampleRate).rounded())
+        var samples = [Float](repeating: 0, count: count)
+        var seed: UInt64 = 0x9E37_79B9_7F4A_7C15
+        let bedAmplitude = pow(10, -58.0 / 20) * sqrt(3)
+        for index in 0..<count {
+            seed = seed &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+            let unit = Double(seed >> 11) / 9_007_199_254_740_992.0
+            samples[index] = Float((unit * 2 - 1) * bedAmplitude)
+        }
+        let phrases: [SyntheticPhrase] = [
+            SyntheticPhrase(start: 0.90, duration: 1.60, frequency: 140, modulationHz: 4.1, peakRMSDBFS: -15.0),
+            SyntheticPhrase(start: 2.90, duration: 2.40, frequency: 165, modulationHz: 4.6, peakRMSDBFS: -17.0),
+            SyntheticPhrase(start: 5.65, duration: 1.10, frequency: 185, modulationHz: 5.0, peakRMSDBFS: -14.5),
+            SyntheticPhrase(start: 7.55, duration: 2.80, frequency: 150, modulationHz: 4.3, peakRMSDBFS: -18.0),
+            SyntheticPhrase(start: 10.65, duration: 1.70, frequency: 175, modulationHz: 4.8, peakRMSDBFS: -16.0),
+            SyntheticPhrase(start: 13.00, duration: 2.20, frequency: 130, modulationHz: 4.0, peakRMSDBFS: -19.0),
+            SyntheticPhrase(start: 15.65, duration: 1.90, frequency: 160, modulationHz: 4.5, peakRMSDBFS: -15.5),
+            SyntheticPhrase(start: 18.15, duration: 3.00, frequency: 195, modulationHz: 5.2, peakRMSDBFS: -14.0),
+            SyntheticPhrase(start: 21.55, duration: 2.00, frequency: 145, modulationHz: 4.2, peakRMSDBFS: -17.5),
+            SyntheticPhrase(start: 24.05, duration: 2.60, frequency: 170, modulationHz: 4.9, peakRMSDBFS: -16.5),
+        ]
+        // The three-harmonic carrier has RMS sqrt(1.3125 / 2) before scaling.
+        let harmonicScale = sqrt(2.0 / 1.3125)
+        for phrase in phrases {
+            let first = max(0, Int((phrase.start * sampleRate).rounded()))
+            let last = min(count, Int(((phrase.start + phrase.duration) * sampleRate).rounded()))
+            guard first < last else { continue }
+            let level = pow(10, phrase.peakRMSDBFS / 20)
+            for index in first..<last {
+                let t = Double(index - first) / sampleRate
+                let swing = 0.5 + 0.5 * sin(2 * .pi * phrase.modulationHz * t - .pi / 2)
+                let envelope = 0.15 + 0.85 * swing
+                let phase = 2 * .pi * phrase.frequency * t
+                let carrier = sin(phase) + 0.5 * sin(2 * phase) + 0.25 * sin(3 * phase)
+                samples[index] += Float(level * envelope * harmonicScale * carrier)
+            }
+        }
+        return Decoded(samples: samples, sampleRate: sampleRate)
+    }
+
     /// The reference 50 ms bins of the ungained audio: RMS in dBFS and whether
     /// every frame is exactly zero.
     static func referenceBins(

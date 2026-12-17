@@ -1,5 +1,6 @@
 import CoreGraphics
 import DotCore
+import Foundation
 import XCTest
 @testable import Dot
 
@@ -417,7 +418,17 @@ final class WaveDynamicsStepBTests: XCTestCase {
     }
 
     func testTheRightEdgeGrowsInOnceAndNeverChangesAgain() throws {
-        let decoded = try WaveDynamicsFixture.decodeSpeech()
+        // The owner's speech fixture lives outside the repository. On a
+        // machine without it, a deterministic synthesized take of the same
+        // length runs the same invariants.
+        let decoded: WaveDynamicsFixture.Decoded
+        if FileManager.default.fileExists(atPath: WaveDynamicsFixture.speechPath) {
+            decoded = try WaveDynamicsFixture.decodeSpeech()
+            print("WAVE-STEPB-AUDIO speech \(decoded.sampleRate) Hz \(decoded.samples.count) samples")
+        } else {
+            decoded = WaveDynamicsFixture.syntheticSpeech()
+            print("WAVE-STEPB-AUDIO synthetic \(decoded.sampleRate) Hz \(decoded.samples.count) samples")
+        }
         let speech48 = try WaveDynamicsFixture.resampled(decoded.samples, from: decoded.sampleRate, to: 48_000)
         let speech16 = try WaveDynamicsFixture.resampled(decoded.samples, from: decoded.sampleRate, to: 16_000)
         let learned48 = try WaveDynamicsFixture.learnedCalibration(audio: speech48, sampleRate: 48_000, blockFrames: 1024)
