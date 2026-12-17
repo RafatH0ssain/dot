@@ -29,7 +29,7 @@ final class SettingsCopyFitTests: XCTestCase {
     private struct RowFixture {
         let title: String
         let subtitle: String
-        let control: ControlKind
+        let control: ControlKind?
     }
 
     /// From SettingsView's window frame, sidebar frame and page inset, and
@@ -122,7 +122,7 @@ final class SettingsCopyFitTests: XCTestCase {
             RowFixture(
                 title: "Fix words Dot mishears",
                 subtitle: SettingsExplanation.wordsSubtitle,
-                control: .button("Add word")
+                control: nil
             ),
             RowFixture(
                 title: AssistantPage.standingRulesTitle,
@@ -167,12 +167,16 @@ final class SettingsCopyFitTests: XCTestCase {
         }
     }
 
-    private func rowHeight(title: String, subtitle: String, control: ControlKind) -> CGFloat {
-        let row = SettingsRow(title, subtitle: subtitle) {
-            self.control(control, title: title)
+    private func rowHeight(title: String, subtitle: String, control: ControlKind?) -> CGFloat {
+        let row: AnyView
+        if let control {
+            row = AnyView(SettingsRow(title, subtitle: subtitle) {
+                self.control(control, title: title)
+            })
+        } else {
+            row = AnyView(SettingsRow(title, subtitle: subtitle))
         }
-        .frame(width: Self.rowWidth)
-        let host = NSHostingView(rootView: row)
+        let host = NSHostingView(rootView: row.frame(width: Self.rowWidth))
         host.frame = NSRect(x: 0, y: 0, width: Self.rowWidth, height: 400)
         host.layoutSubtreeIfNeeded()
         return host.fittingSize.height

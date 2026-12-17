@@ -525,4 +525,98 @@ final class SettingsWordsTests: XCTestCase {
             "another caller no longer uses the default Remove label"
         )
     }
+    /// Tab moves through the Words fields in row order. With Full Keyboard
+    /// Access off, the default setting, macOS leaves the remove and Add word
+    /// buttons out of the loop, so the sequence is Write 1, When Dot hears 1,
+    /// Write 2, When Dot hears 2, and the next Tab wraps to the first menu on
+    /// the page. With the buttons in the loop the sequence would be Write 1,
+    /// When Dot hears 1, Remove correction 1, Write 2, When Dot hears 2,
+    /// Remove correction 2, Add word.
+    func testTabMovesThroughTheWordsFieldsInRowOrder() throws {
+        var config = DotConfig.default
+        config.wordReplacements = [
+            WordReplacement(write: "Alpha", heard: "one"),
+            WordReplacement(write: "Beta", heard: "two"),
+        ]
+        let session = Session(config: config)
+        defer { session.close() }
+        try session.show()
+        let mounted = try mounted(session)
+        scrollToBottom(mounted)
+        mounted.window.makeKey()
+        defer { mounted.window.resignKey() }
+
+        let writes = textFields(placeholder: "Write", in: mounted)
+        let heard = textFields(placeholder: "When Dot hears, comma separated", in: mounted)
+        let removes = removeProxies(in: mounted)
+        XCTAssertEqual(writes.count, 2)
+        XCTAssertEqual(heard.count, 2)
+        XCTAssertEqual(removes.count, 2)
+
+        let writeFrame = frameInHosting(writes[0], mounted)
+        try sendClick(mounted, at: CGPoint(x: writeFrame.midX, y: writeFrame.midY))
+        pump(0.15)
+        mounted.container.layoutSubtreeIfNeeded()
+        XCTAssertTrue(
+            mounted.window.firstResponder === writes[0].currentEditor(),
+            "clicking Write 1 did not focus its field editor"
+        )
+
+        func tab() throws {
+            try sendKey("\t", keyCode: 48, to: mounted.window)
+            pump(0.08)
+            mounted.container.layoutSubtreeIfNeeded()
+        }
+        func focused(_ fields: [NSTextField]) -> Int? {
+            let responder = mounted.window.firstResponder
+            return fields.firstIndex { $0.currentEditor() === responder }
+        }
+        func focusedFieldIndex() -> (write: Int?, heard: Int?) {
+            (
+                focused(textFields(placeholder: "Write", in: mounted)),
+                focused(textFields(placeholder: "When Dot hears, comma separated", in: mounted))
+            )
+        }
+
+        try tab()
+        var active = focusedFieldIndex()
+        XCTAssertNil(active.write, "Tab from Write 1 stayed on a Write field")
+        XCTAssertEqual(active.heard, 0, "Tab from Write 1 did not focus When Dot hears 1")
+
+        try tab()
+        active = focusedFieldIndex()
+        XCTAssertNil(active.heard, "Tab from When Dot hears 1 stayed on a When Dot hears field")
+        XCTAssertEqual(active.write, 1, "Tab from When Dot hears 1 did not focus Write 2")
+
+        try tab()
+        active = focusedFieldIndex()
+        XCTAssertNil(active.write, "Tab from Write 2 stayed on a Write field")
+        XCTAssertEqual(active.heard, 1, "Tab from Write 2 did not focus When Dot hears 2")
+
+        let fullKeyboardAccess = NSApplication.shared.isFullKeyboardAccessEnabled
+        print(
+            "WORDS-TAB fka=\(fullKeyboardAccess) write=\(String(describing: active.write)) heard=\(String(describing: active.heard))"
+        )
+
+        try tab()
+        active = focusedFieldIndex()
+        let responder = mounted.window.firstResponder
+        let removesAfter = removeProxies(in: mounted)
+        let addAfter = try addWordProxy(in: mounted)
+        XCTAssertNotNil(responder, "Tab from When Dot hears 2 left no first responder")
+        XCTAssertNil(active.write, "Tab from When Dot hears 2 focused a Write field")
+        XCTAssertNil(active.heard, "Tab from When Dot hears 2 focused a When Dot hears field")
+        XCTAssertFalse(
+            removesAfter.contains { $0 === responder },
+            "Tab from When Dot hears 2 focused a remove button while Full Keyboard Access is off"
+        )
+        XCTAssertFalse(
+            responder === addAfter,
+            "Tab from When Dot hears 2 focused Add word while Full Keyboard Access is off"
+        )
+        XCTAssertFalse(
+            responder is NSTextView,
+            "Tab from When Dot hears 2 did not leave the Words text fields"
+        )
+    }
 }
