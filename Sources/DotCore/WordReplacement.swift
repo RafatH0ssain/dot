@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// One correction for words Dot mishears.
 ///
@@ -56,7 +57,10 @@ public struct WordReplacement: Codable, Equatable, Sendable {
     /// once, so the words one row writes are never looked at again: a row that
     /// produces a phrase another row also corrects leaves that phrase alone.
     /// Written text is inserted as it stands, so a `$` or a backslash in
-    /// `write` is a plain character rather than part of the pattern.
+    /// `write` is a plain character rather than part of the pattern. The
+    /// compiled expression and ordered phrases are cached for the last list,
+    /// so a preview and the delivery that follows it do not compile the
+    /// pattern twice.
     ///
     /// Only whole words match. The boundary uses Unicode letters, marks,
     /// numbers, format characters and the underscore, so a correction neither
@@ -80,6 +84,21 @@ public struct WordReplacement: Codable, Equatable, Sendable {
     /// - Returns: the corrected words, or `text` unchanged when no row has
     ///   both something to write and a phrase to hear.
     public static func apply(_ replacements: [WordReplacement], to text: String) -> String {
+        guard !replacements.isEmpty else { return text }
+        let key = replacements.map { Key(write: $0.write, heard: $0.heard) }
+        if let cached = preparedCache.withLock({ $0 }), cached.key == key {
+            return corrected(cached, in: text)
+        }
+        let prepared = prepare(key: key, from: replacements)
+        preparedCache.withLock { $0 = prepared }
+        return corrected(prepared, in: text)
+    }
+
+    /// Sorts the usable phrases and compiles the pattern for one list.
+    private static func prepare(
+        key: [Key],
+        from replacements: [WordReplacement]
+    ) -> Prepared {
         var heard: [Phrase] = []
         for (row, replacement) in replacements.enumerated() {
             let write = replacement.write.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -93,7 +112,7 @@ public struct WordReplacement: Codable, Equatable, Sendable {
                 heard.append(Phrase(write: write, words: words, phrase: phrase, row: row))
             }
         }
-        guard !heard.isEmpty else { return text }
+        guard !heard.isEmpty else { return Prepared(key: key, regex: nil, phrases: []) }
 
         // The longest phrase is tried first, so a longer phrase starting at the
         // same place wins the match. The row number settles a tie, which keeps
@@ -125,10 +144,14 @@ public struct WordReplacement: Codable, Equatable, Sendable {
         let pattern = "(?<![\\p{L}\\p{M}\\p{N}\\p{Cf}_])(?<![\\p{L}\\p{M}\\p{N}]['’])(?:"
             + branches.joined(separator: "|")
             + ")(?![\\p{L}\\p{M}\\p{N}\\p{Cf}_])"
-        guard let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive]) else {
-            return text
-        }
+        let regex = try? NSRegularExpression(pattern: pattern, options: [.caseInsensitive])
+        return Prepared(key: key, regex: regex, phrases: ordered)
+    }
 
+    /// Walks the text once with a prepared list.
+    private static func corrected(_ prepared: Prepared, in text: String) -> String {
+        guard let regex = prepared.regex else { return text }
+        let ordered = prepared.phrases
         var corrected = ""
         var written = text.startIndex
         let whole = NSRange(text.startIndex ..< text.endIndex, in: text)
@@ -146,8 +169,32 @@ public struct WordReplacement: Codable, Equatable, Sendable {
         return corrected
     }
 
+    /// The last list turned into a pattern.
+    ///
+    /// A preview and the delivery that follows it ask for the same corrections
+    /// while the list has not changed. The key holds the row values in list
+    /// order and leaves out the row ids, so new ids still hit while a changed
+    /// word or order rebuilds the pattern and phrase order.
+    private static let preparedCache = OSAllocatedUnfairLock<Prepared?>(initialState: nil)
+
+    /// The row values that decide the compiled pattern, in list order.
+    private struct Key: Equatable, Sendable {
+        let write: String
+        let heard: String
+    }
+
+    /// A compiled list ready to walk a transcript.
+    ///
+    /// `NSRegularExpression` is immutable and documented safe to use from more
+    /// than one thread, so the compiled expression can be shared by callers.
+    private struct Prepared: @unchecked Sendable {
+        let key: [Key]
+        let regex: NSRegularExpression?
+        let phrases: [Phrase]
+    }
+
     /// One usable correction, in the shape the pattern is built from.
-    private struct Phrase {
+    private struct Phrase: Sendable {
         /// The trimmed words Dot writes.
         let write: String
         /// The phrase split into words, which is what the pattern joins again
