@@ -108,6 +108,18 @@ func visualizerFrameDifferences(_ lhs: VisualizerFrame, _ rhs: VisualizerFrame) 
     if lhs.highlight != rhs.highlight { differences.append("highlight") }
     if !same(lhs.glassRingLift, rhs.glassRingLift) { differences.append("glassRingLift") }
     if !same(lhs.glassRingInkGain, rhs.glassRingInkGain) { differences.append("glassRingInkGain") }
+    switch (lhs.wave, rhs.wave) {
+    case (nil, nil):
+        break
+    case let (left?, right?):
+        if !same(left.shares, right.shares) || !same(left.ready, right.ready) {
+            differences.append("waveSeries")
+        }
+        if !same(left.mapBottomDBFS, right.mapBottomDBFS) { differences.append("waveMapBottom") }
+        if !same(left.mapSpanDB, right.mapSpanDB) { differences.append("waveMapSpan") }
+    default:
+        differences.append("wave")
+    }
     return differences
 }
 

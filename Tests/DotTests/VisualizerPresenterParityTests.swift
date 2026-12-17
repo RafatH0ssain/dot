@@ -216,7 +216,12 @@ final class VisualizerPresenterParityTests: XCTestCase {
             let before = sink.debugPushCount
             hud.debugTick(now: time)
             let pushed = sink.debugPushCount != before
-            let produced = producer.step(now: time, config: config, read: { reading })
+            let produced = producer.step(
+                now: time,
+                config: config,
+                read: { reading },
+                readBins: { _, _ in .empty }
+            )
 
             switch (pushed, produced) {
             case (false, nil):

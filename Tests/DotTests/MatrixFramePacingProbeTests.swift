@@ -771,7 +771,8 @@ final class SyntheticTapFeed: @unchecked Sendable {
         processor = AudioTapProcessor(
             resampler: try Resampler(inputFormat: format),
             store: store,
-            generation: store.currentGeneration
+            generation: store.currentGeneration,
+            formatLog: TapFormatLog()
         )
     }
 

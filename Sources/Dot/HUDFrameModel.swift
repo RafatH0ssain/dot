@@ -30,6 +30,9 @@ final class HUDFrameModel {
     @ObservationIgnored var windowSpanDB: Double = HUDWaveform.Stardust.defaultSpanDB
     /// Real-time 60 Hz five-band spectrum history, oldest first.
     @ObservationIgnored var spectrumHistory: [AudioSpectrumFrame] = []
+    /// The Wave row's per-tick shares and ready times, or `nil` for a frame
+    /// drawn from the history alone.
+    @ObservationIgnored var wave: WaveFrameData?
     /// Where inside the current sample period the meter sits (`0` to `<1`).
     @ObservationIgnored var phase: Double = 0
     /// Continuous unwrapped elapsed time in seconds.
@@ -80,7 +83,8 @@ final class HUDFrameModel {
             reduceMotion: reduceMotion,
             highlight: true,
             glassRingLift: glassRingLift,
-            glassRingInkGain: glassRingInkGain
+            glassRingInkGain: glassRingInkGain,
+            wave: wave
         )
     }
 

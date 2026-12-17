@@ -42,6 +42,9 @@ struct VisualizerPresenterPublication: Sendable {
     /// frame carries oldest first. The main thread restores its own meter from
     /// it, so the meter it goes on drawing from is the one that drew the frame.
     let meter: VoiceMeter.State
+    /// The Wave row's tracker as it was at `frame`, so the main thread's marks
+    /// go on from the pairing that drew the frame.
+    let wave: WaveDynamicsTracker
 }
 
 /// What the main thread reads from the visualizer's thread once per frame.
@@ -572,7 +575,12 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         let canvas = VisualizerRasterGeometry.canvas(scale: config.backingScale)
         fitDrawable(scale: config.backingScale)
 
-        guard let frame = producer.step(now: timestamp, config: config, read: reader.read) else {
+        guard let frame = producer.step(
+            now: timestamp,
+            config: config,
+            read: reader.read,
+            readBins: reader.waveBins
+        ) else {
             return .nothingToDraw
         }
         guard !geometry.isEmpty, !canvas.isEmpty else { return skip() }
@@ -617,6 +625,7 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
         // thread takes back is a frame that was committed.
         let values = producer.values
         let meter = producer.meterScalars
+        let wave = producer.waveState
         let published = channel.state.withLock { state -> Bool in
             guard state.running, state.epoch == epoch, state.config.generation == generation else { return false }
             state.sequence += 1
@@ -626,7 +635,8 @@ final class VisualizerPresenterWorker: NSObject, CAMetalDisplayLinkDelegate {
                 epoch: epoch,
                 frame: frame,
                 values: values,
-                meter: meter
+                meter: meter,
+                wave: wave
             )
             return true
         }

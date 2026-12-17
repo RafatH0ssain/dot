@@ -244,6 +244,13 @@ public final class VoiceMeter {
         return live.topDBFS - live.bottomDBFS
     }
 
+    /// The bottom of the window the meter is drawing on now, in dBFS.
+    ///
+    /// The Wave row freezes this beside each mark's level when the take
+    /// starts, so a mark keeps the height it was drawn at when the tracked
+    /// room moves later.
+    public var waveWindowBottomDBFS: Double { window.bottomDBFS }
+
     /// The window the meter draws on for the device that is recording.
     ///
     /// The bottom is the higher of the two room estimates the meter has: the one

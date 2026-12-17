@@ -1,5 +1,6 @@
 import AVFoundation
 import CoreAudio
+import Foundation
 import XCTest
 
 import DotCore
@@ -2966,6 +2967,50 @@ final class RecorderStartTests: XCTestCase {
             expected,
             "audio emitted while the rebuilt engine started was lost"
         )
+    }
+
+    /// A take logs its tap format once across its converters and a rebuild.
+    ///
+    /// The start stages its first blocks in a pending converter and continues
+    /// in the candidate; a route change builds a new pair. All of them belong
+    /// to one take, so the take writes one `audio.tap` line, not one per
+    /// converter.
+    @MainActor
+    func testATakeWithARebuildLogsItsTapFormatOnce() async throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("dot-take-tap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(Log.fileName)
+        let previous = Log.shared.url
+        XCTAssertTrue(Log.shared.openFile(at: url))
+        defer { if let previous { _ = Log.shared.openFile(at: previous) } }
+
+        let engine = try StubEngine(startDelay: 0)
+        engine.setDevice("device-a")
+        let recorder = self.recorder(engine)
+        let answered = expectation(description: "the start was answered")
+        recorder.start(deviceUID: nil) { _ in answered.fulfill() }
+        await fulfillment(of: [answered], timeout: 5)
+        try feed(engine, frequency: 440)
+
+        try engine.setFormat(44_100)
+        NotificationCenter.default.post(
+            name: .AVAudioEngineConfigurationChange,
+            object: engine.configurationIdentity
+        )
+        await waitUntil { engine.installCount == 2 && engine.startCount == 2 }
+        try feed(engine, frequency: 660)
+        _ = recorder.stop()
+        Log.shared.flush()
+
+        let text = try String(contentsOf: url, encoding: .utf8)
+        let lines = text.split(separator: "\n").compactMap { line in
+            (try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+                .flatMap { $0 }
+        }.filter { $0["event"] as? String == "audio.tap" }
+        XCTAssertEqual(lines.count, 1, "the take wrote \(lines.count) audio.tap lines, not one")
+        XCTAssertEqual(lines.first?["rate"] as? Double, 48_000)
     }
 
     /// A failed default restart keeps the device that supplied the audio.

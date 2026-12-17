@@ -20,6 +20,17 @@ struct VisualizerAudioReading: Sendable, Equatable {
 /// still carries the voice of that moment.
 struct VisualizerAudioReader: Sendable {
     let read: @Sendable () -> VisualizerAudioReading
+    /// The tap's completed 50 ms RMS bins, from the stream and bin index the
+    /// Wave row's tracker asks after.
+    let waveBins: @Sendable (Int?, Int?) -> WaveBinReading
+
+    init(
+        read: @escaping @Sendable () -> VisualizerAudioReading,
+        waveBins: @escaping @Sendable (Int?, Int?) -> WaveBinReading = { _, _ in .empty }
+    ) {
+        self.read = read
+        self.waveBins = waveBins
+    }
 }
 
 /// Everything the main thread tells the visualizer's thread, as one value.
@@ -95,6 +106,9 @@ struct VisualizerHandoff: Sendable {
     var speechTop: Double
     var time: Double
     var pulse: Double
+    /// The Wave row's pairing of the meter's marks with the tap's bins, so the
+    /// main thread goes on from exactly the marks the thread's frame drew.
+    var wave: WaveDynamicsTracker
 
     var values: VisualizerPresenterValues {
         VisualizerPresenterValues(
@@ -121,6 +135,8 @@ struct VisualizerHandoff: Sendable {
 final class VisualizerFrameProducer {
     private let meter = VoiceMeter()
     private var spectrum = VisualizerSpectrum()
+    /// The Wave row's per-take pairing of marks and the tap's bins.
+    private var wave = WaveDynamicsTracker()
     private var take = 0
     private var calibrationRevision = 0
     private var lastTick: CFTimeInterval?
@@ -150,6 +166,8 @@ final class VisualizerFrameProducer {
         let take: Int
         let meter: VoiceMeter.State
         let spectrum: VisualizerSpectrum.Checkpoint
+        /// The Wave row's tracker as the committed frame left it.
+        let wave: WaveDynamicsTracker
         let level: Double
         let reveal: Double
         let shownReveal: Double
@@ -190,6 +208,9 @@ final class VisualizerFrameProducer {
     /// a thread that takes a frame up goes on from the meter that drew it.
     var meterScalars: VoiceMeter.State { meter.scalars }
 
+    /// The Wave row's tracker as the last frame left it.
+    var waveState: WaveDynamicsTracker { wave }
+
     /// Marks a frame this producer made as the one committed last.
     ///
     /// Only scalars are kept besides the frame, which already holds the
@@ -199,6 +220,7 @@ final class VisualizerFrameProducer {
             take: take,
             meter: meter.scalars,
             spectrum: spectrum.checkpoint,
+            wave: wave,
             level: level,
             reveal: reveal,
             shownReveal: shownReveal,
@@ -252,7 +274,8 @@ final class VisualizerFrameProducer {
                 ceiling: committed.ceiling,
                 speechTop: committed.speechTop,
                 time: committed.time,
-                pulse: committed.pulse
+                pulse: committed.pulse,
+                wave: committed.wave
             )
         }
         return liveHandoff
@@ -280,7 +303,8 @@ final class VisualizerFrameProducer {
             ceiling: ceiling,
             speechTop: speechTop,
             time: time,
-            pulse: pulse
+            pulse: pulse,
+            wave: wave
         )
     }
 
@@ -290,11 +314,15 @@ final class VisualizerFrameProducer {
     ///   - now: the frame's timestamp, on the media clock, in seconds.
     ///   - config: what the main thread last published.
     ///   - read: reads the microphone; called once, and only while a take is live.
+    ///   - readBins: reads the tap's completed 50 ms RMS bins from the stream
+    ///     and index the Wave row's tracker asks after; called once alongside
+    ///     `read`, and only while a take is live.
     /// - Returns: the frame to draw, or `nil` when the island would push none.
     func step(
         now: CFTimeInterval,
         config: VisualizerPresenterConfig,
-        read: () -> VisualizerAudioReading
+        read: () -> VisualizerAudioReading,
+        readBins: (Int?, Int?) -> WaveBinReading
     ) -> VisualizerFrame? {
         if config.take != take {
             begin(config)
@@ -312,6 +340,12 @@ final class VisualizerFrameProducer {
             meter.push(decibels: AudioLevel.decibels(reading.level), now: now)
             nextLevel = meter.envelope
             spectrum.advance(target: reading.spectrum, writtenSamples: meter.writtenSamples, dt: dt)
+            let cursor = wave.cursor
+            wave.advance(
+                writtenSamples: meter.writtenSamples,
+                reading: readBins(cursor.stream, cursor.index),
+                now: now
+            )
         } else {
             nextLevel = max(0, level - dt * 3)
         }
@@ -353,7 +387,7 @@ final class VisualizerFrameProducer {
             pulse = 0
         }
         guard isRecording || shownReveal > 0 else { return nil }
-        return VisualizerFrame(
+        var frame = VisualizerFrame(
             visualizer: config.visualizer,
             material: config.material,
             history: history,
@@ -371,6 +405,8 @@ final class VisualizerFrameProducer {
             reduceMotion: config.reduceMotion,
             highlight: config.highlight
         )
+        frame.wave = wave.frame
+        return frame
     }
 
     /// Starts a take the way the island opens its recording card: the meter
@@ -383,6 +419,10 @@ final class VisualizerFrameProducer {
         meter.reset()
         meter.setCalibration(config.calibration)
         meter.seed(floor: config.calibration?.noiseFloorDBFS)
+        wave.begin(
+            windowBottomDBFS: meter.waveWindowBottomDBFS,
+            learnedSpeechDBFS: config.calibration?.speechDBFS
+        )
         spectrum.reset()
         spectrumBuffer.removeAll(keepingCapacity: true)
         historyBuffer.removeAll(keepingCapacity: true)

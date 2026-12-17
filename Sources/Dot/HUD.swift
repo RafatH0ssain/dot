@@ -196,6 +196,12 @@ final class HUD {
     /// moving while this thread is busy. `nil` for a card with no microphone to
     /// read off the main thread, which draws every frame here as it always has.
     private var visualizerPresenter: VisualizerPresenter?
+    /// The microphone as any thread reads it, when the card was given one.
+    ///
+    /// The thread of its own reads it through the presenter; this thread reads
+    /// the same reader whenever it draws a take itself, so both thread's frames
+    /// carry the same level and the Wave row the same 50 ms bins.
+    private var visualizerAudioReader: VisualizerAudioReader?
     /// Whether the visualizer's own thread owns the take that is live.
     ///
     /// Until the display has reported one of that thread's frames on screen
@@ -265,6 +271,9 @@ final class HUD {
     /// the ring whose entries carry the tick they were measured on.
     private var spectrum = VisualizerSpectrum()
     private var spectrumBuffer: [AudioSpectrumFrame] = []
+    /// The Wave row's per-take pairing of the meter's marks with the tap's
+    /// 50 ms bins, for a take this thread draws from its own meter.
+    private var wave = WaveDynamicsTracker()
     private var isPreviewingVisualizer = false
     private var isPreviewingMaterial = false
 
@@ -622,6 +631,7 @@ final class HUD {
     /// or for its Metal device. A card kept off the screens has no display to
     /// present to and keeps drawing on this thread.
     func setVisualizerAudioReader(_ reader: VisualizerAudioReader) {
+        visualizerAudioReader = reader
         guard !offscreen, !Self.presenterDisabled, visualizerPresenter == nil else { return }
         installVisualizerPresenter(VisualizerPresenter(reader: reader))
     }
@@ -672,6 +682,14 @@ final class HUD {
         // instead of at the level a blind meter guessed from one frame.
         meter.setCalibration(calibration)
         meter.seed(floor: calibration?.noiseFloorDBFS)
+        // The Wave row reads its map once, here, from the take's own window
+        // bottom and the input's learned speech level, and keeps it for the
+        // whole take.
+        wave.begin(
+            windowBottomDBFS: meter.waveWindowBottomDBFS,
+            learnedSpeechDBFS: calibration?.speechDBFS
+        )
+        frameModel.wave = nil
         spectrum.reset()
         spectrumBuffer.removeAll(keepingCapacity: true)
         historyBuffer.removeAll(keepingCapacity: true)
@@ -963,6 +981,10 @@ final class HUD {
         // left over from the last take would put it on the wrong scale.
         meter.reset()
         meter.setCalibration(nil)
+        // A simulated voice has no tap behind it, so the Wave row draws the
+        // script's history as marks that have already arrived.
+        wave = WaveDynamicsTracker()
+        frameModel.wave = nil
         let now = CACurrentMediaTime()
         recordingStartedAt = now
         spectrum.reset()
@@ -2654,6 +2676,12 @@ final class HUD {
                 nextLevel = meter.envelope
                 let rawSpec = spectrumProvider?() ?? .zero
                 advanceSpectrum(target: rawSpec, dt: dt, now: now)
+                // The Wave row pairs each mark with its own 50 ms bin on the
+                // tick the take's own meter writes; a card with no reader
+                // leaves the row on its history.
+                let cursor = wave.cursor
+                let reading = visualizerAudioReader?.waveBins(cursor.stream, cursor.index) ?? .empty
+                wave.advance(writtenSamples: meter.writtenSamples, reading: reading, now: now)
                 let nextElapsed = HUDClock.string(for: now - recordingStartedAt)
                 if frameModel.elapsedLabel != nextElapsed {
                     frameModel.elapsedLabel = nextElapsed
@@ -2704,6 +2732,9 @@ final class HUD {
                 spectrum.copyOrderedRing(into: &spectrumBuffer)
                 frameModel.spectrumHistory = spectrumBuffer
             }
+        }
+        if !drivesVisualizer {
+            frameModel.wave = wave.frame
         }
         if let ending = model.rewriteEnding,
            HUDRewriteActivity.arcFade(
@@ -3533,6 +3564,7 @@ final class HUD {
         guard let publication else { return }
         let frame = publication.frame
         adoptRingsAndBuffers(of: frame)
+        wave = publication.wave
         if let state = VoiceMeter.State(
             scalars: publication.meter,
             orderedHistory: frame.history,
@@ -3626,12 +3658,15 @@ final class HUD {
         frameModel.writtenSamples = frame.writtenSamples
         frameModel.windowSpanDB = frame.windowSpanDB
         frameModel.spectrumHistory = frame.spectrumHistory
+        frameModel.wave = frame.wave
         return written
     }
 
     private func adopt(_ handoff: VisualizerHandoff, now: CFTimeInterval) {
         restoreOwnMeter(handoff.meter, now: now)
         spectrum = handoff.spectrum
+        wave = handoff.wave
+        frameModel.wave = wave.frame
         reveal = handoff.reveal
         historyBuffer = handoff.historyBuffer
         speechTopBuffer = handoff.speechTopBuffer
