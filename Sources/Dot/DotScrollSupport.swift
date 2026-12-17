@@ -407,15 +407,14 @@ final class DotPageDocumentView: NSView {
 class DotPageScrollHostView: NSView {
     #if DEBUG
     static var debugInitCount = 0
-    static var debugRootViewUpdateCount = 0
+    /// How many times this host has been given a new root view.
+    private(set) var debugRootViewUpdateCount = 0
 
     static func debugResetInitCount() { debugInitCount = 0 }
-    static func debugResetRootViewUpdateCount() { debugRootViewUpdateCount = 0 }
     #endif
 
     let scrollView = DotPageScrollView()
     let hostingView: NSHostingView<AnyView>
-    var rootRevision = -1
     let bottomFadeView = DotBottomFadeOverlayView()
     let documentView = DotPageDocumentView()
 
@@ -484,7 +483,7 @@ class DotPageScrollHostView: NSView {
     func setRootView(_ view: AnyView) {
         hostingView.rootView = view
         #if DEBUG
-        Self.debugRootViewUpdateCount += 1
+        debugRootViewUpdateCount += 1
         #endif
     }
 
