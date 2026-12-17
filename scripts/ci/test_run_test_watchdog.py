@@ -80,6 +80,47 @@ def wait_for_exit(pid: int, seconds: float = 5.0) -> bool:
     return False
 
 
+def kill_pid_file(path: Path) -> None:
+    """SIGKILL the pid written in path, for cleaning up after a failed test."""
+    try:
+        pid = int(path.read_text().strip())
+    except (OSError, ValueError):
+        return
+    try:
+        os.kill(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+class SignalTests(unittest.TestCase):
+    def test_an_already_reaped_child_is_not_signalled(self) -> None:
+        # Our parent is not our child, so waitpid reports nothing left to
+        # signal: killing that pid could hit another process that reused it.
+        parent = os.getppid()
+        watchdog.kill_test_process(parent)
+        os.kill(parent, 0)
+
+    def test_a_live_child_is_killed(self) -> None:
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+
+        def stop_child() -> None:
+            if child.poll() is None:
+                child.kill()
+            child.wait()
+
+        self.addCleanup(stop_child)
+        watchdog.kill_test_process(child.pid)
+        self.assertEqual(child.wait(timeout=5), -signal.SIGKILL)
+
+
+class DrainTests(unittest.TestCase):
+    def test_the_drain_ends_at_the_cap_or_when_the_output_closes(self) -> None:
+        cap = watchdog.DRAIN_SECONDS
+        self.assertTrue(watchdog.drain_finished(100.0, 100.0, True))
+        self.assertFalse(watchdog.drain_finished(100.0, 100.0 + cap - 0.1, False))
+        self.assertTrue(watchdog.drain_finished(100.0, 100.0 + cap, False))
+
+
 class LineSplitterTests(unittest.TestCase):
     def test_carriage_returns_and_escapes_leave_a_plain_line(self) -> None:
         splitter = watchdog.LineSplitter()
@@ -272,12 +313,60 @@ class RunTests(unittest.TestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        self.addCleanup(runner.wait)
+
+        def stop_runner() -> None:
+            if runner.poll() is None:
+                runner.kill()
+            runner.wait()
+            kill_pid_file(pid_file)
+
+        self.addCleanup(stop_runner)
         self.assertTrue(wait_for_file(pid_file), "the test process never started")
         child = int(pid_file.read_text())
         runner.send_signal(signal.SIGTERM)
         self.assertEqual(runner.wait(timeout=10), 128 + signal.SIGTERM)
         self.assertTrue(wait_for_exit(child), f"the test process {child} outlived the runner")
+
+    def test_a_descendant_that_floods_the_output_does_not_hold_the_runner(self) -> None:
+        # macOS revokes the pty when the session leader exits, which ends the
+        # drain on its own; on Linux the descendant keeps the pty open, so the
+        # drain cap is what stops the runner.
+        flood = self.root / "flood.py"
+        flood.write_text(
+            "import sys, time\n"
+            "while True:\n"
+            "    sys.stdout.write('flood ' * 20 + '\\n')\n"
+            "    sys.stdout.flush()\n"
+            "    time.sleep(0.01)\n",
+            encoding="utf-8",
+        )
+        pid_file = self.root / "flood.pid"
+        script = (
+            "import subprocess, sys, time\n"
+            "print(\"Test Case '-[DotTests.ProbeTests testExits]' passed (0.001 seconds).\","
+            "      flush=True)\n"
+            "flood = subprocess.Popen([sys.executable, sys.argv[1]])\n"
+            "with open(sys.argv[2], 'w') as handle:\n"
+            "    handle.write(str(flood.pid))\n"
+            "time.sleep(0.2)\n"
+        )
+        self.addCleanup(kill_pid_file, pid_file)
+        started = time.monotonic()
+        finished = run_runner(
+            self.log,
+            self.sample,
+            30.0,
+            script,
+            arguments=[str(flood), str(pid_file)],
+            timeout=20,
+        )
+        elapsed = time.monotonic() - started
+        self.assertEqual(finished.returncode, 0, finished.stderr)
+        self.assertLess(elapsed, watchdog.DRAIN_SECONDS + 4)
+        self.assertIn(
+            "Test Case '-[DotTests.ProbeTests testExits]' passed (0.001 seconds).",
+            self.log.read_text(encoding="utf-8"),
+        )
 
     def test_a_test_process_that_outlives_the_kill_has_its_tree_killed(self) -> None:
         sleep = shutil.which("sleep")

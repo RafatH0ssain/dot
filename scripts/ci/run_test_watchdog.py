@@ -49,6 +49,10 @@ SAMPLE_SECONDS = 5
 KILL_GRACE_SECONDS = 10.0
 KILLED_FOR_SILENCE_STATUS = 124
 FULL_REPORT_LINES = 250
+# After the test process exits, whatever it left in the pty is still read. A
+# real tail (Swift Testing's summary lines) arrives within milliseconds; a
+# descendant that inherited the pty and keeps printing is cut off after this.
+DRAIN_SECONDS = 5.0
 
 ESCAPE_RE = re.compile(
     rb"""
@@ -204,6 +208,22 @@ def kill_tree(pid: int) -> None:
         pass
 
 
+def kill_test_process(pid: int) -> None:
+    """SIGKILL the test process and its descendants unless it is already gone.
+
+    Only the signal handler calls this. waitpid tells whether the pid is still
+    our unreaped child, so a child that was reaped before the signal arrived
+    is never signalled again, when its pid may belong to another process.
+    """
+    try:
+        reaped, _ = os.waitpid(pid, os.WNOHANG)
+    except ChildProcessError:
+        return
+    if reaped == pid:
+        return
+    kill_tree(pid)
+
+
 def sample_report(pid: int) -> tuple[str, str]:
     """Return sample(1)'s report for pid, or a note saying why it is missing."""
     try:
@@ -256,6 +276,16 @@ def exited(status: int) -> int:
     """The status a shell reports for a wait status: 128 plus the signal."""
     code = os.waitstatus_to_exitcode(status)
     return code if code >= 0 else 128 - code
+
+
+def drain_finished(exited_at: float, now: float, output_closed: bool) -> bool:
+    """Whether reading what is left of the output is over.
+
+    The run is done when the pty has closed, or when the child has been gone
+    for the drain cap, which bounds a descendant that inherited the pty and
+    keeps printing after the test process exited.
+    """
+    return output_closed or now - exited_at >= DRAIN_SECONDS
 
 
 def report_hang(
@@ -336,7 +366,7 @@ def run(
     pid, master = spawn(command)
 
     def forward(signum: int, _frame: object) -> None:
-        kill_tree(pid)
+        kill_test_process(pid)
         os._exit(128 + signum)
 
     for handled in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
@@ -347,6 +377,7 @@ def run(
     last_case: tuple[str, float] | None = None
     splitter = LineSplitter()
     status: int | None = None
+    exited_at = started
     output_closed = False
     with open(log_path, "wb") as log:
         while True:
@@ -354,9 +385,10 @@ def run(
                 reaped, child_status = os.waitpid(pid, os.WNOHANG)
                 if reaped == pid:
                     status = child_status
-            if status is not None and output_closed:
-                break
+                    exited_at = time.monotonic()
             if status is not None:
+                if drain_finished(exited_at, time.monotonic(), output_closed):
+                    break
                 wait = 0.2
             else:
                 silent_for = time.monotonic() - last_output
@@ -413,11 +445,8 @@ def run(
             log.write(line + b"\n")
             log.flush()
             say(line.decode("utf-8", "replace"))
-    if status is None:
-        # The loop above leaves no live child behind, so this cannot block for
-        # long; the kill keeps it bounded even if it ever does.
-        kill_tree(pid)
-        _, status = os.waitpid(pid, 0)
+    # Both ways out of the loop above reaped the child first.
+    assert status is not None
     return exited(status)
 
 
