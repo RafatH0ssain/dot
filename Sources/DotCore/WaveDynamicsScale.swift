@@ -110,11 +110,16 @@ public enum WaveDynamicsMap {
     /// 0.05 within 200 ms only if four bins of fall cover that distance,
     /// which needs r above about 5.7 dB per bin. A dip of three bins (150 ms)
     /// stays above share 0.05 only if three bins of fall stay short of it,
-    /// which needs r below 7.6 dB per bin. With the bar before the dip drawn
-    /// at the speech level, seven keeps a 150 ms dip above share 0.05 at
-    /// every depth, and still draws a pause at the hairline, share zero,
-    /// within 200 ms. A dip that starts from a bar below the speech level can
-    /// still reach the hairline.
+    /// which needs r below 7.6 dB per bin. On that span, with the bar before
+    /// the dip drawn at the speech level, seven keeps a 150 ms dip above
+    /// share 0.05 at every depth, and still draws a pause at the hairline,
+    /// share zero, within 200 ms. Both bounds move with the input: the speech
+    /// level sits `S - 10` dB above the hairline when the span is not
+    /// clamped and less when it is clamped up to 30, so an input whose speech
+    /// sits 23 dB above its floor (S = 30, 13 dB above the hairline) can
+    /// draw a 100 ms dip at the hairline, and a wider span takes longer to
+    /// draw a pause there. A dip that starts from a bar below the speech
+    /// level can also reach the hairline.
     public static let fallLimitDBPerBin: Double = 7
     /// The bin length the fall limit is stated over, in seconds.
     public static let fallLimitBinSeconds: TimeInterval = 0.05
