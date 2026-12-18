@@ -250,7 +250,9 @@ struct WaveDynamicsTracker: Sendable {
             pendingWindows.removeFirst()
             pendingBins.removeFirst()
             let level = WaveDynamicsMap.finite(bin.decibels)
-            let dt = stepDuration(for: bin)
+            // The step is read from the state the last paired bin left, before
+            // the contrast moves it, and the fall limit takes the same step.
+            let dt = Self.stepDuration(for: bin, afterEndFrame: slowEndFrame, rate: slowRate)
             let contrasted = contrastLevel(level: level, dt: dt, bin: bin)
             let displayed = displayedLevel(contrasted: contrasted, dt: dt)
             let share = WaveDynamicsMap.share(
@@ -268,8 +270,11 @@ struct WaveDynamicsTracker: Sendable {
     /// frames between the two bins when they come from one rate, so a bin that
     /// skipped stretches both the follower's step and the fall limit's
     /// allowance, and the bin's own length on the first bin or after a change.
-    private func stepDuration(for bin: WaveRmsBin) -> Double {
-        if slowRate == bin.sampleRate, let end = slowEndFrame, bin.endFrame > end {
+    ///
+    /// The end frame and rate are passed in rather than read from the tracker,
+    /// so the step cannot be taken after the contrast has moved them.
+    private static func stepDuration(for bin: WaveRmsBin, afterEndFrame end: Int?, rate: Double) -> Double {
+        if rate == bin.sampleRate, let end, bin.endFrame > end {
             return Double(bin.endFrame - end) / bin.sampleRate
         }
         return bin.duration

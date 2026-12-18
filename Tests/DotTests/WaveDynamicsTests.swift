@@ -840,7 +840,8 @@ final class WaveDynamicsTests: XCTestCase {
     /// The owner's calibration for the trial take: the learned floor of the
     /// AirPods room and the learned speech level of the voice. The meter
     /// window bottom is `LevelScale.gate(floor: -54.29)` = -50.29 dBFS and the
-    /// map spans 36.41 dB, so the hairline sits at -40.649 dBFS.
+    /// map spans 36.41 dB, so the level drawn at share 0.05, the threshold
+    /// these tests take for the hairline, sits at -40.649 dBFS.
     private static let ownerFloor = -54.29
     private static let ownerSpeech = -17.88
 
@@ -867,10 +868,10 @@ final class WaveDynamicsTests: XCTestCase {
     /// calibration: a 100 ms dip 20 dB deep into steady speech was drawn at
     /// share 0.000, a hairline bar between taller bars, because the contrast
     /// took half the distance below the follower off the level. A 15 dB dip of
-    /// the same length stood just above the hairline at 0.076990 and 0.094727.
-    /// With the contrast lifting only and the fall limit easing the way down,
-    /// both dips draw the fall limit's own bars, 0.483095 and 0.290840, and
-    /// stay above the hairline.
+    /// the same length stood above share 0.05 at 0.076990 and 0.094727. With
+    /// the contrast lifting only and the fall limit easing the way down, both
+    /// dips draw the fall limit's own bars, 0.483095 and 0.290840, and stay
+    /// above share 0.05.
     func testAShortDipInsideSteadySpeechDrawsNoHairlineBar() {
         XCTAssertEqual(ownerBottom, -50.29, accuracy: 1e-9, "the owner window bottom")
         XCTAssertEqual(ownerSpan, 36.41, accuracy: 1e-9, "the owner span")
@@ -900,14 +901,14 @@ final class WaveDynamicsTests: XCTestCase {
         XCTAssertEqual(shares[13], ownerShare(Self.ownerSpeech - 14), accuracy: 1e-12, "second dip bar")
     }
 
-    /// A 400 ms silence after speech reaches the hairline within 200 ms and
+    /// A 400 ms silence after speech reaches share 0.05 within 200 ms and
     /// leaves at least 80 percent of its interior bars there.
     ///
     /// A voice falls into a pause, so the last marks before the silence are a
     /// decay. A hard cut from full level into the same silence still reaches
-    /// the hairline at 200 ms, because the level falls 22.8 dB from speech to
-    /// the hairline at 7 dB a bar, and four of its six interior bars are then
-    /// hairline; that is the limit of the rule, not a pass.
+    /// share 0.05 at 200 ms, because the level falls 22.8 dB from speech to
+    /// the 0.05-share level at 7 dB a bar, and four of its six interior bars
+    /// are then below 0.05; that is the limit of the rule, not a pass.
     func testAFourHundredMillisecondPauseReachesTheHairlineWithinTwoHundredMilliseconds() {
         let speech = Self.ownerSpeech
         let silence = WaveDynamicsMap.silenceDBFS
@@ -983,7 +984,7 @@ final class WaveDynamicsTests: XCTestCase {
     }
 
     /// Room noise at the owner's floor and 3 dB above it draws no bar at or
-    /// above the hairline, at 48 kHz and at 16 kHz.
+    /// above share 0.05, at 48 kHz and at 16 kHz.
     func testRoomNoiseAtTheOwnerFloorDrawsNoBarAboveTheHairline() throws {
         for (label, level) in [("floor", Self.ownerFloor), ("floor+3", Self.ownerFloor + 3)] {
             for rate in [48_000.0, 16_000.0] {

@@ -104,13 +104,17 @@ public enum WaveDynamicsMap {
     /// The contrast only lifts: a level below the follower is drawn at its own
     /// level, so a dip is no longer deepened, and this limit is what eases a
     /// fall. Its value sits between two bounds that come from the distance a
-    /// level falls from the speech level to the hairline, `0.9 S - 10` dB
-    /// (about 23 dB on a 36.41 dB span). A pause reaches the hairline within
-    /// 200 ms only if four bins of fall cover that distance, which needs r
-    /// above about 5.7 dB per bin. A dip of three bins (150 ms) stays off the
-    /// hairline only if three bins of fall stay short of it, which needs r
-    /// below 7.6 dB per bin. Seven keeps a 150 ms dip above the hairline at
-    /// every depth and still draws a pause as silence within 200 ms.
+    /// level falls from the speech level to the level drawn at share 0.05,
+    /// `u = 0.1`, which is `B + 6 + 0.1 S` dBFS and `0.9 S - 10` dB below the
+    /// speech level (about 23 dB on a 36.41 dB span). A pause reaches share
+    /// 0.05 within 200 ms only if four bins of fall cover that distance,
+    /// which needs r above about 5.7 dB per bin. A dip of three bins (150 ms)
+    /// stays above share 0.05 only if three bins of fall stay short of it,
+    /// which needs r below 7.6 dB per bin. With the bar before the dip drawn
+    /// at the speech level, seven keeps a 150 ms dip above share 0.05 at
+    /// every depth, and still draws a pause at the hairline, share zero,
+    /// within 200 ms. A dip that starts from a bar below the speech level can
+    /// still reach the hairline.
     public static let fallLimitDBPerBin: Double = 7
     /// The bin length the fall limit is stated over, in seconds.
     public static let fallLimitBinSeconds: TimeInterval = 0.05
