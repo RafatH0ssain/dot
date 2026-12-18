@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import os
 import shutil
 import signal
@@ -174,6 +175,75 @@ class LineSplitterTests(unittest.TestCase):
         self.assertEqual(len(lines), 1)
         self.assertEqual(len(lines[0]), 5120 * 4096)
         self.assertLess(elapsed, 2.0, f"one 20 MB line took {elapsed:.1f} s")
+
+
+class OutputCloseTests(unittest.TestCase):
+    def test_the_pty_master_stays_open_while_the_child_lives(self) -> None:
+        # Closing the master hangs up the slave, and on Linux pty_close calls
+        # tty_vhangup, which sends SIGHUP to the session leader: a runner that
+        # closed the master after EOF would kill the live child it is about to
+        # report. macOS does not signal the child, so this watches the close.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            script = (
+                "import os, time\n"
+                "print(\"Test Case '-[DotTests.ProbeTests testClosesItsOutput]' started.\","
+                "      flush=True)\n"
+                "os.close(0)\n"
+                "os.close(1)\n"
+                "os.close(2)\n"
+                "time.sleep(20)\n"
+            )
+            masters: list[int] = []
+            closes: list[int] = []
+            original_spawn = watchdog.spawn
+            original_close = os.close
+
+            def recording_spawn(command: list[str]) -> tuple[int, int]:
+                pid, master = original_spawn(command)
+                masters.append(master)
+                return pid, master
+
+            def recording_close(fd: int) -> None:
+                closes.append(fd)
+                original_close(fd)
+
+            class Capture:
+                def __init__(self) -> None:
+                    self.buffer = io.BytesIO()
+
+            capture = Capture()
+            handlers = {
+                signum: signal.getsignal(signum)
+                for signum in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+            }
+            stdout = sys.stdout
+            sys.stdout = capture  # type: ignore[assignment]
+            try:
+                with mock.patch.object(watchdog, "spawn", recording_spawn), mock.patch.object(
+                    os, "close", recording_close
+                ), mock.patch.object(
+                    watchdog, "sample_report", lambda pid: ("", "stubbed")
+                ):
+                    code = watchdog.run(
+                        command=[sys.executable, "-c", script],
+                        log_path=root / "test-1.log",
+                        sample_path=root / "test-1-main-thread-sample.log",
+                        limit=1.0,
+                    )
+            finally:
+                sys.stdout = stdout
+                for signum, handler in handlers.items():
+                    signal.signal(signum, handler)
+            self.assertNotEqual(code, 0)
+            self.assertIn(
+                "::error::swift test printed nothing for 1.0 s",
+                capture.buffer.getvalue().decode("utf-8", "replace"),
+            )
+            self.assertEqual(len(masters), 1)
+            self.assertNotIn(masters[0], closes)
+            if masters[0] not in closes:
+                original_close(masters[0])
 
 
 class DescendantsTests(unittest.TestCase):

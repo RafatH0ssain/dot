@@ -419,11 +419,13 @@ def run(
             except OSError:
                 chunk = b""
             if not chunk:
+                # The output is over, but the master stays open: closing it
+                # hangs up the slave, and on Linux pty_close calls
+                # tty_vhangup, which sends SIGHUP to the session leader. That
+                # would kill the live, silent child this runner is about to
+                # report and sample. The descriptor is released when the
+                # runner exits.
                 output_closed = True
-                try:
-                    os.close(master)
-                except OSError:
-                    pass
                 continue
             now = time.monotonic()
             last_output = now
