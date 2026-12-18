@@ -22,6 +22,14 @@ import Foundation
 /// frozen with the map the take was given at its first frame, so a floor that
 /// rises later never resizes a mark and no map value adapts within a take.
 ///
+/// The level a mark's share is read from goes through two steps before the
+/// map. The contrast lifts a level that stands above the slow follower and
+/// never lowers one below it, so a dip keeps its own level. The fall limit then
+/// holds a fall to ``WaveDynamicsMap/fallLimitDBPerBin`` decibels per 50 ms
+/// bin, scaled by the time since the last paired bin, and lets a rise through
+/// unchanged. Both steps live here, before the map: the row draws the share it
+/// is given and knows nothing of either.
+///
 /// Mapping decisions:
 ///
 /// - Marks and bins pair strictly first-in, first-out. A mark that closes
@@ -67,9 +75,12 @@ struct WaveDynamicsTracker: Sendable {
     private var expectedBinIndex: Int?
     /// The slow follower of the contrast, in dBFS.
     private var slowDBFS: Double?
-    /// The end frame and rate of the bin the slow follower last stepped on.
+    /// The end frame and rate of the last paired bin, so the follower and the
+    /// fall limit both step by the time since it.
     private var slowEndFrame: Int?
     private var slowRate: Double = 0
+    /// The level the last paired bin was drawn at, in dBFS, for the fall limit.
+    private var displayedDBFS: Double?
     /// Counts writes into the rings, so a frame knows to take a fresh copy.
     private(set) var revision = 0
 
@@ -105,9 +116,7 @@ struct WaveDynamicsTracker: Sendable {
         writtenTicks = 0
         stream = nil
         expectedBinIndex = nil
-        slowDBFS = nil
-        slowEndFrame = nil
-        slowRate = 0
+        resetContrast()
         revision = 0
         copied = nil
         copiedWritten = -1
@@ -185,11 +194,13 @@ struct WaveDynamicsTracker: Sendable {
         if stream != reading.stream {
             // A rebuilt tap, or a tracker joining a stream already running:
             // the marks waiting for the old stream never get a bin and the
-            // pairing starts on this stream's bins.
+            // pairing starts on this stream's bins. The follower and the fall
+            // limit start again with the stream's first bin, so nothing from
+            // the old stream's levels carries into the new one.
             if stream != nil {
                 pendingBins.removeAll(keepingCapacity: true)
                 pendingWindows.removeAll(keepingCapacity: true)
-                slowEndFrame = nil
+                resetContrast()
             }
             stream = reading.stream
             expectedBinIndex = nil
@@ -231,14 +242,19 @@ struct WaveDynamicsTracker: Sendable {
     }
 
     /// Gives each waiting mark the next waiting bin, in order.
+    ///
+    /// A bin's level goes through the contrast and then the fall limit before
+    /// the map, and the share is read from the level that comes out.
     private mutating func match(now: TimeInterval) {
         while let window = pendingWindows.first, let bin = pendingBins.first {
             pendingWindows.removeFirst()
             pendingBins.removeFirst()
             let level = WaveDynamicsMap.finite(bin.decibels)
-            let contrasted = contrastLevel(level: level, bin: bin)
+            let dt = stepDuration(for: bin)
+            let contrasted = contrastLevel(level: level, dt: dt, bin: bin)
+            let displayed = displayedLevel(contrasted: contrasted, dt: dt)
             let share = WaveDynamicsMap.share(
-                decibels: contrasted,
+                decibels: displayed,
                 windowBottomDBFS: mapBottomDBFS,
                 spanDB: mapSpanDB
             )
@@ -248,20 +264,26 @@ struct WaveDynamicsTracker: Sendable {
         }
     }
 
-    /// The contrast level of one mark: the level with its slow follower taken
-    /// out and half the distance added back.
-    private mutating func contrastLevel(level: Double, bin: WaveRmsBin) -> Double {
+    /// How far the stream has moved since the last paired bin, in seconds: the
+    /// frames between the two bins when they come from one rate, so a bin that
+    /// skipped stretches both the follower's step and the fall limit's
+    /// allowance, and the bin's own length on the first bin or after a change.
+    private func stepDuration(for bin: WaveRmsBin) -> Double {
+        if slowRate == bin.sampleRate, let end = slowEndFrame, bin.endFrame > end {
+            return Double(bin.endFrame - end) / bin.sampleRate
+        }
+        return bin.duration
+    }
+
+    /// The contrast level of one mark: the level lifted by half the distance it
+    /// stands above the slow follower. A level below the follower is left at
+    /// its own level, so a dip is never pushed further down.
+    private mutating func contrastLevel(level: Double, dt: Double, bin: WaveRmsBin) -> Double {
         guard let previous = slowDBFS else {
             slowDBFS = level
             slowEndFrame = bin.endFrame
             slowRate = bin.sampleRate
             return level
-        }
-        let dt: Double
-        if slowRate == bin.sampleRate, let end = slowEndFrame, bin.endFrame > end {
-            dt = Double(bin.endFrame - end) / bin.sampleRate
-        } else {
-            dt = bin.duration
         }
         let stepped = WaveDynamicsMap.follower(
             previous,
@@ -273,7 +295,31 @@ struct WaveDynamicsTracker: Sendable {
         slowDBFS = stepped
         slowEndFrame = bin.endFrame
         slowRate = bin.sampleRate
-        return level + WaveDynamicsMap.contrastGain * (level - stepped)
+        return level + WaveDynamicsMap.contrastGain * max(0, level - stepped)
+    }
+
+    /// The level the map draws: the contrast level, or the last drawn level
+    /// less the fall limit's allowance when a fall would be faster than the
+    /// limit allows. A rise passes unchanged.
+    private mutating func displayedLevel(contrasted: Double, dt: Double) -> Double {
+        guard let previous = displayedDBFS else {
+            displayedDBFS = contrasted
+            return contrasted
+        }
+        let allowance = WaveDynamicsMap.fallLimitDBPerBin
+            * max(0, dt) / WaveDynamicsMap.fallLimitBinSeconds
+        let displayed = max(contrasted, previous - allowance)
+        displayedDBFS = displayed
+        return displayed
+    }
+
+    /// Forgets the follower and the fall limit, so the next paired bin is a
+    /// first bin.
+    private mutating func resetContrast() {
+        slowDBFS = nil
+        slowEndFrame = nil
+        slowRate = 0
+        displayedDBFS = nil
     }
 
     /// Writes a mark's value on the three ticks the row reads it from.

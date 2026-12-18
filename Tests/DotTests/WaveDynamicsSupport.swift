@@ -228,6 +228,41 @@ enum WaveDynamicsFixture {
         }
     }
 
+    /// A room tone: pink noise from Paul Kellet's seven poles over a SplitMix64
+    /// white stream, scaled so its RMS over the array is `rmsDBFS`. The same
+    /// seed gives the same samples on every run.
+    static func pinkNoise(
+        sampleRate: Double,
+        seconds: Double,
+        rmsDBFS: Double,
+        seed: UInt64
+    ) -> [Float] {
+        let count = Int((seconds * sampleRate).rounded())
+        var generator = SplitMix64(seed: seed)
+        var b0 = 0.0, b1 = 0.0, b2 = 0.0, b3 = 0.0, b4 = 0.0, b5 = 0.0, b6 = 0.0
+        var out = [Float](repeating: 0, count: count)
+        for index in 0..<count {
+            let white = generator.nextDouble() * 2 - 1
+            b0 = 0.99886 * b0 + white * 0.0555179
+            b1 = 0.99332 * b1 + white * 0.0750759
+            b2 = 0.96900 * b2 + white * 0.1538520
+            b3 = 0.86650 * b3 + white * 0.3104856
+            b4 = 0.55000 * b4 + white * 0.5329522
+            b5 = -0.7616 * b5 - white * 0.0168980
+            let pink = b0 + b1 + b2 + b3 + b4 + b5 + b6 + white * 0.5362
+            b6 = white * 0.115926
+            out[index] = Float(pink)
+        }
+        var sum = 0.0
+        for value in out {
+            let v = Double(value)
+            sum += v * v
+        }
+        let rms = (sum / Double(max(count, 1))).squareRoot()
+        let gain = rms > 0 ? pow(10, rmsDBFS / 20) / rms : 0
+        return out.map { Float(Double($0) * gain) }
+    }
+
     /// A sine whose amplitude swings at `modulationHz` from full scale to
     /// zero, its peak RMS at `peakRMSDBFS`.
     static func amplitudeModulatedTone(

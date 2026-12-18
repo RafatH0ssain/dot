@@ -96,15 +96,33 @@ public enum WaveDynamicsMap {
     public static let contrastAttackTau: TimeInterval = 0.120
     /// How fast the contrast follower lets go, in seconds.
     public static let contrastReleaseTau: TimeInterval = 0.500
-    /// How much of the distance from the slow follower is added back, in dB.
+    /// How much of the distance a level stands above the slow follower is
+    /// added back to it, in dB.
     public static let contrastGain: Double = 0.5
+    /// How fast the drawn level may fall, in decibels per 50 ms bin.
+    ///
+    /// The contrast only lifts: a level below the follower is drawn at its own
+    /// level, so a dip is no longer deepened, and this limit is what eases a
+    /// fall. Its value sits between two bounds that come from the distance a
+    /// level falls from the speech level to the hairline, `0.9 S - 10` dB
+    /// (about 23 dB on a 36.41 dB span). A pause reaches the hairline within
+    /// 200 ms only if four bins of fall cover that distance, which needs r
+    /// above about 5.7 dB per bin. A dip of three bins (150 ms) stays off the
+    /// hairline only if three bins of fall stay short of it, which needs r
+    /// below 7.6 dB per bin. Seven keeps a 150 ms dip above the hairline at
+    /// every depth and still draws a pause as silence within 200 ms.
+    public static let fallLimitDBPerBin: Double = 7
+    /// The bin length the fall limit is stated over, in seconds.
+    public static let fallLimitBinSeconds: TimeInterval = 0.05
 
     /// One pole over a level series in decibels.
     ///
-    /// It is the row's contrast: a slow follower is taken out of the level and
-    /// half the distance is added back, `L + 0.5 (L - slow)`, so a syllable
-    /// stands above the voice it sits on and a sustained vowel settles back
-    /// into the map instead of riding its top.
+    /// It is the row's contrast: a level is lifted by half the distance it
+    /// stands above the slow follower, `L + 0.5 max(0, L - slow)`, so a
+    /// syllable stands above the voice it sits on and a sustained vowel
+    /// settles back into the map instead of riding its top. A level below the
+    /// follower is left at its own level, never pushed further down, and the
+    /// fall limit ``fallLimitDBPerBin`` eases the way down.
     ///
     /// - Parameters:
     ///   - value: the follower's state, in dBFS.

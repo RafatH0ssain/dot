@@ -712,7 +712,8 @@ final class WaveDynamicsTests: XCTestCase {
         // The tap restarts on stream 9 and begins again from bin 0 at a new
         // level. The windows waiting for stream 5 never get a bin and are
         // dropped; the newest bin of the new stream waits for the window born
-        // on this frame.
+        // on this frame, and the follower and the fall limit start again with
+        // it, so the new stream's first bin is drawn at its own level.
         tracker.advance(
             writtenSamples: 7,
             reading: WaveBinReading(
@@ -738,7 +739,7 @@ final class WaveDynamicsTests: XCTestCase {
         data = tracker.frame
         let newShare = data?.shares[orderedIndex(7, written: 10)] ?? .nan
         XCTAssertTrue(newShare.isFinite)
-        XCTAssertGreaterThan(newShare, plainNew)
+        XCTAssertEqual(newShare.bitPattern, plainNew.bitPattern, "the new stream's first bin is its own level")
         for tick in 7...9 {
             XCTAssertEqual(data?.shares[orderedIndex(tick, written: 10)].bitPattern, newShare.bitPattern, "tick \(tick)")
         }
@@ -792,17 +793,27 @@ final class WaveDynamicsTests: XCTestCase {
         var falling = [Double](repeating: -20, count: 12)
         falling.append(-40)
         let fallingShares = trackerShares(levels: falling, bottom: bottom)
-        XCTAssertLessThan(
+        // A fall is eased by the fall limit and not deepened by the contrast:
+        // the bar one bin after -20 dBFS is drawn at -27 dBFS, 7 dB below it.
+        XCTAssertEqual(
             fallingShares[12],
-            WaveDynamicsMap.share(decibels: -40, windowBottomDBFS: bottom)
+            WaveDynamicsMap.share(decibels: -27, windowBottomDBFS: bottom),
+            accuracy: 1e-12,
+            "a fall is held to the fall limit"
         )
     }
 
     /// Runs a level series through a fresh tracker, one bin per mark on its
     /// own frame, and returns each mark's drawn share.
-    private func trackerShares(levels: [Double], bottom: Double) -> [Double] {
+    private func trackerShares(levels: [Double], bottom: Double, learned: Double? = nil) -> [Double] {
         var tracker = WaveDynamicsTracker()
-        tracker.begin(windowBottomDBFS: bottom, learnedSpeechDBFS: nil)
+        tracker.begin(windowBottomDBFS: bottom, learnedSpeechDBFS: learned)
+        return trackerShares(levels: levels, tracker: &tracker)
+    }
+
+    /// Feeds one bin per mark into a tracker already begun, from its first
+    /// tick, and returns each mark's drawn share.
+    private func trackerShares(levels: [Double], tracker: inout WaveDynamicsTracker) -> [Double] {
         let count = levels.count
         var shares = [Double](repeating: .nan, count: count)
         var buffer = [Double](repeating: 0, count: WaveDynamicsTracker.historyLength)
@@ -822,6 +833,258 @@ final class WaveDynamicsTests: XCTestCase {
             }
         }
         return shares
+    }
+
+    // MARK: - The owner calibration and the contrast's fall limit
+
+    /// The owner's calibration for the trial take: the learned floor of the
+    /// AirPods room and the learned speech level of the voice. The meter
+    /// window bottom is `LevelScale.gate(floor: -54.29)` = -50.29 dBFS and the
+    /// map spans 36.41 dB, so the hairline sits at -40.649 dBFS.
+    private static let ownerFloor = -54.29
+    private static let ownerSpeech = -17.88
+
+    private var ownerBottom: Double { LevelScale.gate(floor: Self.ownerFloor) }
+    private var ownerSpan: Double {
+        WaveDynamicsMap.spanDB(learnedSpeechDBFS: Self.ownerSpeech, windowBottomDBFS: ownerBottom)
+    }
+
+    private func ownerShare(_ decibels: Double) -> Double {
+        WaveDynamicsMap.share(decibels: decibels, windowBottomDBFS: ownerBottom, spanDB: ownerSpan)
+    }
+
+    /// A dip of `depth` decibels and `bins` marks into steady speech at the
+    /// owner's speech level, after twelve marks of that speech.
+    private func dipLevels(depth: Double, bins: Int) -> (levels: [Double], dip: Range<Int>) {
+        var levels = [Double](repeating: Self.ownerSpeech, count: 12)
+        let start = levels.count
+        levels.append(contentsOf: [Double](repeating: Self.ownerSpeech - depth, count: bins))
+        levels.append(contentsOf: [Double](repeating: Self.ownerSpeech, count: 6))
+        return (levels, start..<(start + bins))
+    }
+
+    /// The known-bad case of the shipped two-sided contrast on the owner's
+    /// calibration: a 100 ms dip 20 dB deep into steady speech was drawn at
+    /// share 0.000, a hairline bar between taller bars, because the contrast
+    /// took half the distance below the follower off the level. A 15 dB dip of
+    /// the same length stood just above the hairline at 0.076990 and 0.094727.
+    /// With the contrast lifting only and the fall limit easing the way down,
+    /// both dips draw the fall limit's own bars, 0.483095 and 0.290840, and
+    /// stay above the hairline.
+    func testAShortDipInsideSteadySpeechDrawsNoHairlineBar() {
+        XCTAssertEqual(ownerBottom, -50.29, accuracy: 1e-9, "the owner window bottom")
+        XCTAssertEqual(ownerSpan, 36.41, accuracy: 1e-9, "the owner span")
+        for depth in [15.0, 20.0] {
+            for bins in [2, 4] {
+                let series = dipLevels(depth: depth, bins: bins)
+                let shares = trackerShares(levels: series.levels, bottom: ownerBottom, learned: Self.ownerSpeech)
+                let dip = series.dip.map { shares[$0] }
+                print(String(
+                    format: "WAVE-DIP depth %.0f dB bins %d shares %@",
+                    depth, bins, dip.map { String(format: "%.6f", $0) }.joined(separator: " ")
+                ))
+                for (offset, share) in dip.enumerated() {
+                    XCTAssertGreaterThanOrEqual(
+                        share, 0.05,
+                        "a \(bins * 50) ms dip \(Int(depth)) dB deep drew \(share) at dip bin \(offset)"
+                    )
+                }
+            }
+        }
+        // The 100 ms, 20 dB dip draws the fall limit's own levels: the last
+        // speech bar at -17.88 dBFS, less 7 dB for the first dip bar and 14 dB
+        // for the second.
+        let series = dipLevels(depth: 20, bins: 2)
+        let shares = trackerShares(levels: series.levels, bottom: ownerBottom, learned: Self.ownerSpeech)
+        XCTAssertEqual(shares[12], ownerShare(Self.ownerSpeech - 7), accuracy: 1e-12, "first dip bar")
+        XCTAssertEqual(shares[13], ownerShare(Self.ownerSpeech - 14), accuracy: 1e-12, "second dip bar")
+    }
+
+    /// A 400 ms silence after speech reaches the hairline within 200 ms and
+    /// leaves at least 80 percent of its interior bars there.
+    ///
+    /// A voice falls into a pause, so the last marks before the silence are a
+    /// decay. A hard cut from full level into the same silence still reaches
+    /// the hairline at 200 ms, because the level falls 22.8 dB from speech to
+    /// the hairline at 7 dB a bar, and four of its six interior bars are then
+    /// hairline; that is the limit of the rule, not a pass.
+    func testAFourHundredMillisecondPauseReachesTheHairlineWithinTwoHundredMilliseconds() {
+        let speech = Self.ownerSpeech
+        let silence = WaveDynamicsMap.silenceDBFS
+        var levels = [Double](repeating: speech, count: 12)
+        levels.append(contentsOf: [-28.0, -36.0, -44.0])
+        let pauseStart = levels.count
+        levels.append(contentsOf: [Double](repeating: silence, count: 8))
+        let shares = trackerShares(levels: levels, bottom: ownerBottom, learned: speech)
+        let pause = Array(shares[pauseStart..<(pauseStart + 8)])
+        let latency = pause.firstIndex { $0 < 0.05 }.map { Double($0 + 1) * 50 } ?? .infinity
+        let interior = pause[1..<(pause.count - 1)]
+        let interiorHair = interior.filter { $0 < 0.05 }.count
+        let interiorFraction = Double(interiorHair) / Double(interior.count)
+        print(String(
+            format: "WAVE-PAUSE decay latency %.0f ms interior %d of %d %.1f%% shares %@",
+            latency, interiorHair, interior.count, interiorFraction * 100,
+            pause.map { String(format: "%.4f", $0) }.joined(separator: " ")
+        ))
+        XCTAssertLessThanOrEqual(latency, 200, "the pause reached the hairline in \(latency) ms")
+        XCTAssertGreaterThanOrEqual(
+            interiorFraction, 0.80,
+            "the pause kept \(interiorHair) of \(interior.count) interior bars at the hairline"
+        )
+
+        var cut = [Double](repeating: speech, count: 12)
+        let cutStart = cut.count
+        cut.append(contentsOf: [Double](repeating: silence, count: 8))
+        let cutShares = trackerShares(levels: cut, bottom: ownerBottom, learned: speech)
+        let cutPause = Array(cutShares[cutStart..<(cutStart + 8)])
+        let cutLatency = cutPause.firstIndex { $0 < 0.05 }.map { Double($0 + 1) * 50 } ?? .infinity
+        let cutInterior = cutPause[1..<(cutPause.count - 1)]
+        let cutHair = cutInterior.filter { $0 < 0.05 }.count
+        print(String(
+            format: "WAVE-PAUSE cut latency %.0f ms interior %d of %d shares %@",
+            cutLatency, cutHair, cutInterior.count,
+            cutPause.map { String(format: "%.4f", $0) }.joined(separator: " ")
+        ))
+        XCTAssertLessThanOrEqual(cutLatency, 200, "a cut from full level reached the hairline in \(cutLatency) ms")
+        XCTAssertEqual(cutHair, 4, "the hard cut's hairline interior bars")
+        XCTAssertEqual(
+            cutPause[0], ownerShare(speech - WaveDynamicsMap.fallLimitDBPerBin), accuracy: 1e-12,
+            "the first bar of a hard cut"
+        )
+    }
+
+    /// The fall limit scales with the time since the last bin, the same step
+    /// the follower takes, so a skipped bin allows a longer fall.
+    func testTheFallLimitScalesWithTheElapsedBinTime() {
+        let speech = Self.ownerSpeech
+        var tracker = WaveDynamicsTracker()
+        tracker.begin(windowBottomDBFS: ownerBottom, learnedSpeechDBFS: speech)
+        var buffer = [Double](repeating: 0, count: WaveDynamicsTracker.historyLength)
+        var shares: [Int: Double] = [:]
+        for tick in 0...12 {
+            let mark = tick / 3
+            var bins: [WaveRmsBin] = []
+            if tick == 0 { bins = [bin(0, decibels: speech)] }
+            if tick == 9 { bins = [bin(3, decibels: -50)] }
+            let reading = WaveBinReading(stream: 1, bins: bins, completedCount: mark + 1)
+            tracker.advance(writtenSamples: tick + 1, reading: reading, now: Double(tick + 1) / 60)
+            if tick == 0 || tick == 9 {
+                tracker.copyOrderedShares(into: &buffer)
+                shares[mark] = buffer[WaveDynamicsTracker.historyLength - 1]
+            }
+        }
+        XCTAssertEqual(shares[0] ?? .nan, ownerShare(speech), accuracy: 1e-12, "the first bin")
+        // Bins 1 and 2 never arrived: bin 3 comes 150 ms after bin 0, so three
+        // bins of fall are allowed, 21 dB, and the bar lands at -38.88 dBFS.
+        XCTAssertEqual(
+            shares[3] ?? .nan, ownerShare(speech - 3 * WaveDynamicsMap.fallLimitDBPerBin), accuracy: 1e-12,
+            "the bar three bins on"
+        )
+    }
+
+    /// Room noise at the owner's floor and 3 dB above it draws no bar at or
+    /// above the hairline, at 48 kHz and at 16 kHz.
+    func testRoomNoiseAtTheOwnerFloorDrawsNoBarAboveTheHairline() throws {
+        for (label, level) in [("floor", Self.ownerFloor), ("floor+3", Self.ownerFloor + 3)] {
+            for rate in [48_000.0, 16_000.0] {
+                let seed = 0xA4A4_0000_0000_0000 ^ UInt64(rate) ^ (label == "floor" ? 1 : 2)
+                let audio = WaveDynamicsFixture.pinkNoise(
+                    sampleRate: rate, seconds: 4, rmsDBFS: level, seed: seed
+                )
+                let calibration = MicrophoneCalibration(
+                    noiseFloorDBFS: level,
+                    peakDBFS: -3,
+                    observedSamples: 1,
+                    updatedAt: Date(timeIntervalSince1970: 0),
+                    speechDBFS: Self.ownerSpeech
+                )
+                let simulation = WaveTakeSimulation(
+                    audio: audio, sampleRate: rate, blockFrames: 1024, calibration: calibration
+                )
+                var last: WaveFrameData?
+                try simulation.run { _, frame in
+                    if let wave = frame.wave { last = wave }
+                }
+                let data = try XCTUnwrap(last, "\(label) \(rate) carried no mark series")
+                XCTAssertEqual(data.mapBottomDBFS, LevelScale.gate(floor: level), accuracy: 1e-9)
+                let finite = data.shares.filter { $0.isFinite }
+                let above = finite.filter { $0 >= 0.05 }.count
+                let maxShare = finite.max() ?? 0
+                print(String(
+                    format: "WAVE-FLOOR %@ %.0f Hz ticks %d maxShare %.6f aboveHairline %d",
+                    label, rate, finite.count, maxShare, above
+                ))
+                XCTAssertGreaterThan(finite.count, 0, "\(label) \(rate) drew no ticks")
+                XCTAssertEqual(
+                    above, 0,
+                    "\(label) \(rate) drew \(above) bars at or above the hairline, highest share \(maxShare)"
+                )
+            }
+        }
+    }
+
+    /// At or above the slow follower and not falling, the upward-only contrast
+    /// is the old two-sided contrast and the fall limit never binds, so the
+    /// share is the old formula's to within 1e-12.
+    func testAtOrAboveTheFollowerTheShareIsTheOldContrasts() {
+        let levels: [Double] = [-44, -38, -33, -29, -26, -24, -23, -22.5, -22.5, -22, -22, -21.5, -21.5, -21]
+        let shares = trackerShares(levels: levels, bottom: ownerBottom, learned: Self.ownerSpeech)
+        let limit = WaveDynamicsMap.fallLimitDBPerBin * 0.05 / WaveDynamicsMap.fallLimitBinSeconds
+        var slow: Double?
+        var previousOld: Double?
+        for (index, level) in levels.enumerated() {
+            let oldContrast: Double
+            if let previous = slow {
+                let stepped = WaveDynamicsMap.follower(
+                    previous,
+                    toward: level,
+                    dt: 0.05,
+                    attackTau: WaveDynamicsMap.contrastAttackTau,
+                    releaseTau: WaveDynamicsMap.contrastReleaseTau
+                )
+                slow = stepped
+                oldContrast = level + WaveDynamicsMap.contrastGain * (level - stepped)
+            } else {
+                slow = level
+                oldContrast = level
+            }
+            XCTAssertGreaterThanOrEqual(
+                level, (slow ?? level) - 1e-12, "bin \(index) at \(level) dBFS is below the follower"
+            )
+            if let previous = previousOld {
+                XCTAssertGreaterThanOrEqual(
+                    oldContrast, previous - limit, "bin \(index) falls faster than the limit"
+                )
+            }
+            previousOld = oldContrast
+            XCTAssertEqual(
+                shares[index], ownerShare(oldContrast), accuracy: 1e-12,
+                "bin \(index) at \(level) dBFS"
+            )
+        }
+    }
+
+    /// A second take on the same tracker starts with no carried follower and no
+    /// carried fall limit, however loud or quiet the first take was.
+    func testASecondTakeStartsWithNoCarriedFollowerOrFallLimit() {
+        let speech = Self.ownerSpeech
+        // A loud first take, then a take whose first bar is far below it: a
+        // carried fall limit would hold that bar up at -17 dBFS.
+        var loud = WaveDynamicsTracker()
+        loud.begin(windowBottomDBFS: ownerBottom, learnedSpeechDBFS: speech)
+        _ = trackerShares(levels: [Double](repeating: -10, count: 12), tracker: &loud)
+        loud.begin(windowBottomDBFS: ownerBottom, learnedSpeechDBFS: speech)
+        let afterLoud = trackerShares(levels: [-30, -30, -30], tracker: &loud)
+        XCTAssertEqual(afterLoud[0], ownerShare(-30), accuracy: 1e-12, "the second take's first bar")
+
+        // A quiet first take, then a take whose first bar is far above it: a
+        // carried follower would lift that bar against the old take's level.
+        var quiet = WaveDynamicsTracker()
+        quiet.begin(windowBottomDBFS: ownerBottom, learnedSpeechDBFS: speech)
+        _ = trackerShares(levels: [Double](repeating: -40, count: 12), tracker: &quiet)
+        quiet.begin(windowBottomDBFS: ownerBottom, learnedSpeechDBFS: speech)
+        let afterQuiet = trackerShares(levels: [-20, -20, -20], tracker: &quiet)
+        XCTAssertEqual(afterQuiet[0], ownerShare(-20), accuracy: 1e-12, "the second take's first bar")
     }
 
     // MARK: - The row over the tracker
