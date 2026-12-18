@@ -30,11 +30,28 @@ struct VisualizerFrame: Sendable {
     var highlight: Bool = true
     var glassRingLift: Double = HUDWaveform.Halo.glassRingLift
     var glassRingInkGain: Double = HUDWaveform.Halo.glassRingInkGain
+    /// The Wave row's per-tick series when the frame came from a take with a
+    /// tap behind it, or `nil` for a frame drawn from its history alone.
+    var wave: WaveFrameData? = nil
 
     var shownReveal: Double { min(max(reveal, 0), 1) }
     var effectiveTime: Double { time > 0 ? time : pulse * 4.4 }
     var ringLift: Double { material == .glass ? min(max(glassRingLift, 0), 1) : 0 }
     var ringInkGain: Double { material == .glass ? max(glassRingInkGain, 0) : 1 }
+}
+
+/// The key one Wave bar's cached colour is held under.
+///
+/// The key is the exact share the ramp was given and the material, so a hit
+/// returns the doubles the ramp computed and a different share never collides.
+private struct WaveColourKey: Hashable {
+    let bits: UInt64
+    let glass: Bool
+
+    init(level: Double, material: HUDMaterial) {
+        bits = level.bitPattern
+        glass = material == .glass
+    }
 }
 
 /// Reusable per-layer scratch buffers avoiding heap, CGContext, and vImage allocations on live frames.
@@ -94,6 +111,54 @@ final class VisualizerRenderScratch {
     var stardustCtx: CGContext?
     var stardustWidth = 0
     var stardustHeight = 0
+
+    /// The Wave row's per-bar colours, keyed by the share's exact bit pattern
+    /// and the material.
+    ///
+    /// A bar is redrawn at a new share every frame it grows or scrolls, and a
+    /// mark's share is held from frame to frame, so the same share asks for the
+    /// same tint and specular band over and over. A hit returns the doubles the
+    /// ramp computed. Each map is emptied at the take's first frame and when it
+    /// reaches its limit, so a take never draws on another take's entries.
+    private var waveTintCache: [WaveColourKey: MeterTint] = [:]
+    private var waveSpecularCache: [WaveColourKey: MeterTint] = [:]
+    /// How many shares one of those maps holds before it is emptied.
+    private static let waveColourCacheLimit = 1024
+    /// The meter's sample count of the last frame drawn here, so a count that
+    /// goes back shows a new take started.
+    private var waveCacheWrittenSamples: Int?
+
+    /// Empties the Wave colour maps when a frame belongs to a new take.
+    func beginWaveFrame(writtenSamples: Int?) {
+        guard let writtenSamples else { return }
+        if let previous = waveCacheWrittenSamples, writtenSamples < previous {
+            waveTintCache.removeAll(keepingCapacity: true)
+            waveSpecularCache.removeAll(keepingCapacity: true)
+        }
+        waveCacheWrittenSamples = writtenSamples
+    }
+
+    fileprivate func cachedWaveTint(_ key: WaveColourKey) -> MeterTint? {
+        waveTintCache[key]
+    }
+
+    fileprivate func storeWaveTint(_ tint: MeterTint, for key: WaveColourKey) {
+        if waveTintCache.count >= Self.waveColourCacheLimit {
+            waveTintCache.removeAll(keepingCapacity: true)
+        }
+        waveTintCache[key] = tint
+    }
+
+    fileprivate func cachedWaveSpecular(_ key: WaveColourKey) -> MeterTint? {
+        waveSpecularCache[key]
+    }
+
+    fileprivate func storeWaveSpecular(_ specular: MeterTint, for key: WaveColourKey) {
+        if waveSpecularCache.count >= Self.waveColourCacheLimit {
+            waveSpecularCache.removeAll(keepingCapacity: true)
+        }
+        waveSpecularCache[key] = specular
+    }
 
     func ensureContext(
         _ slot: inout CGContext?,
@@ -199,80 +264,6 @@ enum VisualizerCGRenderer {
     }
 
     // MARK: - 01 Stretch
-
-    @inline(__always)
-    private static func plotCapsuleAdditive(
-        ptr: UnsafeMutablePointer<UInt8>,
-        stride: Int,
-        width: Int,
-        height: Int,
-        cx: Double,
-        cy: Double,
-        wPx: Double,
-        hPx: Double,
-        rPx: Double,
-        r: Double,
-        g: Double,
-        b: Double,
-        alpha: Double
-    ) {
-        guard alpha > 0.002, wPx > 0.05, hPx > 0.05 else { return }
-        let hsx = max(0.0, wPx * 0.5 - rPx)
-        let hsy = max(0.0, hPx * 0.5 - rPx)
-        let outerR = rPx + 0.5
-        let outerRSq = outerR * outerR
-        let fullR = outerR - 1.0
-        let minX = max(0, Int(floor(cx - hsx - outerR)))
-        let maxX = min(width - 1, Int(ceil(cx + hsx + outerR)))
-        let minY = max(0, Int(floor(cy - hsy - outerR)))
-        let maxY = min(height - 1, Int(ceil(cy + hsy + outerR)))
-        guard minX <= maxX, minY <= maxY else { return }
-
-        let aClamped = min(1.0, max(0.0, alpha))
-        let baseR = r * aClamped * 255.0
-        let baseG = g * aClamped * 255.0
-        let baseB = b * aClamped * 255.0
-        let baseA = aClamped * 255.0
-
-        var py = minY - 1
-        while py < maxY {
-            py += 1
-            let dy = max(0.0, abs(Double(py) + 0.5 - cy) - hsy)
-            let dyZero = dy == 0
-            let dySq = dy * dy
-            let rowOffset = py * stride
-            var xDiff = Double(minX) + 0.5 - cx
-            var px = minX - 1
-            while px < maxX {
-                px += 1
-                let dxAbs = xDiff >= 0 ? xDiff : -xDiff
-                xDiff += 1.0
-                let dx = dxAbs > hsx ? dxAbs - hsx : 0.0
-                let cov: Double
-                if dyZero {
-                    guard dx < outerR else { continue }
-                    cov = dx <= fullR ? 1.0 : outerR - dx
-                } else if dx == 0 {
-                    guard dy < outerR else { continue }
-                    cov = dy <= fullR ? 1.0 : outerR - dy
-                } else {
-                    let dSq = dx * dx + dySq
-                    guard dSq < outerRSq else { continue }
-                    let dist = dSq.squareRoot()
-                    cov = dist <= fullR ? 1.0 : outerR - dist
-                }
-                let o = rowOffset + px * 4
-                let nb = Int(ptr[o]) + Int(baseB * cov + 0.5)
-                let ng = Int(ptr[o + 1]) + Int(baseG * cov + 0.5)
-                let nr = Int(ptr[o + 2]) + Int(baseR * cov + 0.5)
-                let na = Int(ptr[o + 3]) + Int(baseA * cov + 0.5)
-                ptr[o] = nb >= 255 ? 255 : UInt8(nb)
-                ptr[o + 1] = ng >= 255 ? 255 : UInt8(ng)
-                ptr[o + 2] = nr >= 255 ? 255 : UInt8(nr)
-                ptr[o + 3] = na >= 255 ? 255 : UInt8(na)
-            }
-        }
-    }
 
     @inline(__always)
     private static func plotCapsuleSourceOverGradient(
@@ -569,6 +560,36 @@ enum VisualizerCGRenderer {
         }
     }
 
+    /// The Wave ink tint of one bar, from the rasterizer's scratch when it
+    /// already holds this exact share.
+    private static func waveTint(
+        level: Double,
+        material: HUDMaterial,
+        scratch: VisualizerRenderScratch?
+    ) -> MeterTint {
+        guard let scratch else { return WaveInk.tint(level: level, material: material) }
+        let key = WaveColourKey(level: level, material: material)
+        if let cached = scratch.cachedWaveTint(key) { return cached }
+        let tint = WaveInk.tint(level: level, material: material)
+        scratch.storeWaveTint(tint, for: key)
+        return tint
+    }
+
+    /// The specular band of one bar, held the way ``waveTint`` holds the
+    /// bar's tint.
+    private static func waveSpecular(
+        level: Double,
+        material: HUDMaterial,
+        scratch: VisualizerRenderScratch?
+    ) -> MeterTint {
+        guard let scratch else { return MeterRamp.specularBand(level: level, material: material) }
+        let key = WaveColourKey(level: level, material: material)
+        if let cached = scratch.cachedWaveSpecular(key) { return cached }
+        let specular = MeterRamp.specularBand(level: level, material: material)
+        scratch.storeWaveSpecular(specular, for: key)
+        return specular
+    }
+
     private static func drawStretch(
         _ frame: VisualizerFrame,
         in ctx: CGContext,
@@ -576,8 +597,9 @@ enum VisualizerCGRenderer {
         scratch: VisualizerRenderScratch?
     ) {
         let Stretch = HUDWaveform.Stretch.self
-        let row = Stretch.bars(
-            history: frame.history,
+        scratch?.beginWaveFrame(writtenSamples: frame.writtenSamples)
+        let row = WaveDynamicsRow.bars(
+            frame.wave ?? WaveDynamicsRow.shares(fromHistory: frame.history),
             phase: frame.phase,
             time: frame.effectiveTime,
             reveal: frame.shownReveal,
@@ -613,31 +635,10 @@ enum VisualizerCGRenderer {
         let cyPx = Double(mid) * scaleD
 
         for bar in row.reversed() {
-            let tint = WaveInk.tint(level: bar.value, material: frame.material)
+            let tint = waveTint(level: bar.value, material: frame.material, scratch: scratch)
             let baseOpacity = tint.opacity
             let barHeight = bar.height * verticalScale
             let cxPx = Double(bar.centre) * scaleD
-
-            if bar.isLive {
-                let glowW = Double(bar.width * Stretch.glowWidthShare) * scaleD
-                let glowH = Double(Stretch.glowHeight(bar.height) * verticalScale) * scaleD
-                let glowR = min(glowW, glowH) * 0.5
-                plotCapsuleAdditive(
-                    ptr: ptr,
-                    stride: stride,
-                    width: width,
-                    height: height,
-                    cx: cxPx,
-                    cy: cyPx,
-                    wPx: glowW,
-                    hPx: glowH,
-                    rPx: glowR,
-                    r: tint.red,
-                    g: tint.green,
-                    b: tint.blue,
-                    alpha: baseOpacity * Stretch.glowInk * bar.value
-                )
-            }
 
             let wPx = Double(bar.width) * scaleD
             let hPx = Double(barHeight) * scaleD
@@ -663,7 +664,7 @@ enum VisualizerCGRenderer {
             if shine > 0 {
                 let straight = barHeight - min(bar.width, barHeight)
                 if straight > 0 {
-                    let specular = MeterRamp.specularBand(level: bar.value, material: frame.material)
+                    let specular = waveSpecular(level: bar.value, material: frame.material, scratch: scratch)
                     let bandW = Double(bar.width * 0.5) * scaleD
                     let bandH = Double(straight) * scaleD
                     let bandR = min(bandW, bandH) * 0.5

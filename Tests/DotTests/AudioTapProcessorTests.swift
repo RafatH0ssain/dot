@@ -40,12 +40,14 @@ final class AudioTapProcessorTests: XCTestCase {
     private func processor(
         at sampleRate: Double,
         store: AudioSampleStore,
-        generation: Int? = nil
+        generation: Int? = nil,
+        formatLog: TapFormatLog = TapFormatLog()
     ) throws -> AudioTapProcessor {
         AudioTapProcessor(
             resampler: try Resampler(inputFormat: try format(sampleRate)),
             store: store,
-            generation: generation ?? store.currentGeneration
+            generation: generation ?? store.currentGeneration,
+            formatLog: formatLog
         )
     }
 
@@ -289,5 +291,58 @@ final class AudioTapProcessorTests: XCTestCase {
 
         XCTAssertEqual(tap.inputFormat.sampleRate, 44_100)
         XCTAssertEqual(tap.inputFormat.channelCount, 1)
+    }
+
+    private func tapLines(at url: URL) throws -> [[String: Any]] {
+        let text = try String(contentsOf: url, encoding: .utf8)
+        return try text.split(separator: "\n").compactMap { line in
+            guard let object = try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+                  object["event"] as? String == "audio.tap" else { return nil }
+            return object
+        }
+    }
+
+    func testATakesTapFormatIsLoggedOnceAcrossItsConvertersAndARebuild() throws {
+        let directory = URL(fileURLWithPath: NSTemporaryDirectory())
+            .appendingPathComponent("dot-audio-tap-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent(Log.fileName)
+        let previous = Log.shared.url
+        XCTAssertTrue(Log.shared.openFile(at: url))
+        defer { if let previous { _ = Log.shared.openFile(at: previous) } }
+
+        // One take: the pending and candidate pair a start builds, then the
+        // pair a rebuild builds, all sharing the take's gate.
+        let store = AudioSampleStore()
+        let takeLog = TapFormatLog()
+        let pending = try processor(at: 44_100, store: store, formatLog: takeLog)
+        let candidate = try processor(at: 48_000, store: store, formatLog: takeLog)
+        try feed(pending, seconds: 1, at: 44_100)
+        try feed(candidate, seconds: 1, at: 48_000)
+
+        let rebuiltPending = try processor(at: 44_100, store: store, formatLog: takeLog)
+        let rebuiltCandidate = try processor(at: 48_000, store: store, formatLog: takeLog)
+        try feed(rebuiltPending, seconds: 1, at: 44_100)
+        try feed(rebuiltCandidate, seconds: 1, at: 48_000)
+
+        Log.shared.flush()
+        let lines = try tapLines(at: url)
+        XCTAssertEqual(lines.count, 1, "the take wrote \(lines.count) audio.tap lines instead of one")
+        // The one line is the first converter's first block.
+        XCTAssertEqual(lines.first?["rate"] as? Double, 44_100)
+        XCTAssertEqual(lines.first?["frames"] as? Int, 44_100)
+
+        // The next take has a gate of its own and logs its own line.
+        let nextTake = try processor(
+            at: 48_000,
+            store: AudioSampleStore(),
+            formatLog: TapFormatLog()
+        )
+        try feed(nextTake, seconds: 1, at: 48_000)
+        Log.shared.flush()
+        let both = try tapLines(at: url)
+        XCTAssertEqual(both.count, 2, "the next take wrote no audio.tap line of its own")
+        XCTAssertEqual(both.last?["rate"] as? Double, 48_000)
     }
 }

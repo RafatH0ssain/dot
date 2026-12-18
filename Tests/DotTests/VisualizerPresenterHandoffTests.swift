@@ -26,6 +26,7 @@ final class VisualizerPresenterHandoffTests: XCTestCase {
         model.speechTop = handoff.speechTop
         model.time = handoff.time
         model.pulse = handoff.pulse
+        model.wave = handoff.wave.frame
         return model.currentVisualizerFrame(
             visualizer: config.visualizer,
             material: config.material,

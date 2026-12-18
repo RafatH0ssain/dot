@@ -1544,17 +1544,25 @@ extension VisualizerRedesignTests {
     /// row the card draws: one picture of one voice.
     func testTheMaterialTileDrawsTheCardsStretchRow() {
         let moment = VisualizerTile.stillTime
-        let row = HUDWaveform.Stretch.bars(
+        let row = WaveDynamicsRow.bars(
             history: VisualizerTile.history(at: moment),
             phase: DictationScript.phase(at: moment),
             time: moment,
             reveal: 1,
             canvas: Self.canvas.width,
-            reduceMotion: false
+            reduceMotion: false,
+            sampleTick: nil
         )
         print("TILE stretch row \(row.count) bars " + row.map { String(format: "%.3f", $0.value) }.joined(separator: " "))
         XCTAssertGreaterThan(row.count, 8, "the tile draws a row of the card's density")
-        XCTAssertEqual(row.filter(\.isLive).count, 1, "the tile draws one live edge, as the card does")
+        XCTAssertEqual(
+            row.first?.window,
+            HUDWaveform.Stretch.closedWindows(HUDWaveform.Stretch.newestSample(
+                at: moment,
+                phase: DictationScript.phase(at: moment)
+            )),
+            "the tile's newest bar does not hold the window that has just closed"
+        )
 
         // A row of real measurements: a tile frozen in the breath before the
         // first syllable would be a picture of silence at the loudest one, and a
@@ -1573,13 +1581,11 @@ extension VisualizerRedesignTests {
             at: moment,
             phase: DictationScript.phase(at: moment)
         ))
-        let settled = row.filter { !$0.isLive }
-        XCTAssertEqual(settled.count, row.count - 1, "the tile draws one live edge and the rest behind it")
-        for (rank, bar) in settled.enumerated() {
+        for (rank, bar) in row.enumerated() {
             XCTAssertEqual(bar.window, closed - rank, "bar \(rank) does not hold window \(closed - rank)")
             guard rank > 0 else { continue }
             XCTAssertEqual(
-                Double(settled[rank - 1].centre - bar.centre),
+                Double(row[rank - 1].centre - bar.centre),
                 Double(HUDWaveform.Stretch.pitch),
                 accuracy: 0.001,
                 "bar \(rank) is not one pitch behind the bar in front of it"
@@ -1916,45 +1922,34 @@ extension VisualizerRedesignTests {
 
     func testStretchAndStardustExpandDynamicRangeBetweenMediumAndLoudSpeech() {
         let stretch = HUDWaveform.Stretch.self
-        let silentBar = stretch.bars(
-            history: [Double](repeating: 0, count: Waveform.historyLength),
-            phase: 0,
-            time: 2.0,
-            reveal: 1,
-            canvas: Self.wideCanvas.width,
-            reduceMotion: true
-        ).first
-        let mediumBar = stretch.bars(
-            history: [Double](repeating: 0.58, count: Waveform.historyLength),
-            phase: 0,
-            time: 2.0,
-            reveal: 1,
-            canvas: Self.wideCanvas.width,
-            reduceMotion: true
-        ).first
-        let loudBar = stretch.bars(
-            history: [Double](repeating: 0.85, count: Waveform.historyLength),
-            phase: 0,
-            time: 2.0,
-            reveal: 1,
-            canvas: Self.wideCanvas.width,
-            reduceMotion: true
-        ).first
-        let fullBar = stretch.bars(
-            history: [Double](repeating: 1.0, count: Waveform.historyLength),
-            phase: 0,
-            time: 2.0,
-            reveal: 1,
-            canvas: Self.wideCanvas.width,
-            reduceMotion: true
-        ).first
+        func bar(_ share: Double) -> HUDWaveform.Stretch.Bar? {
+            WaveDynamicsRow.bars(
+                history: [Double](repeating: share, count: Waveform.historyLength),
+                phase: 0,
+                time: 2.0,
+                reveal: 1,
+                canvas: Self.wideCanvas.width,
+                reduceMotion: true,
+                sampleTick: nil
+            ).first
+        }
+        let silentBar = bar(0)
+        let mediumBar = bar(0.58)
+        let loudBar = bar(0.85)
+        let fullBar = bar(1.0)
 
         XCTAssertEqual(Double(silentBar?.height ?? 0), Double(stretch.minHeight), accuracy: 1e-6)
         XCTAssertEqual(Double(fullBar?.height ?? 0), Double(stretch.maxHeight), accuracy: 1e-6)
         let medHeight = Double(mediumBar?.height ?? 0)
         let loudHeight = Double(loudBar?.height ?? 0)
         XCTAssertGreaterThan(medHeight, Double(stretch.minHeight))
-        XCTAssertGreaterThan(loudHeight / medHeight, 1.8)
+        // The height rule is `1 + 23 s`, linear in the share: 0.58 reads 14.34 pt
+        // and 0.85 reads 20.55 pt, a ratio of 1.43. The dynamic range between a
+        // medium and a loud syllable is made by the contrast map that produces
+        // the share, not by the height curve the row applies to it.
+        XCTAssertEqual(medHeight, 1 + 23 * 0.58, accuracy: 1e-6)
+        XCTAssertEqual(loudHeight, 1 + 23 * 0.85, accuracy: 1e-6)
+        XCTAssertGreaterThan(loudHeight / medHeight, 1.4)
 
         let dust = HUDWaveform.Stardust.self
         func dustOpening(_ level: Double) -> Double {

@@ -675,9 +675,13 @@ final class AnimationFluidityTests: XCTestCase {
         let dust = HUDWaveform.Stardust.self
         let top = VoiceMeter.defaultSpeechTop
 
+        let stretchFloor = HUDWaveform.Stretch.minHeight
+        let stretchTop = HUDWaveform.Stretch.maxHeight - stretchFloor
         for step in 0...50 {
             let level = Double(step) / 50.0
-            let stretchValue = HUDWaveform.Stretch.responseCurve(level)
+            // The row's height rule is `1 + 23 s`: its answer over the share, from
+            // the hairline to the top of the range, is the curve this checks.
+            let stretchValue = Double((HUDWaveform.Stretch.height(level) - stretchFloor) / stretchTop)
             XCTAssertTrue(stretchValue.isFinite)
             XCTAssertGreaterThanOrEqual(stretchValue, 0)
             XCTAssertLessThanOrEqual(stretchValue, 1)
@@ -694,8 +698,8 @@ final class AnimationFluidityTests: XCTestCase {
             previousOpening = opening
         }
 
-        XCTAssertEqual(HUDWaveform.Stretch.responseCurve(0), 0, accuracy: 1e-12)
-        XCTAssertEqual(HUDWaveform.Stretch.responseCurve(1), 1, accuracy: 1e-12)
+        XCTAssertEqual(HUDWaveform.Stretch.height(0), HUDWaveform.Stretch.minHeight, accuracy: 1e-12)
+        XCTAssertEqual(HUDWaveform.Stretch.height(1), HUDWaveform.Stretch.maxHeight, accuracy: 1e-12)
 
         let canvasSize = CGSize(width: 520, height: 44)
         var history = [Double](repeating: 0, count: Waveform.historyLength)
@@ -726,13 +730,14 @@ final class AnimationFluidityTests: XCTestCase {
                 : (0.1 * speechLevel, 0.2 * speechLevel, 0.4 * speechLevel, 0.7 * speechLevel, 0.9 * speechLevel)))
 
             let time = 3.0 + Double(tick) / Waveform.sampleRate
-            let bars = HUDWaveform.Stretch.bars(
+            let bars = WaveDynamicsRow.bars(
                 history: history,
                 phase: 0,
                 time: time,
                 reveal: 1,
                 canvas: canvasSize.width,
-                reduceMotion: false
+                reduceMotion: false,
+                sampleTick: nil
             )
             XCTAssertFalse(bars.isEmpty)
 
@@ -742,7 +747,7 @@ final class AnimationFluidityTests: XCTestCase {
                 XCTAssertTrue(bar.width.isFinite)
                 XCTAssertTrue(bar.height.isFinite)
                 currentHeights[bar.window] = bar.height
-                if let prior = previousBarHeights[bar.window], !bar.isLive {
+                if let prior = previousBarHeights[bar.window] {
                     maxBarJump = max(maxBarJump, abs(bar.height - prior))
                 }
             }
@@ -1337,13 +1342,14 @@ final class AnimationFluidityTests: XCTestCase {
                 spectrum.append(AudioSpectrumFrame(bands: (shape, shape, shape, shape, shape)))
             }
             let level = try XCTUnwrap(history.last)
-            let stretch = HUDWaveform.Stretch.height(HUDWaveform.Stretch.bars(
+            let stretch = HUDWaveform.Stretch.height(WaveDynamicsRow.bars(
                 history: history,
                 phase: 0,
                 time: 4.0,
                 reveal: 1,
                 canvas: 520,
-                reduceMotion: true
+                reduceMotion: true,
+                sampleTick: nil
             ).first?.value ?? level)
             stretchHeights.append(stretch)
 
@@ -1392,8 +1398,10 @@ final class AnimationFluidityTests: XCTestCase {
             XCTAssertGreaterThan(haloKicks[idx], haloKicks[idx - 1])
         }
 
-        // Broad dynamic range: medium voice (-30 / -20 dBFS) stays clearly below saturation.
-        XCTAssertLessThan(stretchHeights[1], 10.0)
+        // The height rule is `1 + 23 s`, drawn straight from the meter's level:
+        // -30 dBFS reads 12.70 pt, well clear of the 24 pt top, and full scale
+        // stays above 20 pt.
+        XCTAssertLessThan(stretchHeights[1], 16.0)
         XCTAssertGreaterThan(stretchHeights[4], 20.0)
         XCTAssertLessThan(filamentHeats[0], HUDWaveform.Filament.coreOnset)
         XCTAssertGreaterThanOrEqual(filamentHeats[1], 0.55, "ordinary speech (-30 dBFS) is still a dull red")
