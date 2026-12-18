@@ -8,7 +8,9 @@ import XCTest
 /// Every window here is a nonactivating panel placed off every display, so it
 /// can take the keyboard without activating the test process or appearing on
 /// screen. The field editor records a paste instead of reading the pasteboard,
-/// and History copies into a list, so no test touches the clipboard.
+/// the panel records a key-binding command nothing answers instead of letting
+/// AppKit play the alert sound, and History copies into a list, so no test
+/// touches the clipboard.
 @MainActor
 final class EditMenuTests: XCTestCase {
     private var savedMenu: NSMenu?
@@ -51,13 +53,23 @@ final class EditMenuTests: XCTestCase {
     /// Command-V pastes into a focused field only once the Edit menu is installed.
     ///
     /// Without the menu the same event reaches nothing, which is the defect: a
-    /// key could be typed into the API key field but not pasted.
+    /// key could be typed into the API key field but not pasted. The panel
+    /// records the command nothing answers, so the test proves the same thing
+    /// without the alert sound that command would otherwise have played.
     func testCommandVReachesTheFocusedFieldOnlyThroughTheEditMenu() throws {
         let (panel, editor) = focusedField()
 
         NSApp.mainMenu = nil
         NSApp.sendEvent(try commandKey("v", in: panel))
         XCTAssertEqual(editor.pastes, 0, "without an Edit menu Command-V should reach nothing")
+        // With no menu item for the key, AppKit's key binding turns Command-V
+        // into its no-op command, which falls to the panel and would answer
+        // with the alert sound; the panel records it instead.
+        XCTAssertEqual(
+            panel.unhandledCommands,
+            [NSSelectorFromString("noop:")],
+            "Command-V should reach the panel as a command nothing answers"
+        )
 
         NSApp.mainMenu = EditMenu.makeMainMenu()
         NSApp.sendEvent(try commandKey("v", in: panel))
@@ -165,8 +177,8 @@ final class EditMenuTests: XCTestCase {
         settle(host)
         XCTAssertEqual(textView.string, reset)
 
-        NSApp.sendEvent(try commandKey("z", in: panel))
-        XCTAssertEqual(textView.string, reset, "Command-Z replayed earlier edits into the replaced prompt")
+        try assertUndoIsUnavailable(in: panel)
+        XCTAssertEqual(textView.string, reset, "the earlier edits came back after the prompt was replaced")
         XCTAssertEqual(saved.text, reset)
     }
 
@@ -205,9 +217,9 @@ final class EditMenuTests: XCTestCase {
         XCTAssertFalse(secondView === firstView, "the editor was kept, so the test proves nothing")
         XCTAssertTrue(panel.makeFirstResponder(secondView))
         XCTAssertEqual(panel.undoManager?.canUndo, false, "the replaced editor left its typing to undo")
-        NSApp.sendEvent(try commandKey("z", in: panel))
+        try assertUndoIsUnavailable(in: panel)
 
-        XCTAssertEqual(first.text, "The first style's prompt edited", "Command-Z undid typing in the replaced editor")
+        XCTAssertEqual(first.text, "The first style's prompt edited", "the typing of the replaced editor came back")
         XCTAssertEqual(second.text, "The second style's prompt")
         XCTAssertEqual(secondView.string, "The second style's prompt")
     }
@@ -253,8 +265,8 @@ final class EditMenuTests: XCTestCase {
         type(" Edited.", into: textView)
         host.rootView = island(systemInk: true)
         settle(host)
-        NSApp.sendEvent(try commandKey("z", in: panel))
-        XCTAssertEqual(textView.string, "The first version. Edited.", "Command-Z undid typing made in the old ink")
+        try assertUndoIsUnavailable(in: panel)
+        XCTAssertEqual(textView.string, "The first version. Edited.", "the typing made in the old ink came back")
 
         type(" Again.", into: textView)
         let next = "A second version that is longer than the first."
@@ -263,8 +275,8 @@ final class EditMenuTests: XCTestCase {
         settle(host)
         XCTAssertEqual(textView.string, next)
 
-        NSApp.sendEvent(try commandKey("z", in: panel))
-        XCTAssertEqual(textView.string, next, "Command-Z replayed earlier typing into the replaced text")
+        try assertUndoIsUnavailable(in: panel)
+        XCTAssertEqual(textView.string, next, "the earlier typing came back into the replaced text")
     }
 
     /// Types at the end of the text the way a key press inserts it, then lets
@@ -327,6 +339,35 @@ final class EditMenuTests: XCTestCase {
         ))
     }
 
+    /// Asserts the Edit menu's Undo item has nothing to act on in this panel.
+    ///
+    /// Undo has no target, so AppKit validates it against the key panel's
+    /// responder chain when its submenu updates: the panel answers `undo:` and
+    /// reports whether its undo manager can undo. With an empty undo stack the
+    /// item is disabled, and a Command-Z key equivalent that reached the menu
+    /// would answer with the alert sound instead of an action. The test asks
+    /// the menu for that state rather than pressing the key: it proves the
+    /// Undo item validates as disabled and the panel has nothing to undo.
+    private func assertUndoIsUnavailable(
+        in panel: KeyPanel,
+        file: StaticString = #filePath,
+        line: UInt = #line
+    ) throws {
+        XCTAssertTrue(panel.isKeyWindow, "the panel does not have the keyboard", file: file, line: line)
+        let undo = NSApp.mainMenu?.items
+            .compactMap(\.submenu)
+            .flatMap(\.items)
+            .first { $0.action == NSSelectorFromString("undo:") }
+        guard let undo else {
+            XCTFail("the installed main menu has no Undo item", file: file, line: line)
+            return
+        }
+        undo.menu?.update()
+        XCTAssertFalse(undo.isEnabled, "Undo is enabled with nothing to undo", file: file, line: line)
+        let undoManager = try XCTUnwrap(panel.undoManager, "the panel has no undo manager", file: file, line: line)
+        XCTAssertFalse(undoManager.canUndo, "the panel has typing to undo", file: file, line: line)
+    }
+
     private func allViews(in view: NSView) -> [NSView] {
         [view] + view.subviews.flatMap { allViews(in: $0) }
     }
@@ -360,8 +401,13 @@ private final class RecordingFieldEditor: NSTextView {
 /// A nonactivating panel becomes key without activating its app, which is how
 /// the island takes the keyboard for inline edits; a test can therefore give
 /// it the keyboard without taking focus from whatever the person is using.
+///
+/// A key-binding command that reaches the end of the responder chain is
+/// recorded instead of left to AppKit, which answers it with the alert sound.
 private final class KeyPanel: NSPanel {
     private let editor: RecordingFieldEditor?
+    /// The commands the panel was asked for and nothing in the chain answered.
+    private(set) var unhandledCommands: [Selector] = []
 
     init(size: CGSize, editor: RecordingFieldEditor?) {
         self.editor = editor
@@ -383,6 +429,12 @@ private final class KeyPanel: NSPanel {
 
     override func fieldEditor(_ createFlag: Bool, for object: Any?) -> NSText? {
         editor ?? super.fieldEditor(createFlag, for: object)
+    }
+
+    override func doCommand(by selector: Selector) {
+        if !tryToPerform(selector, with: nil) {
+            unhandledCommands.append(selector)
+        }
     }
 }
 
