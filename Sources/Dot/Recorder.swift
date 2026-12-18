@@ -140,6 +140,26 @@ extension AudioSpectrumFrame {
     }
 }
 
+/// Whether a take's tap format has been logged.
+///
+/// A take builds more than one converter: a start stages its first blocks in a
+/// pending converter while the device is read back, and a route change rebuilds
+/// the pair. One instance belongs to the take, so the pending and candidate
+/// converters of a start and the pair a rebuild builds write one `audio.tap`
+/// line between them.
+final class TapFormatLog: @unchecked Sendable {
+    private let claimed = OSAllocatedUnfairLock(initialState: false)
+
+    /// - Returns: `true` for the first converter of the take that asks.
+    func claim() -> Bool {
+        claimed.withLock { done in
+            guard !done else { return false }
+            done = true
+            return true
+        }
+    }
+}
+
 /// Collects the microphone's audio on the real-time thread.
 ///
 /// The class is deliberately free of AppKit: it is called from the audio
@@ -156,6 +176,81 @@ final class AudioTapProcessor: @unchecked Sendable {
         var latestLevel: Double = 0
         var latestSpectrum: AudioSpectrumFrame = .zero
         var failure: String?
+        /// Whether this converter has asked the take's log gate for its line.
+        var tapFormatChecked = false
+        /// The tap's completed 50 ms RMS bins, in a ring guarded by this same
+        /// lock so a reader never pairs the bins of one block with the level of
+        /// the next. The arrays are sized once when the processor is built.
+        var waveIndices: [Int] = []
+        var waveDecibels: [Double] = []
+        var waveEndFrames: [Int] = []
+        var waveFrames: [Int] = []
+        var waveRates: [Double] = []
+        /// Which tap stream the ring holds bins of.
+        var waveStream = 0
+        /// How many bins the stream has completed.
+        var waveCompleted = 0
+        /// How many of them have been published into the ring.
+        var wavePublished = 0
+
+        /// Copies the bins the audio thread completed since the last publish
+        /// into the ring. Called under the lock, on the audio thread.
+        mutating func publishWave(_ accumulator: WaveBinAccumulator) {
+            let completed = accumulator.completedCount
+            let oldest = max(wavePublished, completed - WaveBinAccumulator.capacity)
+            if oldest < completed {
+                for index in oldest..<completed {
+                    let bin = accumulator.bin(at: index)
+                    let slot = index % WaveBinAccumulator.capacity
+                    waveIndices[slot] = bin.index
+                    waveDecibels[slot] = bin.decibels
+                    waveEndFrames[slot] = bin.endFrame
+                    waveFrames[slot] = bin.frames
+                    waveRates[slot] = bin.sampleRate
+                }
+            }
+            waveStream = accumulator.stream
+            waveCompleted = completed
+            wavePublished = max(wavePublished, completed)
+        }
+
+        /// The bins the Wave row's tracker has not paired yet. Called under
+        /// the lock, on the visualizer's thread.
+        ///
+        /// - Parameters:
+        ///   - expectedStream: the tap stream the tracker is pairing from, or
+        ///     `nil` before it has seen one.
+        ///   - expectedIndex: the first bin index the tracker has not paired,
+        ///     or `nil` before it has seen a bin.
+        /// - Returns: the completed bins from that index on, with the stream
+        ///   they belong to, so a tracker can tell a rebuilt tap from the one
+        ///   it has already paired.
+        func takeWaveBins(stream expectedStream: Int?, after expectedIndex: Int?) -> WaveBinReading {
+            let completed = waveCompleted
+            let oldest = max(0, completed - WaveBinAccumulator.capacity)
+            let first: Int
+            if expectedStream == waveStream, let expectedIndex {
+                first = max(expectedIndex, oldest)
+            } else {
+                first = oldest
+            }
+            guard first < completed else {
+                return WaveBinReading(stream: waveStream, bins: [], completedCount: completed)
+            }
+            var bins: [WaveRmsBin] = []
+            bins.reserveCapacity(completed - first)
+            for index in first..<completed {
+                let slot = index % WaveBinAccumulator.capacity
+                bins.append(WaveRmsBin(
+                    index: waveIndices[slot],
+                    decibels: waveDecibels[slot],
+                    endFrame: waveEndFrames[slot],
+                    frames: waveFrames[slot],
+                    sampleRate: waveRates[slot]
+                ))
+            }
+            return WaveBinReading(stream: waveStream, bins: bins, completedCount: completed)
+        }
     }
 
     private struct StreamState {
@@ -163,7 +258,9 @@ final class AudioTapProcessor: @unchecked Sendable {
         var monoScratch: [Float] = []
     }
 
-    private let lock = OSAllocatedUnfairLock(initialState: MetricsState())
+    private let lock: OSAllocatedUnfairLock<MetricsState>
+    /// The audio-thread accumulator of the Wave row's 50 ms RMS bins.
+    private let waveAccumulator: WaveBinAccumulator
     /// Serialises one converter stream.
     ///
     /// A buffer conversion and the flush that ends the stream never run at the
@@ -176,11 +273,30 @@ final class AudioTapProcessor: @unchecked Sendable {
     private let store: AudioSampleStore
     /// The generation of the store this processor is allowed to append with.
     private let generation: Int
+    /// The take's gate for the one `audio.tap` line.
+    private let formatLog: TapFormatLog
 
-    init(resampler: Resampler, store: AudioSampleStore, generation: Int) {
+    init(
+        resampler: Resampler,
+        store: AudioSampleStore,
+        generation: Int,
+        formatLog: TapFormatLog
+    ) {
         self.resampler = resampler
         self.store = store
         self.generation = generation
+        self.formatLog = formatLog
+        let accumulator = WaveBinAccumulator(sampleRate: resampler.inputFormat.sampleRate)
+        waveAccumulator = accumulator
+        var initial = MetricsState()
+        let capacity = WaveBinAccumulator.capacity
+        initial.waveIndices = [Int](repeating: 0, count: capacity)
+        initial.waveDecibels = [Double](repeating: 0, count: capacity)
+        initial.waveEndFrames = [Int](repeating: 0, count: capacity)
+        initial.waveFrames = [Int](repeating: 0, count: capacity)
+        initial.waveRates = [Double](repeating: 0, count: capacity)
+        initial.waveStream = accumulator.stream
+        lock = OSAllocatedUnfairLock(initialState: initial)
     }
 
     /// The format the converter expects.
@@ -191,10 +307,34 @@ final class AudioTapProcessor: @unchecked Sendable {
         streamLock.withLockUnchecked { state in
             Resampler.copyMonoSamples(from: buffer, into: &state.monoScratch)
             let sampleRate = buffer.format.sampleRate
-            let measure = AudioSpectrumFrame.measure(mono: state.monoScratch, sampleRate: sampleRate)
-            lock.withLock { metrics in
+            let measure = AudioSpectrumFrame.measureAndBins(
+                mono: state.monoScratch,
+                sampleRate: sampleRate,
+                accumulator: waveAccumulator
+            )
+            let deliveredFrames = Int(buffer.frameLength)
+            let firstBlock: (rate: Double, frames: Int)? = lock.withLock { metrics in
                 metrics.latestLevel = measure.level
                 metrics.latestSpectrum = measure.frame
+                // The first block of a converter says how the system really
+                // sized its tap: the requested 1024 frames is a hint and the
+                // microphone decides. The take logs one line across its
+                // converters, so the claim goes through the take's gate.
+                var first: (rate: Double, frames: Int)?
+                if !metrics.tapFormatChecked {
+                    metrics.tapFormatChecked = true
+                    if formatLog.claim() {
+                        first = (sampleRate, deliveredFrames)
+                    }
+                }
+                metrics.publishWave(waveAccumulator)
+                return first
+            }
+            if let firstBlock {
+                Log.shared.info("audio.tap", [
+                    "rate": .double(firstBlock.rate),
+                    "frames": .int(firstBlock.frames)
+                ])
             }
 
             // A buffer that arrives after the stream was flushed belongs to a
@@ -279,6 +419,12 @@ final class AudioTapProcessor: @unchecked Sendable {
     /// The error the converter ran into, if any.
     var error: String? {
         lock.withLock { $0.failure }
+    }
+
+    /// The tap's completed 50 ms RMS bins the Wave row's tracker has not
+    /// paired yet, from the stream and index it asks after.
+    func takeWaveBins(stream: Int?, after index: Int?) -> WaveBinReading {
+        lock.withLock { $0.takeWaveBins(stream: stream, after: index) }
     }
 }
 
@@ -605,6 +751,15 @@ final class CapturePublication: @unchecked Sendable {
         return processor?.latest ?? (0, .zero)
     }
 
+    /// The tap's completed 50 ms RMS bins the Wave row's tracker has not
+    /// paired yet, from the stream and index it asks after.
+    func takeWaveBins(stream: Int?, after index: Int?) -> WaveBinReading {
+        lock.lock()
+        let processor = self.processor
+        lock.unlock()
+        return processor?.takeWaveBins(stream: stream, after: index) ?? .empty
+    }
+
     /// The take's sample store, or `nil` when no take is running.
     var currentStore: AudioSampleStore? {
         lock.lock()
@@ -677,6 +832,11 @@ final class CaptureSession: @unchecked Sendable {
     private let publication: CapturePublication
     private var engine: CaptureEngine?
     private var processor: AudioTapProcessor?
+    /// The current take's gate for its one `audio.tap` line.
+    ///
+    /// A new take gets a new gate in `open`, so a take logs its tap once
+    /// across the pending and candidate converters and across a rebuild.
+    private var tapFormatLog = TapFormatLog()
     private var store: AudioSampleStore?
     private var gate: FrameGate?
     private var admission: Admission?
@@ -824,6 +984,7 @@ final class CaptureSession: @unchecked Sendable {
 
         let store = AudioSampleStore()
         self.store = store
+        tapFormatLog = TapFormatLog()
         let candidate: AudioTapProcessor
         let pending: AudioTapProcessor
         let pendingStore: AudioSampleStore
@@ -831,7 +992,8 @@ final class CaptureSession: @unchecked Sendable {
             candidate = AudioTapProcessor(
                 resampler: try Resampler(inputFormat: format),
                 store: store,
-                generation: store.currentGeneration
+                generation: store.currentGeneration,
+                formatLog: tapFormatLog
             )
             // Every start stages what its engine emits before the identity is
             // known. The take's own store is what the start's span decision
@@ -841,7 +1003,8 @@ final class CaptureSession: @unchecked Sendable {
             pending = AudioTapProcessor(
                 resampler: try Resampler(inputFormat: format),
                 store: candidateStore,
-                generation: candidateStore.currentGeneration
+                generation: candidateStore.currentGeneration,
+                formatLog: tapFormatLog
             )
             pendingStore = candidateStore
         } catch {
@@ -1156,7 +1319,8 @@ final class CaptureSession: @unchecked Sendable {
         let candidate = AudioTapProcessor(
             resampler: try Resampler(inputFormat: format),
             store: store,
-            generation: generation
+            generation: generation,
+            formatLog: tapFormatLog
         )
         // The tap can deliver while the engine starts. The candidate store
         // holds those frames until the identity is verified, and a rejected or
@@ -1165,7 +1329,8 @@ final class CaptureSession: @unchecked Sendable {
         let pending = AudioTapProcessor(
             resampler: try Resampler(inputFormat: format),
             store: candidateStore,
-            generation: candidateStore.currentGeneration
+            generation: candidateStore.currentGeneration,
+            formatLog: tapFormatLog
         )
         // A fresh tap gets a gate of its own. The retired callback keeps the
         // gate it was installed with, and that gate stays suspended, so a
@@ -1927,10 +2092,15 @@ final class Recorder {
     /// take's publication, under its lock, without the main thread.
     nonisolated var visualizerReader: VisualizerAudioReader {
         let publication = publication
-        return VisualizerAudioReader {
-            let latest = publication.latest
-            return VisualizerAudioReading(level: latest.level, spectrum: latest.spectrum)
-        }
+        return VisualizerAudioReader(
+            read: {
+                let latest = publication.latest
+                return VisualizerAudioReading(level: latest.level, spectrum: latest.spectrum)
+            },
+            waveBins: { stream, index in
+                publication.takeWaveBins(stream: stream, after: index)
+            }
+        )
     }
 
     /// Starts recording.

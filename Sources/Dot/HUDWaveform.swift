@@ -308,37 +308,6 @@ struct HUDWaveform: View {
         /// is still one moment of the take.
         static let windowTicks = 3
 
-        /// How many samples the edge's spring is integrated over.
-        static let springTicks = 24
-
-        /// The natural frequency of the edge's spring, in hertz.
-        static let springFrequency: Double = 6.0
-
-        /// The damping ratio of the edge's spring.
-        ///
-        /// A ratio of zero rings for ever and a ratio of one never swings past its
-        /// target; `0.62` overshoots by about eight per cent, which is a bar that
-        /// grows a little past its syllable and settles back inside it.
-        static let springDamping: Double = 0.62
-
-        /// How many sub-steps of the spring one sample is integrated in.
-        ///
-        /// A semi-implicit Euler step of a six hertz spring at one step per sample
-        /// turns the spring's phase by `0.63` radians, and at that size the rule's
-        /// own numerical damping is worth about a third of a damping ratio: the
-        /// overshoot the spring exists for is swallowed and a step input peaks at
-        /// one per cent instead of eight. Twelve sub-steps keep the rule and bring
-        /// the peak of a step input to within half a per cent of the analytic
-        /// answer.
-        static let springSubSteps = 12
-
-        /// The highest a sprung bar is drawn, as a multiple of its own level.
-        ///
-        /// The overshoot of the edge is what gives a syllable its swing, and it is
-        /// the only part of the row that can stand above the height its level asks
-        /// for.
-        static let springCeiling: Double = 1.06
-
         /// How many bars a still row's hold remembers.
         static let stillHold = 12
 
@@ -379,18 +348,6 @@ struct HUDWaveform: View {
         /// The height of a bar at the top of its range, in points.
         static let maxHeight: CGFloat = 24.0
 
-        /// Power-curve exponent restoring visual dynamic range across quiet, medium,
-        /// and loud speech above `LevelScale.perceptual`'s upward knee.
-        static let responseExponent: Double = 1.70
-
-        /// Convex power curve counteracting `LevelScale.perceptual`'s upward knee
-        /// so quiet, medium, and loud speech sweep the full height range without
-        /// early top-shoulder saturation.
-        static func responseCurve(_ level: Double) -> Double {
-            let clamped = min(1, max(0, level))
-            return pow(clamped, responseExponent)
-        }
-
         // MARK: The age
 
         /// Where a bar's ink starts to arrive, as a share of the canvas's width.
@@ -410,27 +367,6 @@ struct HUDWaveform: View {
         /// The share of its ink a bar keeps at its own two tips.
         static let tipInk: Double = 0.85
 
-        // MARK: The live edge
-
-        /// The width of the live edge's glow, as a multiple of the bar's own.
-        static let glowWidthShare: CGFloat = 1.8
-
-        /// The height of the live edge's glow, as a multiple of the bar's own.
-        static let glowHeightShare: CGFloat = 1.15
-
-        /// The tallest the live edge's glow is drawn, in points.
-        ///
-        /// The glow is measured from the height of the bar rather than from the
-        /// level, so it is the one part of the row that could leave the canvas: a
-        /// bar at the top of its range is twenty-four points before the spring and
-        /// twenty-five and a third at the very top of its overshoot, and the canvas
-        /// is twenty-six. The glow is held to twenty-five, which leaves half a
-        /// point above and below it at the loudest moment of the loudest take.
-        static let glowHeightLimit: CGFloat = 25.0
-
-        /// The ink of the live edge's glow at the top of its range.
-        static let glowInk: Double = 0.32
-
         // MARK: - The row
 
         /// One bar of the row, as the row draws it.
@@ -441,7 +377,7 @@ struct HUDWaveform: View {
         /// the voice it holds.
         struct Bar: Equatable {
             /// The window of the voice the bar holds, counted on the absolute
-            /// clock. The live edge is the window that has not closed yet.
+            /// clock.
             let window: Int
             /// Where the bar's centre stands, in points from the left edge.
             let centre: CGFloat
@@ -451,10 +387,8 @@ struct HUDWaveform: View {
             let height: CGFloat
             /// The share of its ink the bar carries, faded by its age.
             let ink: Double
-            /// The level the bar is drawn at, after the spring and the reveal.
+            /// The level the bar is drawn at, after the grow and the reveal.
             let value: Double
-            /// Whether the bar is the live edge, the window that is still filling.
-            let isLive: Bool
         }
 
         /// The index of the newest sample of the history, counted from the start of
@@ -507,25 +441,13 @@ struct HUDWaveform: View {
             (Double(arrived(tick)) + min(max(phase, 0), 1)) / Double(windowTicks)
         }
 
-        /// How many ticks back the newest closed window ended at that moment.
-        ///
-        /// The edge of the row three ticks ago was not the window the edge holds
-        /// now: a window closes every three ticks, so the series the spring follows
-        /// steps back a window at a time. The answer is the smallest offset that is
-        /// at least `back` ticks old and on the grid, which is `back` plus the
-        /// distance from `back` up to the next sample the window closes on.
-        static func edgeOffset(back: Int, arrived: Int) -> Int {
-            let shift = (arrived - back % windowTicks) % windowTicks
-            return back + (shift < 0 ? shift + windowTicks : shift)
-        }
-
         /// Where the centre of a bar of this rank stands, in points from the left
         /// edge of the canvas.
         ///
-        /// Rank `0` is the window that has just closed and rank `-1` is the live
-        /// edge, so one rule places both: a bar stands one pitch plus its own
-        /// progress to the left of the bar in front of it, and the live edge
-        /// emerges from the right inset as its window fills.
+        /// Rank `0` is the window that has just closed: a bar stands one pitch
+        /// plus its own progress to the left of the bar in front of it, so the
+        /// row slides a pitch every fifty milliseconds and a window's place is
+        /// the place its own audio holds.
         static func centre(rank: Int, progress: Double, canvas: CGFloat) -> CGFloat {
             (canvas - rightInset) - (CGFloat(rank) + 1 + CGFloat(progress)) * pitch
         }
@@ -555,230 +477,13 @@ struct HUDWaveform: View {
             floorWidthShare + (1 - floorWidthShare) * CGFloat(MeterRamp.smoothstep(fadeStart, fadeEnd, age))
         }
 
-        /// How tall a bar of this level is drawn, in points.
-        static func height(_ level: Double) -> CGFloat {
-            let clamped = min(max(level, 0), springCeiling)
-            let curved = clamped <= 1 ? responseCurve(clamped) : clamped
-            return minHeight + (maxHeight - minHeight) * CGFloat(curved)
-        }
-
-        /// How tall the live edge's glow is drawn, in points.
-        static func glowHeight(_ height: CGFloat) -> CGFloat {
-            min(glowHeightShare * height, glowHeightLimit)
-        }
-
-        /// The level of the window of the voice whose newest sample is `offset`
-        /// ticks back, before the spring and the reveal.
+        /// How tall a bar of this share is drawn, in points.
         ///
-        /// - Parameters:
-        ///   - offset: how many ticks back the window's newest sample is.
-        ///   - history: the envelope, oldest first.
-        ///   - reveal: how much of the shape has arrived, from `0` to `1`.
-        /// - Returns: the window's peak on the scale every take is drawn on, or
-        ///   zero for a window the history no longer holds, which is the answer
-        ///   ``VisualizerBars/sample(history:offsetFromNewest:)`` gives.
-        static func windowLevel(offset: Int, history: [Double], reveal: Double) -> Double {
-            let start = max(0, offset)
-            var peak = 0.0
-            for tap in 0..<windowTicks {
-                peak = max(peak, VisualizerBars.sample(history: history, offsetFromNewest: start + tap))
-            }
-            return normalised(peak, reveal: reveal)
-        }
-
-        /// The level of the window that is still filling, from the samples that
-        /// have arrived in it.
-        ///
-        /// A window that has only just opened has no sample of its own, and a bar
-        /// born at the edge at nothing would drop the newest height of the row once
-        /// every three frames. It therefore holds the newest sample of the take,
-        /// which is the last thing the voice said, until a sample of its own
-        /// arrives.
-        static func liveLevel(history: [Double], reveal: Double, arrived: Int) -> Double {
-            var peak = 0.0
-            for offset in 0..<max(1, arrived) {
-                peak = max(peak, VisualizerBars.sample(history: history, offsetFromNewest: offset))
-            }
-            return normalised(peak, reveal: reveal)
-        }
-
-        /// How far up the row a peak of the envelope stands.
-        ///
-        /// The measure is the meter's own, and the reveal scales the answer so a
-        /// shape that is arriving grows out of the axis rather than appearing at
-        /// the height the last frame left behind.
-        private static func normalised(_ peak: Double, reveal: Double) -> Double {
-            let shown = VisualizerMath.displayEnergy(peak) * min(max(reveal, 0), 1)
-            return min(1, max(0, shown))
-        }
-
-        /// The displacement of a damped spring following a series of levels.
-        ///
-        /// The rule is semi-implicit Euler at the sample rate, sub-stepped so that
-        /// the numerical damping of the rule does not eat the overshoot the spring
-        /// is for. It is a fixed number of steps over a fixed number of samples with
-        /// no state carried between frames, so the same history always gives the
-        /// same answer and a render at a given moment is reproducible.
-        ///
-        /// - Parameter levels: the level the edge held at each tick, oldest first.
-        ///   The first element is where the spring starts from rest, so a series
-        ///   that is flat from its first sample draws the same flat line.
-        /// - Returns: one displacement per element, clamped to `0...springCeiling`.
-        static func spring(_ levels: [Double]) -> [Double] {
-            guard let start = levels.first else { return [] }
-            let omega = 2 * Double.pi * springFrequency
-            let step = 1 / (VisualizerMath.sampleRate * Double(springSubSteps))
-            var displaced = start
-            var velocity = 0.0
-            var answer: [Double] = [min(max(start, 0), springCeiling)]
-            answer.reserveCapacity(levels.count)
-            for target in levels.dropFirst() {
-                for _ in 0..<springSubSteps {
-                    let acceleration = omega * omega * (target - displaced) - 2 * springDamping * omega * velocity
-                    velocity += acceleration * step
-                    displaced += velocity * step
-                }
-                answer.append(min(max(displaced, 0), springCeiling))
-            }
-            return answer
-        }
-
-        /// Where the spring has come to after following a series.
-        static func springValue(_ levels: [Double]) -> Double {
-            spring(levels).last ?? 0
-        }
-
-        /// The bars one frame draws, newest first.
-        ///
-        /// - Parameters:
-        ///   - history: the 60 Hz envelope, oldest first.
-        ///   - phase: where inside the newest sample the frame sits, from `0` to
-        ///     less than `1`.
-        ///   - time: unwrapped elapsed seconds.
-        ///   - reveal: how much of the shape has arrived, from `0` to `1`.
-        ///   - canvas: the width of the canvas, in points.
-        ///   - reduceMotion: whether the row is drawn without its motion.
-        /// - Returns: the bars to draw, newest first, without the bars that have
-        ///   left the canvas.
-        static func bars(
-            history: [Double],
-            phase: Double,
-            time: Double,
-            reveal: Double,
-            canvas: CGFloat,
-            reduceMotion: Bool,
-            sampleTick: Int? = nil
-        ) -> [Bar] {
-            guard canvas > 0, !history.isEmpty else { return [] }
-            if reduceMotion {
-                return stillBars(history: history, reveal: reveal, canvas: canvas)
-            }
-            let tick = sampleTick ?? newestSample(at: time, phase: phase)
-            let filled = arrived(tick)
-            let closed = closedWindows(tick)
-            let scroll = progress(tick: tick, phase: phase)
-
-            // The edge of the row over the last twenty-four ticks, then the same
-            // series with its newest reading replaced by the window that is still
-            // filling: the two share twenty-three of their twenty-four steps, so the
-            // bar being born at the edge starts where the bar that has just closed
-            // stands and moves away from it with the sound.
-            let trail = (0..<springTicks).reversed().map { back in
-                windowLevel(
-                    offset: edgeOffset(back: back, arrived: filled),
-                    history: history,
-                    reveal: reveal
-                )
-            }
-            let closedLevel = springValue(trail)
-            let rawClosed = windowLevel(offset: filled, history: history, reveal: reveal)
-            let settle = MeterRamp.smoothstep(0, 1, scroll)
-            let rankZeroLevel = closedLevel + (rawClosed - closedLevel) * settle
-
-            var liveTrail = trail
-            liveTrail[liveTrail.count - 1] = liveLevel(
-                history: history,
-                reveal: reveal,
-                arrived: filled
-            )
-            let liveEdge = springValue(liveTrail)
-
-            var row: [Bar] = []
-            row.reserveCapacity(Int(canvas / pitch) + 3)
-            let liveCentre = centre(rank: -1, progress: scroll, canvas: canvas)
-            if isVisible(centre: liveCentre) {
-                row.append(bar(closed + 1, at: liveCentre, level: liveEdge, canvas: canvas, isLive: true))
-            }
-            var rank = 0
-            while true {
-                let x = centre(rank: rank, progress: scroll, canvas: canvas)
-                guard isVisible(centre: x) else { break }
-                // Rank 0 smoothly converges from `closedLevel` to `rawClosed` across its
-                // 3-tick window so handing off to rank 1 never pops in height or luminance.
-                let held = rank == 0
-                    ? rankZeroLevel
-                    : windowLevel(
-                        offset: filled + rank * windowTicks,
-                        history: history,
-                        reveal: reveal
-                    )
-                row.append(bar(closed - rank, at: x, level: held, canvas: canvas, isLive: false))
-                rank += 1
-            }
-            return row
-        }
-
-        /// A still row: the held voice, at rest on the grid, with no spring.
-        ///
-        /// A row drawn without motion must not depend on the clock, or the shape
-        /// would move on a card that was asked not to. Its bars therefore stand
-        /// where a window stands when it has just closed, and each bar is the
-        /// loudest it has been over the windows to its left, so a still of a
-        /// dictation keeps the peaks of the phrase rather than one frame of them.
-        static func stillBars(history: [Double], reveal: Double, canvas: CGFloat) -> [Bar] {
-            var levels: [Double] = []
-            while isVisible(centre: centre(rank: levels.count, progress: 0, canvas: canvas)) {
-                levels.append(windowLevel(
-                    offset: levels.count * windowTicks,
-                    history: history,
-                    reveal: reveal
-                ))
-            }
-            let held = VisualizerMath.peakHold(levels, ticks: stillHold)
-            return levels.indices.map { rank in
-                bar(
-                    rank,
-                    at: centre(rank: rank, progress: 0, canvas: canvas),
-                    level: held[rank],
-                    canvas: canvas,
-                    isLive: false
-                )
-            }
-        }
-
-        /// One bar of the row at a place, measured against the canvas.
-        ///
-        /// The age of a bar is read from its own centre, so the fade and the
-        /// thinning are one statement about where the bar is rather than two about
-        /// how old it is: a bar that has travelled half the canvas is half way
-        /// through its fade whatever the canvas's width.
-        private static func bar(
-            _ window: Int,
-            at centre: CGFloat,
-            level: Double,
-            canvas: CGFloat,
-            isLive: Bool
-        ) -> Bar {
-            let crossed = age(centre: centre, canvas: canvas)
-            return Bar(
-                window: window,
-                centre: centre,
-                width: barWidth * widthShare(age: crossed),
-                height: height(level),
-                ink: ink(age: crossed),
-                value: level,
-                isLive: isLive
-            )
+        /// The share is the whole height rule: `1 + 23 s`, from the hairline
+        /// at silence to the top of the row at the map's soft top.
+        static func height(_ share: Double) -> CGFloat {
+            let clamped = min(max(share, 0), 1)
+            return minHeight + (maxHeight - minHeight) * CGFloat(clamped)
         }
     }
 
@@ -792,7 +497,7 @@ struct HUDWaveform: View {
     }
 
     private func drawStretch(context: GraphicsContext, size: CGSize) {
-        let row = Stretch.bars(
+        let row = WaveDynamicsRow.bars(
             history: history,
             phase: phase,
             time: effectiveTime,
@@ -807,35 +512,13 @@ struct HUDWaveform: View {
             ? max(0.5, (size.height - 2) / Stretch.maxHeight)
             : 1
 
-        // Oldest first, so the bar being born at the edge is drawn over the ones it
-        // is born beside.
+        // Oldest first, so the newest mark is drawn over the ones it is born
+        // beside.
         for bar in row.reversed() {
             // The level is already normalised to the take, so the colour is
             // read on the full ramp rather than on the take's ceiling twice.
             let colour = Self.stretchInk(level: bar.value, material: material)
             let barHeight = bar.height * verticalScale
-
-            // The glow is the one part of the row that is light rather than ink: it
-            // is added to the surface under the bar, so the live edge reads as the
-            // lamp at the end of the row instead of as a brighter bar.
-            if bar.isLive {
-                let glowWidth = bar.width * Stretch.glowWidthShare
-                let glowHeight = Stretch.glowHeight(bar.height) * verticalScale
-                var glow = context
-                glow.blendMode = .plusLighter
-                glow.fill(
-                    Path(
-                        roundedRect: CGRect(
-                            x: bar.centre - glowWidth / 2,
-                            y: mid - glowHeight / 2,
-                            width: glowWidth,
-                            height: glowHeight
-                        ),
-                        cornerRadius: min(glowWidth, glowHeight) / 2
-                    ),
-                    with: .color(colour.opacity(Stretch.glowInk * bar.value))
-                )
-            }
 
             let rect = CGRect(
                 x: bar.centre - bar.width / 2,

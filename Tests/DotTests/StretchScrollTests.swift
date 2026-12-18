@@ -7,13 +7,13 @@ import XCTest
 
 /// The scrolling row of the Stretch visualizer.
 ///
-/// The row is a value, `HUDWaveform.Stretch.bars`, so every rule of it can be
+/// The row is a value, `WaveDynamicsRow.bars`, so every rule of it can be
 /// measured without a screen: its speed, its continuity across a window
 /// boundary, the way one loud moment enters at the right edge and travels left,
-/// the spring of that edge, its fade, and the still row a person who asked for
-/// no motion is given. The last three tests check the picture itself: the reach
-/// of the glow inside the canvas, the dashes of a silent row, and a pair of
-/// reduced-motion renders that must be the same bytes.
+/// the grow of a mark, its fade, and the still row a person who asked for no
+/// motion is given. The last three tests check the picture itself: that the
+/// loudest row stays inside the canvas, the dashes of a silent row, and a pair
+/// of reduced-motion renders that must be the same bytes.
 ///
 /// No window is ever put on a display: each view is hosted in an
 /// ``OffscreenWindow`` at `-20000` and captured with `cacheDisplay`, exactly as
@@ -41,13 +41,14 @@ final class StretchScrollTests: XCTestCase {
         canvas: CGFloat = StretchScrollTests.canvas.width,
         reduceMotion: Bool = false
     ) -> [HUDWaveform.Stretch.Bar] {
-        HUDWaveform.Stretch.bars(
+        WaveDynamicsRow.bars(
             history: history,
             phase: phase,
             time: time,
             reveal: 1,
             canvas: canvas,
-            reduceMotion: reduceMotion
+            reduceMotion: reduceMotion,
+            sampleTick: nil
         )
     }
 
@@ -200,21 +201,40 @@ final class StretchScrollTests: XCTestCase {
 
     /// One loud window enters at the right edge and then travels left, one and a
     /// fifth points a tick, for thirty ticks.
+    ///
+    /// A bar is drawn only once its own three ticks have arrived, so the newest
+    /// bar of a frame is always the window that has just closed, at rank zero;
+    /// there is no bar for the window that is still filling.
     func testS3TheNewestWindowIsBornAtTheEdgeAndTravelsLeft() {
-        // Tick 62 is the third tick of its window, so the three loud samples are
-        // still in the window that is filling.
-        let before = row(Self.impulse(loud: 2), time: 62.0 / Waveform.sampleRate)
-        guard let live = before.first else {
+        // Tick 62 is two ticks into the window that is still filling, so the
+        // newest closed window is 20, holding ticks 58 to 60. Five loud samples
+        // cover ticks 58 to 62, so the newest bar of the row is loud.
+        let before = row(Self.impulse(loud: 5), time: 62.0 / Waveform.sampleRate)
+        guard let newestBar = before.first else {
             return XCTFail("the row drew nothing")
         }
-        XCTAssertTrue(live.isLive, "the newest bar of the row is the live edge")
         XCTAssertEqual(
-            live.value,
+            newestBar.window,
+            HUDWaveform.Stretch.closedWindows(62),
+            "the newest bar is not the window that has just closed"
+        )
+        XCTAssertEqual(
+            newestBar.centre,
+            HUDWaveform.Stretch.centre(
+                rank: 0,
+                progress: HUDWaveform.Stretch.progress(tick: 62, phase: 0),
+                canvas: Self.canvas.width
+            ),
+            accuracy: 1e-9,
+            "the newest bar does not stand at rank zero"
+        )
+        XCTAssertEqual(
+            newestBar.value,
             before.map(\.value).max() ?? 0,
             accuracy: 1e-12,
             "the loud moment is not at the edge"
         )
-        XCTAssertGreaterThan(live.value, 0, "a live edge holding a loud sample is not at nothing")
+        XCTAssertGreaterThan(newestBar.value, 0, "a newest bar holding a loud sample is not at nothing")
 
         // The next tick closes the window, and the bar that holds it starts its
         // walk to the left.
@@ -226,15 +246,15 @@ final class StretchScrollTests: XCTestCase {
             let history = Self.impulse(loud: 3 + tick - closed)
             let row = row(history, time: Double(tick) / Waveform.sampleRate)
             let newest = HUDWaveform.Stretch.closedWindows(tick)
-            guard let bar = row.first(where: { $0.window == 21 && !$0.isLive }) else {
+            guard let bar = row.first(where: { $0.window == 21 }) else {
                 return XCTFail("the loud window left the canvas at tick \(tick)")
             }
             if bar.window < newest {
                 // A window that has been closed for longer than one frame is drawn
-                // at its own level; only the newest bar and the live edge carry the
-                // spring, and it is the spring that swings past the top.
+                // at its own level: the row has no spring and no live edge, so the
+                // height a bar is born at is the height it keeps.
                 XCTAssertEqual(bar.value, 1, accuracy: 1e-9, "the loud window is drawn at its own level")
-                let behind = row.filter { !$0.isLive && $0.window != newest }
+                let behind = row.filter { $0.window != newest }
                 XCTAssertEqual(
                     behind.map(\.value).max() ?? 0,
                     bar.value,
@@ -261,32 +281,38 @@ final class StretchScrollTests: XCTestCase {
         )
     }
 
-    // MARK: - S4 The spring
+    // MARK: - S4 The grow
 
-    /// The spring of the newest edge answers a step the way the design says: it
-    /// peaks about eight per cent over its target within a seventh of a second,
-    /// and it has settled by half a second.
-    func testS4TheEdgeSpringOvershootsWithinItsCeiling() {
-        let target = 0.8
-        let trail = HUDWaveform.Stretch.spring([0] + [Double](repeating: target, count: 60))
-        guard let peak = trail.max(), let at = trail.firstIndex(of: peak) else {
-            return XCTFail("the spring answered nothing")
+    /// A bar grows from the hairline to its height over ninety milliseconds,
+    /// without overshoot, and is at its height by the end.
+    func testS4TheGrowOvershootsNothingAndSettlesInNinetyMilliseconds() {
+        XCTAssertEqual(WaveDynamicsRow.grow(age: 0), 0, accuracy: 1e-12, "a bar at its birth is not the hairline")
+        XCTAssertEqual(WaveDynamicsRow.grow(age: -0.01), 0, accuracy: 1e-12, "a bar before its birth is not the hairline")
+        XCTAssertEqual(
+            WaveDynamicsRow.grow(age: WaveDynamicsRow.growSeconds),
+            1,
+            accuracy: 1e-12,
+            "the grow has not reached its height at 90 ms"
+        )
+        XCTAssertEqual(WaveDynamicsRow.grow(age: 0.5), 1, accuracy: 1e-12, "a grown bar changed after 90 ms")
+
+        var previous = 0.0
+        var peak = 0.0
+        var peakTime = 0.0
+        for step in 1...540 {
+            let age = Double(step) / 6000
+            let value = WaveDynamicsRow.grow(age: age)
+            XCTAssertGreaterThanOrEqual(value, previous, "the grow dipped at \(age) s: \(value) after \(previous)")
+            XCTAssertLessThanOrEqual(value, 1, "the grow overshot one at \(age) s: \(value)")
+            if value > peak {
+                peak = value
+                peakTime = age
+            }
+            previous = value
         }
-        let peakTime = Double(at) / Waveform.sampleRate
-        print(String(
-            format: "STRETCH spring peak %.4f at %.3f s, %.2f %% over the step",
-            peak,
-            peakTime,
-            (peak / target - 1) * 100
-        ))
-        XCTAssertGreaterThan(peak, 0.84, "the spring peaked at \(peak): it does not overshoot")
-        XCTAssertLessThan(peak, 0.88, "the spring peaked at \(peak): it overshoots too far")
-        XCTAssertLessThanOrEqual(peakTime, 0.15, "the spring peaked at \(peakTime) s")
-        // Half a second after the step, at tick thirty-one, every reading is
-        // inside two per cent of the target.
-        for value in trail[31...] {
-            XCTAssertEqual(value, target, accuracy: 0.02 * target, "the spring had not settled at \(value)")
-        }
+        print(String(format: "WAVE grow peak %.4f at %.4f s, %.2f %% over the step", peak, peakTime, (peak - 1) * 100))
+        XCTAssertEqual(peak, 1, accuracy: 1e-12, "the grow peaked at \(peak): it overshoots or stops short")
+        XCTAssertEqual(peakTime, WaveDynamicsRow.growSeconds, accuracy: 1e-12, "the grow peaked at \(peakTime) s, not at 90 ms")
     }
 
     // MARK: - S5 Silence
@@ -368,23 +394,14 @@ final class StretchScrollTests: XCTestCase {
         XCTAssertLessThan(oldest.ink, newest.ink, "the row does not fade")
     }
 
-    // MARK: - S7 The glow
+    // MARK: - S7 The canvas
 
-    /// The glow of the live edge is held inside the canvas: the loudest moment
-    /// leaves the outermost half point of the row untouched.
-    func testS7TheLiveGlowFitsTheCanvas() throws {
-        let stretch = HUDWaveform.Stretch.self
-        XCTAssertEqual(Double(stretch.glowHeight(24)), 25, accuracy: 1e-9, "a full bar's glow is held at 25 pt")
-        XCTAssertEqual(Double(stretch.glowHeight(10)), 11.5, accuracy: 1e-9, "a quiet glow is 1.15 of its bar")
-        XCTAssertEqual(
-            Double(stretch.glowHeight(stretch.maxHeight * CGFloat(stretch.springCeiling))),
-            25,
-            accuracy: 1e-9,
-            "the glow of an overshooting bar is held at 25 pt"
-        )
-
+    /// The loudest row fits inside its canvas: every bar at the top of its
+    /// range is drawn twenty-four points tall in a twenty-six point canvas, and
+    /// the outermost half point is left untouched.
+    func testS7TheLoudRowFitsTheCanvas() throws {
         // A loudest moment of a loudest take: level and ceiling at one, so every
-        // bar is drawn at the top of its range and the glow is at its tallest.
+        // bar is drawn at the top of its range.
         let history = [Double](repeating: 1, count: Waveform.historyLength)
         let bitmap = try rasterise(plain(history, time: 4.0, phase: 0.3, ceiling: 0.85), size: Self.canvas)
         XCTAssertGreaterThan(litPixels(bitmap), 0, "the loud row drew nothing")
@@ -399,6 +416,12 @@ final class StretchScrollTests: XCTestCase {
         }
         // The row is loud, not merely absent: its ink reaches most of the canvas.
         XCTAssertGreaterThanOrEqual(halfExtent(bitmap), Double(Self.canvas.height) / 2 - 1.5)
+        XCTAssertEqual(
+            HUDWaveform.Stretch.height(1),
+            HUDWaveform.Stretch.maxHeight,
+            accuracy: 1e-12,
+            "a bar at the top of its range is not at maxHeight"
+        )
     }
 
     // MARK: - S8 Reduced motion
@@ -422,13 +445,18 @@ final class StretchScrollTests: XCTestCase {
         XCTAssertEqual(firstHash, secondHash, "the reduced-motion row moved between two clocks")
         XCTAssertEqual(first, second)
 
-        // And the still row is a picture: the held voice, on the grid, with no
-        // live edge to travel.
+        // And the still row is a picture: the held voice, on the closed-window
+        // grid, with no bar off the grid and no bar for a window still filling.
         let row = row(snapshot.history, time: 1.0, reduceMotion: true)
         XCTAssertGreaterThan(row.count, 8, "the still row is too short to measure")
-        XCTAssertFalse(row.contains { $0.isLive }, "a still row draws a live edge")
         for (rank, bar) in row.enumerated() {
             XCTAssertEqual(bar.window, rank, "a still row is numbered from its newest bar")
+            XCTAssertEqual(
+                bar.centre,
+                HUDWaveform.Stretch.centre(rank: rank, progress: 0, canvas: Self.canvas.width),
+                accuracy: 1e-9,
+                "a still bar stands off the closed-window grid"
+            )
         }
         XCTAssertGreaterThan(row.map(\.value).max() ?? 0, 0.2, "a still of a voice is a row of nothing")
     }
@@ -912,7 +940,7 @@ final class StretchScrollTests: XCTestCase {
     ///
     /// Built from the two drawn frames rather than from a rectangle: a pixel
     /// belongs to the mask when the loudest frame differs from the silent one
-    /// there, which is true of the bars and their glow and false of the label,
+    /// there, which is true of the bars and false of the label,
     /// the clock, the card's edge and the material, because those are drawn
     /// identically in both.
     func waveformMask(
@@ -1119,7 +1147,7 @@ final class StretchScrollTests: XCTestCase {
         let history = Self.impulse(loud: 6)
         let before = row(history, time: 62.999 / Waveform.sampleRate, phase: 0.999)
         let after = row(history, time: 63.0 / Waveform.sampleRate, phase: 0)
-        guard let rankZeroBefore = before.first(where: { !$0.isLive }),
+        guard let rankZeroBefore = before.first,
               let rankOneAfter = after.first(where: { $0.window == rankZeroBefore.window })
         else {
             return XCTFail("expected matching window across handoff")
@@ -1146,7 +1174,7 @@ final class StretchScrollTests: XCTestCase {
         let history = meter.orderedHistory
         XCTAssertEqual(history.count, Waveform.historyLength)
 
-        let compact = HUDWaveform.Stretch.bars(
+        let compact = WaveDynamicsRow.bars(
             history: history,
             phase: meter.phase,
             time: totalSeconds,
@@ -1155,7 +1183,7 @@ final class StretchScrollTests: XCTestCase {
             reduceMotion: false,
             sampleTick: meter.writtenSamples - 1
         )
-        let expanded = HUDWaveform.Stretch.bars(
+        let expanded = WaveDynamicsRow.bars(
             history: history,
             phase: meter.phase,
             time: totalSeconds,
