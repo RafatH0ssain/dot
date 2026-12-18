@@ -112,8 +112,8 @@ final class SettingsWordsTests: XCTestCase {
 
     private func sendClick(_ mounted: Mounted, at viewPoint: CGPoint) throws {
         let windowPoint = mounted.hosting.convert(viewPoint, to: nil)
-        for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
-            let event = try XCTUnwrap(NSEvent.mouseEvent(
+        func mouseEvent(_ type: NSEvent.EventType) throws -> NSEvent {
+            try XCTUnwrap(NSEvent.mouseEvent(
                 with: type,
                 location: windowPoint,
                 modifierFlags: [],
@@ -124,7 +124,22 @@ final class SettingsWordsTests: XCTestCase {
                 clickCount: 1,
                 pressure: type == .leftMouseDown ? 1 : 0
             ))
-            mounted.window.sendEvent(event)
+        }
+        let down = try mouseEvent(.leftMouseDown)
+        let up = try mouseEvent(.leftMouseUp)
+        // A text field's mouseDown runs a tracking loop that takes the mouse-up
+        // from the event queue, while a control that does not track leaves it
+        // queued, so the helper queues the up first and delivers it itself when
+        // nobody took it.
+        NSApplication.shared.postEvent(up, atStart: false)
+        mounted.window.sendEvent(down)
+        if let queued = NSApplication.shared.nextEvent(
+            matching: .leftMouseUp,
+            until: .distantPast,
+            inMode: .default,
+            dequeue: true
+        ) {
+            mounted.window.sendEvent(queued)
         }
         pump(0.15)
     }
