@@ -177,8 +177,8 @@ final class EditMenuTests: XCTestCase {
         settle(host)
         XCTAssertEqual(textView.string, reset)
 
-        assertUndoIsUnavailable(in: panel)
-        XCTAssertEqual(textView.string, reset, "Command-Z replayed earlier edits into the replaced prompt")
+        try assertUndoIsUnavailable(in: panel)
+        XCTAssertEqual(textView.string, reset, "the earlier edits came back after the prompt was replaced")
         XCTAssertEqual(saved.text, reset)
     }
 
@@ -217,9 +217,9 @@ final class EditMenuTests: XCTestCase {
         XCTAssertFalse(secondView === firstView, "the editor was kept, so the test proves nothing")
         XCTAssertTrue(panel.makeFirstResponder(secondView))
         XCTAssertEqual(panel.undoManager?.canUndo, false, "the replaced editor left its typing to undo")
-        assertUndoIsUnavailable(in: panel)
+        try assertUndoIsUnavailable(in: panel)
 
-        XCTAssertEqual(first.text, "The first style's prompt edited", "Command-Z undid typing in the replaced editor")
+        XCTAssertEqual(first.text, "The first style's prompt edited", "the typing of the replaced editor came back")
         XCTAssertEqual(second.text, "The second style's prompt")
         XCTAssertEqual(secondView.string, "The second style's prompt")
     }
@@ -265,8 +265,8 @@ final class EditMenuTests: XCTestCase {
         type(" Edited.", into: textView)
         host.rootView = island(systemInk: true)
         settle(host)
-        assertUndoIsUnavailable(in: panel)
-        XCTAssertEqual(textView.string, "The first version. Edited.", "Command-Z undid typing made in the old ink")
+        try assertUndoIsUnavailable(in: panel)
+        XCTAssertEqual(textView.string, "The first version. Edited.", "the typing made in the old ink came back")
 
         type(" Again.", into: textView)
         let next = "A second version that is longer than the first."
@@ -275,8 +275,8 @@ final class EditMenuTests: XCTestCase {
         settle(host)
         XCTAssertEqual(textView.string, next)
 
-        assertUndoIsUnavailable(in: panel)
-        XCTAssertEqual(textView.string, next, "Command-Z replayed earlier typing into the replaced text")
+        try assertUndoIsUnavailable(in: panel)
+        XCTAssertEqual(textView.string, next, "the earlier typing came back into the replaced text")
     }
 
     /// Types at the end of the text the way a key press inserts it, then lets
@@ -346,13 +346,14 @@ final class EditMenuTests: XCTestCase {
     /// reports whether its undo manager can undo. With an empty undo stack the
     /// item is disabled, and a Command-Z key equivalent that reached the menu
     /// would answer with the alert sound instead of an action. The test asks
-    /// the menu for that state rather than pressing the key, so it proves the
-    /// same thing silently.
+    /// the menu for that state rather than pressing the key: it proves the
+    /// Undo item validates as disabled and the panel has nothing to undo.
     private func assertUndoIsUnavailable(
         in panel: KeyPanel,
         file: StaticString = #filePath,
         line: UInt = #line
-    ) {
+    ) throws {
+        XCTAssertTrue(panel.isKeyWindow, "the panel does not have the keyboard", file: file, line: line)
         let undo = NSApp.mainMenu?.items
             .compactMap(\.submenu)
             .flatMap(\.items)
@@ -363,7 +364,8 @@ final class EditMenuTests: XCTestCase {
         }
         undo.menu?.update()
         XCTAssertFalse(undo.isEnabled, "Undo is enabled with nothing to undo", file: file, line: line)
-        XCTAssertEqual(panel.undoManager?.canUndo, false, "the panel has typing to undo", file: file, line: line)
+        let undoManager = try XCTUnwrap(panel.undoManager, "the panel has no undo manager", file: file, line: line)
+        XCTAssertFalse(undoManager.canUndo, "the panel has typing to undo", file: file, line: line)
     }
 
     private func allViews(in view: NSView) -> [NSView] {
