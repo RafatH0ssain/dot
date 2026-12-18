@@ -54,18 +54,21 @@ final class EditMenuTests: XCTestCase {
     ///
     /// Without the menu the same event reaches nothing, which is the defect: a
     /// key could be typed into the API key field but not pasted. The panel
-    /// records the paste command nothing answers, so the test proves that
-    /// without the alert sound the unanswered command would have played.
+    /// records the command nothing answers, so the test proves the same thing
+    /// without the alert sound that command would otherwise have played.
     func testCommandVReachesTheFocusedFieldOnlyThroughTheEditMenu() throws {
         let (panel, editor) = focusedField()
 
         NSApp.mainMenu = nil
         NSApp.sendEvent(try commandKey("v", in: panel))
         XCTAssertEqual(editor.pastes, 0, "without an Edit menu Command-V should reach nothing")
+        // With no menu item for the key, AppKit's key binding turns Command-V
+        // into its no-op command, which falls to the panel and would answer
+        // with the alert sound; the panel records it instead.
         XCTAssertEqual(
             panel.unhandledCommands,
-            [#selector(NSText.paste(_:))],
-            "Command-V should reach the panel as a paste command nothing answers"
+            [NSSelectorFromString("noop:")],
+            "Command-V should reach the panel as a command nothing answers"
         )
 
         NSApp.mainMenu = EditMenu.makeMainMenu()
@@ -339,10 +342,12 @@ final class EditMenuTests: XCTestCase {
     /// Asserts the Edit menu's Undo item has nothing to act on in this panel.
     ///
     /// Undo has no target, so AppKit validates it against the key panel's
-    /// responder chain. With an empty undo stack the item is disabled, and a
-    /// Command-Z key equivalent that reaches the menu would answer with the
-    /// alert sound instead of an action. The test asks the menu for that state
-    /// rather than pressing the key, so it proves the same thing silently.
+    /// responder chain when its submenu updates: the panel answers `undo:` and
+    /// reports whether its undo manager can undo. With an empty undo stack the
+    /// item is disabled, and a Command-Z key equivalent that reached the menu
+    /// would answer with the alert sound instead of an action. The test asks
+    /// the menu for that state rather than pressing the key, so it proves the
+    /// same thing silently.
     private func assertUndoIsUnavailable(
         in panel: KeyPanel,
         file: StaticString = #filePath,
@@ -352,11 +357,11 @@ final class EditMenuTests: XCTestCase {
             .compactMap(\.submenu)
             .flatMap(\.items)
             .first { $0.action == NSSelectorFromString("undo:") }
-        NSApp.mainMenu?.update()
         guard let undo else {
             XCTFail("the installed main menu has no Undo item", file: file, line: line)
             return
         }
+        undo.menu?.update()
         XCTAssertFalse(undo.isEnabled, "Undo is enabled with nothing to undo", file: file, line: line)
         XCTAssertEqual(panel.undoManager?.canUndo, false, "the panel has typing to undo", file: file, line: line)
     }
